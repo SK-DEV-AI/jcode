@@ -72,6 +72,22 @@ pub fn most_recent_since(since: Instant) -> Option<DocumentedInvalidation> {
         .cloned()
 }
 
+/// All entries recorded at or after `since`, oldest first.
+///
+/// Test-support only (see `clear_for_tests`): lets gate tests assert the
+/// absence of one source without racing unrelated parallel recorders —
+/// `most_recent_since` returns a single entry, so a concurrent record from
+/// another test would flake a none-assertion.
+pub fn entries_since(since: Instant) -> Vec<DocumentedInvalidation> {
+    JOURNAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .filter(|entry| entry.at >= since)
+        .cloned()
+        .collect()
+}
+
 /// Clear the journal. Test-support only: process-global state otherwise leaks
 /// documented invalidations across unrelated unit tests.
 pub fn clear_for_tests() {

@@ -111,6 +111,18 @@ pub fn scan_user_text(
 /// (tool-description JSON, `input_schema` shapes, audit boilerplate).
 /// Char count (not bytes): CJK-heavy pastes must not slip under a byte cap.
 fn is_user_authored(text: &str) -> bool {
+    // P0-5: `[auto]` per-turn harness injections arrive as user-role text
+    // with no `<system-reminder>` tag and under the char cap, so they pass
+    // the gate above; their preference markers ("never closed its feedback
+    // loop") then record noise. Reject the injected prefix
+    // (case-insensitive, leading-whitespace-tolerant).
+    let trimmed = text.trim_start();
+    if trimmed
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("[auto]"))
+    {
+        return false;
+    }
     if text.contains("<system-reminder>") {
         return false;
     }
@@ -350,6 +362,38 @@ mod tests {
         let got = scan_user_text(&texts, "s1", project());
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].kind, RuleKind::Correction);
+        let texts = vec!["never force-push to main".to_string()];
+        let got = scan_user_text(&texts, "s1", project());
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].kind, RuleKind::Preference);
+    }
+
+    #[test]
+    fn auto_prefixed_injections_record_nothing() {
+        // P0-5: `[auto]` per-turn harness injections (user role, no
+        // system-reminder tag, under the char cap) carry preference markers
+        // ("never closed its feedback loop") that must not record.
+        let injection = "[auto] Before you treat this turn as finished, \
+            double-check the weak points: the agent never closed its feedback loop."
+            .to_string();
+        assert!(!is_user_authored(&injection));
+        assert!(scan_user_text(&[injection], "s1", project()).is_empty());
+        // Case-insensitive and leading-whitespace-tolerant.
+        let variants = vec![
+            "  [auto] never skip verification.".to_string(),
+            "[AUTO] never skip verification.".to_string(),
+            "\n\t[Auto] never skip verification.".to_string(),
+        ];
+        for text in &variants {
+            assert!(!is_user_authored(text), "must reject: {text:?}");
+        }
+        assert!(scan_user_text(&variants, "s1", project()).is_empty());
+    }
+
+    #[test]
+    fn genuine_short_preference_still_records() {
+        // P0-5 must not kill the genuine channel: short user preferences
+        // without the `[auto]` prefix keep recording.
         let texts = vec!["never force-push to main".to_string()];
         let got = scan_user_text(&texts, "s1", project());
         assert_eq!(got.len(), 1);

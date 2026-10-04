@@ -2975,3 +2975,39 @@ fn r11_detector_silent_on_dev_corpus() {
         );
     }
 }
+
+/// C7-1 gate: keyword fallback must match `searchable_text()` (content +
+/// tags), not content-only. A row whose retrievable signal lives only in
+/// tags must surface via the no-brain path.
+#[test]
+fn keyword_fallback_retrieves_tag_only_row() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/c7-1-tag-fallback");
+        // Content prose carries none of the tag tokens.
+        let tag_only_id = manager
+            .remember_project(
+                MemoryEntry::new(
+                    MemoryCategory::Fact,
+                    "the quarterly review covered deployment procedures",
+                )
+                .with_tags(vec!["quokka".to_string(), "oauth".to_string()]),
+            )
+            .expect("remember tag-only row");
+        let hits = manager
+            .get_relevant_keywords(&["quokka"], 10)
+            .expect("keyword fallback");
+        assert!(
+            hits.iter().any(|e| e.id == tag_only_id),
+            "tag-only row must surface via keyword fallback: {:?}",
+            hits.iter().map(|e| &e.id).collect::<Vec<_>>()
+        );
+        // Negative control: an unrelated keyword still finds nothing new.
+        let misses = manager
+            .get_relevant_keywords(&["zebra-no-such-token"], 10)
+            .expect("keyword fallback negative");
+        assert!(
+            misses.iter().all(|e| e.id != tag_only_id),
+            "unrelated keyword must not match the tag-only row"
+        );
+    });
+}

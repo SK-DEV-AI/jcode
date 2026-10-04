@@ -120,6 +120,20 @@ pub(super) async fn apply_pre_request_transform<'a>(
     let rewritten = messages_value != request_json["messages"]
         || tools_value != request_json["tools"]
         || new_dynamic != system_dynamic;
+    // T-C2: a hook rewrite busts the provider prefix cache by construction.
+    // Journal it (same contract as every other harness-caused invalidation)
+    // so the miss detector attributes the miss instead of crying bug.
+    // Passthrough/echo/abort/undecodable paths return above with
+    // rewritten=false and journal nothing.
+    if rewritten {
+        jcode_base::cache_invalidation::record(
+            "pre_request hook",
+            format!(
+                "hook rewrote the provider-bound request ({} messages)",
+                messages.len()
+            ),
+        );
+    }
     OutgoingRequest {
         messages: Cow::Owned(messages),
         tools: Cow::Owned(tools),
@@ -248,6 +262,70 @@ mod tests {
         let out = apply_pre_request_transform("ses_x", None, &messages, &[], "s", "d").await;
         assert!(!out.rewritten);
         assert_eq!(out.messages.len(), 1);
+    }
+
+    /// T-C2 gate: a hook rewrite journals one `pre_request hook` entry;
+    /// passthrough and echo journal nothing. Single test (not three) so
+    /// the process-global journal cannot self-collide under parallel runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rewrite_journals_once_echo_and_passthrough_journal_nothing() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let append = write_script(
+            temp.path(),
+            "append_tc2.py",
+            "#!/usr/bin/env python3\nimport json,sys\nreq=json.load(sys.stdin)\nreq['messages'].append({'role':'user','content':[{'type':'text','text':'tagged'}]})\njson.dump({'messages': req['messages']},sys.stdout)\n",
+        );
+        let cat = write_script(temp.path(), "cat_tc2.sh", "#!/bin/sh\ncat\n");
+        let messages = vec![Message::user("hi")];
+
+        // Rewrite: exactly one journal entry, source + message count.
+        jcode_base::cache_invalidation::clear_for_tests();
+        {
+            let _env = HookEnv::set(Some(&append.to_string_lossy()));
+            let since = std::time::Instant::now();
+            let out =
+                apply_pre_request_transform("ses_tc2", None, &messages, &[], "s", "d").await;
+            assert!(out.rewritten);
+            // Source-scoped lookup: a concurrent tool-result record in this
+            // binary must not shadow the entry under test.
+            let entries = jcode_base::cache_invalidation::entries_since(since);
+            let entry = entries
+                .iter()
+                .find(|e| e.source == "pre_request hook")
+                .expect("rewrite must journal");
+            assert!(entry.detail.contains("2 messages"), "got: {entry:?}");
+        }
+
+        // Echo: no journal entry.
+        jcode_base::cache_invalidation::clear_for_tests();
+        {
+            let _env = HookEnv::set(Some(&cat.to_string_lossy()));
+            let since = std::time::Instant::now();
+            let out = apply_pre_request_transform("ses_tc2", None, &messages, &[], "s", "d").await;
+            assert!(!out.rewritten);
+            // Source-scoped: unrelated parallel recorders (tool-result
+            // clearing tests share this binary) must not flake this.
+            let entries = jcode_base::cache_invalidation::entries_since(since);
+            assert!(
+                entries.iter().all(|e| e.source != "pre_request hook"),
+                "echo must journal nothing, got: {entries:?}"
+            );
+        }
+
+        // No hook at all: no journal entry.
+        jcode_base::cache_invalidation::clear_for_tests();
+        {
+            let _env = HookEnv::set(None);
+            let since = std::time::Instant::now();
+            let out = apply_pre_request_transform("ses_tc2", None, &messages, &[], "s", "d").await;
+            assert!(!out.rewritten);
+            let entries = jcode_base::cache_invalidation::entries_since(since);
+            assert!(
+                entries.iter().all(|e| e.source != "pre_request hook"),
+                "passthrough must journal nothing, got: {entries:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

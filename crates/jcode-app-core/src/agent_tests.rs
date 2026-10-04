@@ -3986,3 +3986,140 @@ fn r5_profile_block_docks_at_end_of_static_and_survives_fact_writes() {
     }
     crate::config::Config::invalidate_cache();
 }
+
+#[test]
+fn tool_result_journal_wording_distinguishes_offload_from_floor_keep() {
+    // T-O1 gate: the journal must say `-> offload` when the substitution
+    // wins and `-> kept-original (floor)` when the O1 floor keeps the
+    // original — the provider saw different bytes in each case.
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let prev_home = std::env::var_os("JCODE_HOME");
+    crate::env::set_var("JCODE_HOME", temp.path());
+    let prev = std::env::var_os("JCODE_COMPACTION_CLEAR_TOOL_RESULTS_OLDER_THAN");
+    crate::env::set_var("JCODE_COMPACTION_CLEAR_TOOL_RESULTS_OLDER_THAN", "1");
+    crate::config::Config::invalidate_cache();
+    jcode_base::cache_invalidation::clear_for_tests();
+
+    // Two single-chunk results past a keep=1 window: one large enough that
+    // the substitution wins (-> offload), one 201-600-char fixture where
+    // the ~600-char ref overhead loses (-> kept-original (floor)).
+    let small_old = "s".repeat(300);
+    let big_new_tail = "b".repeat(5000);
+    let tool_old = ContentBlock::ToolUse {
+        id: "call_small".to_string(),
+        name: "read".to_string(),
+        input: serde_json::json!({"path": "/small"}),
+        thought_signature: None,
+    };
+    let messages = vec![
+        Message {
+            role: Role::Assistant,
+            content: vec![tool_old],
+            timestamp: None,
+            tool_duration_ms: None,
+        },
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "call_small".to_string(),
+                content: small_old.clone(),
+                is_error: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        },
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "call_tail".to_string(),
+                content: big_new_tail,
+                is_error: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        },
+    ];
+    let since = std::time::Instant::now();
+    let out = Agent::apply_tool_result_clearing(messages, "session_floor_wording");
+    // Floor-kept: content unchanged (still the 300-char original).
+    match &out[1].content[0] {
+        ContentBlock::ToolResult { content, .. } => assert_eq!(content, &small_old),
+        other => panic!("result block must survive, got: {other:?}"),
+    }
+    let found = jcode_base::cache_invalidation::most_recent_since(since)
+        .expect("floor-kept result must still journal");
+    assert_eq!(found.source, "tool-result clearing", "got: {found:?}");
+    assert!(
+        found.detail.contains("call_small") && found.detail.contains("kept-original (floor)"),
+        "floor-kept wording must name the branch: {found:?}"
+    );
+    assert!(!found.detail.contains("-> offload"), "must not claim offload: {found:?}");
+
+    // Mirror: a large old result takes the substitution branch.
+    jcode_base::cache_invalidation::clear_for_tests();
+    let big_old = "o".repeat(5000);
+    let tool_big = ContentBlock::ToolUse {
+        id: "call_big".to_string(),
+        name: "read".to_string(),
+        input: serde_json::json!({"path": "/big"}),
+        thought_signature: None,
+    };
+    let messages = vec![
+        Message {
+            role: Role::Assistant,
+            content: vec![tool_big],
+            timestamp: None,
+            tool_duration_ms: None,
+        },
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "call_big".to_string(),
+                content: big_old,
+                is_error: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        },
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "keep going".to_string(),
+                cache_control: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        },
+    ];
+    let since = std::time::Instant::now();
+    let out = Agent::apply_tool_result_clearing(messages, "session_offload_wording");
+    match &out[1].content[0] {
+        ContentBlock::ToolResult { content, .. } => assert!(
+            content.starts_with("[jcode-retention:offloaded"),
+            "large result must offload, got: {content}"
+        ),
+        other => panic!("result block must survive, got: {other:?}"),
+    }
+    let found = jcode_base::cache_invalidation::most_recent_since(since)
+        .expect("offloaded result must journal");
+    assert!(
+        found.detail.contains("call_big") && found.detail.contains("-> offload"),
+        "offload wording must name the branch: {found:?}"
+    );
+    assert!(
+        !found.detail.contains("kept-original"),
+        "must not claim floor-keep: {found:?}"
+    );
+
+    if let Some(prev) = prev_home {
+        crate::env::set_var("JCODE_HOME", prev);
+    } else {
+        crate::env::remove_var("JCODE_HOME");
+    }
+    match prev {
+        Some(value) => crate::env::set_var("JCODE_COMPACTION_CLEAR_TOOL_RESULTS_OLDER_THAN", value),
+        None => crate::env::remove_var("JCODE_COMPACTION_CLEAR_TOOL_RESULTS_OLDER_THAN"),
+    }
+    crate::config::Config::invalidate_cache();
+}

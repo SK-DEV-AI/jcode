@@ -828,7 +828,7 @@ impl MemoryManager {
     }
 
     /// Dense-list weight for hybrid RRF fusion (`memory_rrf_dense_weight`,
-    /// default 1.0 = equal weights); env `JCODE_MEMORY_RRF_DENSE_W` wins.
+    /// default 3.0, dense-favoring per the L1 grid win); env `JCODE_MEMORY_RRF_DENSE_W` wins.
     /// Non-finite or non-positive values fall back to 1.0 so a bad config
     /// can never zero out or invert the dense half.
     /// Public so the recall bench fuses with the same weight as the runtime.
@@ -1806,7 +1806,7 @@ impl MemoryManager {
         // RRF fusion. k comes from config (default 60.0); higher k
         // compresses rank gaps, lower k rewards top ranks more steeply.
         // The dense list is weighted by `memory_rrf_dense_weight`
-        // (default 1.0 = equal weights); the sparse list keeps weight 1.0.
+        // (default 3.0, dense-favoring); the sparse list keeps weight 1.0.
         let rrf_k = Self::rrf_k();
         let w_dense = Self::rrf_dense_weight();
         let mut fused: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
@@ -2314,10 +2314,13 @@ impl MemoryManager {
                 // (R3); quarantined tool-ingested rows likewise (R10).
                 .filter(|entry| recall_visible(entry))
                 .filter(|entry| {
-                    let content_lower = normalize_search_text(&entry.content);
+                    // C7-1: match the same searchable text as the main rank
+                    // (content + tags), not content-only — a tag-dense row
+                    // must survive the no-brain path too.
+                    let haystack = entry.searchable_text();
                     normalized_keywords
                         .iter()
-                        .any(|kw| content_lower.contains(kw))
+                        .any(|kw| haystack.contains(kw.as_str()))
                 })
                 .map(|entry| {
                     let updated_at = entry.updated_at.timestamp_millis();

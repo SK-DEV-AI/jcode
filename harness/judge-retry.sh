@@ -5,6 +5,8 @@ set -u
 HARNESS_DIR="$(cd "$(dirname "$0")" && pwd)"
 JUDGE_DIR="$HARNESS_DIR/judge"
 source "$HARNESS_DIR/metering.sh"
+# shellcheck disable=SC1091
+source "$HARNESS_DIR/judge-prompt.sh"
 LEDGER="$1"; MODEL="$2"; shift 2
 ATOMS="$JUDGE_DIR/atoms.jsonl"
 PARAS="$JUDGE_DIR/paraphrases.jsonl"
@@ -13,7 +15,7 @@ if [ -z "${OPENAI_COMPAT_API_KEY:-}" ] && [ -f "$HOME/.config/jcode/opencode-pro
     source "$HOME/.config/jcode/opencode-proxy.env"
 fi
 PROXY_BASE="${PROXY_BASE:-http://127.0.0.1:8787/v1}"
-JUDGE_SYSTEM="You are a strict factuality grader for a memory-system acceptance harness. Verify short answers against pre-registered atomic facts. You are NOT generous: topical-but-vague answers FAIL. Output JSON only."
+# (JUDGE_SYSTEM comes from judge-prompt.sh, sourced above.)
 TMPD="$(mktemp -d)"
 trap 'rm -rf "$TMPD"' EXIT
 # shellcheck disable=SC1091

@@ -757,30 +757,6 @@ mod tests {
             .expect("remember should succeed");
         assert!(!out.output.contains("no citation attached"), "{out:?}");
 
-        #[tokio::test]
-        async fn remember_partial_source_reports_no_citation() {
-            let project = tempfile::TempDir::new().expect("temp project");
-            let tool = MemoryTool::new();
-            let out = tool
-                .execute(
-                    json!({
-                        "action": "remember",
-                        "content": "half cited",
-                        "scope": "project",
-                        "source_path": "src.rs",
-                        "source_start_line": 0
-                    }),
-                    test_ctx(Some(project.path().to_path_buf())),
-                )
-                .await
-                .expect("remember should succeed");
-            assert!(
-                out.output
-                    .contains("no citation attached: source details incomplete"),
-                "{out:?}"
-            );
-        }
-
         // Recall the entry from the store and prove the citation persisted.
         let manager =
             MemoryTool::new().scoped_manager(&test_ctx(Some(project.path().to_path_buf())));
@@ -793,6 +769,45 @@ mod tests {
         let citation = found.citation.expect("citation attached");
         assert_eq!(citation.path, "src.rs");
         assert_eq!((citation.start_line, citation.end_line), (0, 1));
+
+        if let Some(prev) = prev_home {
+            crate::env::set_var("JCODE_HOME", prev);
+        } else {
+            crate::env::remove_var("JCODE_HOME");
+        }
+    }
+
+    /// Partial source details (path without span) attach no citation but
+    /// still store the note. Dedented from inside
+    /// `remember_attaches_citation_for_exact_span`, where it never ran
+    /// (audit2-lifecycle §6 phantom test).
+    #[tokio::test]
+    async fn remember_partial_source_reports_no_citation() {
+        let _guard = crate::storage::lock_test_env();
+        let home = tempfile::tempdir().expect("home");
+        let project = tempfile::tempdir().expect("project");
+        let prev_home = std::env::var_os("JCODE_HOME");
+        crate::env::set_var("JCODE_HOME", home.path());
+
+        let tool = MemoryTool::new();
+        let out = tool
+            .execute(
+                json!({
+                    "action": "remember",
+                    "content": "half cited",
+                    "scope": "project",
+                    "source_path": "src.rs",
+                    "source_start_line": 0
+                }),
+                test_ctx(Some(project.path().to_path_buf())),
+            )
+            .await
+            .expect("remember should succeed");
+        assert!(
+            out.output
+                .contains("no citation attached: source details incomplete"),
+            "{out:?}"
+        );
 
         if let Some(prev) = prev_home {
             crate::env::set_var("JCODE_HOME", prev);

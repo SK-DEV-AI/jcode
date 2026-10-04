@@ -1349,6 +1349,21 @@ pub fn format_relevant_display_prompt(entries: &[MemoryEntry], limit: usize) -> 
     format_entries_for_prompt_with_header(entries, limit, true, true, None)
 }
 
+/// Per-entry char-cap shared by the profile and episodic renderers
+/// (P1 + G-rend1): one oversized row must not land verbatim in either
+/// block. Deterministic position cut, so reruns are byte-identical.
+pub const MEMORY_ENTRY_MAX_CHARS: usize = 500;
+
+pub fn truncate_memory_entry_content(content: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = content.trim();
+    if trimmed.chars().count() > MEMORY_ENTRY_MAX_CHARS {
+        let kept: String = trimmed.chars().take(MEMORY_ENTRY_MAX_CHARS).collect();
+        std::borrow::Cow::Owned(format!("{kept}… [truncated]"))
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    }
+}
+
 /// R5 stable-vs-situational split: the always-on profile leg. Renders ONLY
 /// stable standing instructions (Corrections, then Preferences) as plain
 /// numbered lines under a `# Memory Profile` header.
@@ -1363,10 +1378,9 @@ pub fn format_profile_prompt(entries: &[MemoryEntry], limit: usize) -> Option<St
     // P1 char-cap (2026-10-04 audit): entry COUNT is bounded by `limit`
     // but bytes are not — one 10KB Preference lands verbatim in the cached
     // static prefix, poisoning prefix reuse session-long. Truncate per
-    // entry at PROFILE_ENTRY_MAX_CHARS with a marker. Deterministic
+    // entry at MEMORY_ENTRY_MAX_CHARS with a marker. Deterministic
     // (position-based cut, no hashing), so reruns are byte-identical and
     // cache-stable by construction.
-    const PROFILE_ENTRY_MAX_CHARS: usize = 500;
     let mut corrections: Vec<&MemoryEntry> = Vec::new();
     let mut preferences: Vec<&MemoryEntry> = Vec::new();
     for entry in entries {
@@ -1392,13 +1406,8 @@ pub fn format_profile_prompt(entries: &[MemoryEntry], limit: usize) -> Option<St
         }
         output.push_str(&format!("\n## {title}\n"));
         for (idx, item) in items.iter().enumerate() {
-            let content = item.content.trim();
-            let shown: String = if content.chars().count() > PROFILE_ENTRY_MAX_CHARS {
-                let kept: String = content.chars().take(PROFILE_ENTRY_MAX_CHARS).collect();
-                format!("{kept}… [truncated]")
-            } else {
-                content.to_string()
-            };
+            // Same cap + marker as the episodic leg (shared helper).
+            let shown = truncate_memory_entry_content(&item.content);
             output.push_str(&format!("{}. {}\n", idx + 1, shown));
         }
     };
@@ -1519,7 +1528,11 @@ fn format_entries_for_prompt_with_header(
         }
         output.push_str(&format!("## {title}\n"));
         for (idx, item) in items.into_iter().enumerate() {
-            output.push_str(&format!("{}. {}\n", idx + 1, item.content.trim()));
+            // G-rend1: same per-entry cap + marker as the profile leg —
+            // one oversized row must not land verbatim in the volatile
+            // tail either. Deterministic, so reruns are byte-identical.
+            let shown = truncate_memory_entry_content(&item.content);
+            output.push_str(&format!("{}. {}\n", idx + 1, shown));
             if let Some(mark) = citation_stale_mark(item, repo_root) {
                 output.push_str(&mark);
                 output.push('\n');
@@ -2772,6 +2785,35 @@ pub mod ranking {
             let tool = MemoryEntry::new(MemoryCategory::Fact, "bulk import row")
                 .with_provenance(Provenance::ToolIngested);
             assert!(recall_visible(&tool));
+        }
+
+        #[test]
+        fn episodic_renderer_caps_oversized_entry_with_marker() {
+            // G-rend1 gate: the episodic leg applies the same 500-char
+            // cap + marker as the profile leg; reruns are byte-identical.
+            let long = "x".repeat(600);
+            let entry = MemoryEntry::new(MemoryCategory::Fact, long.clone());
+            let first =
+                crate::format_entries_for_prompt(std::slice::from_ref(&entry), 10)
+                    .expect("renders");
+            assert!(
+                first.contains("… [truncated]"),
+                "oversized episodic entry must carry the marker: {first:?}"
+            );
+            assert!(
+                !first.contains(&long),
+                "oversized content must not land verbatim"
+            );
+            let second =
+                crate::format_entries_for_prompt(std::slice::from_ref(&entry), 10)
+                    .expect("renders again");
+            assert_eq!(first, second, "reruns must be byte-identical");
+            // Short entries render untouched (no marker).
+            let short = MemoryEntry::new(MemoryCategory::Fact, "brief fact");
+            let rendered = crate::format_entries_for_prompt(std::slice::from_ref(&short), 10)
+                .expect("renders");
+            assert!(rendered.contains("brief fact"));
+            assert!(!rendered.contains("[truncated]"));
         }
     }
 }

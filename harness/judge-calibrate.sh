@@ -18,6 +18,8 @@ HARNESS_DIR="$(cd "$(dirname "$0")" && pwd)"
 JUDGE_DIR="$HARNESS_DIR/judge"
 # shellcheck disable=SC1091
 source "$HARNESS_DIR/metering.sh"
+# shellcheck disable=SC1091
+source "$HARNESS_DIR/judge-prompt.sh"
 
 PRIMARY_MODEL="${1:-mimo-v2.6-flash-free}"
 BACKUP_MODEL="${2:-mimo-v2.5-free}"
@@ -39,7 +41,7 @@ TMPD="$(mktemp -d)"
 trap 'rm -rf "$TMPD"' EXIT
 
 # 02 prompt skeleton verbatim (02 REPORT Tier-2 §Prompt).
-JUDGE_SYSTEM="You are a strict factuality grader for a memory-system acceptance harness. Verify short answers against pre-registered atomic facts. You are NOT generous: topical-but-vague answers FAIL. Output JSON only."
+# (System prompt lives in judge-prompt.sh, sourced above.)
 
 build_user_prompt() {
     # args: question, atoms_json, forbidden_json, abstention(yes/no), answer, spans

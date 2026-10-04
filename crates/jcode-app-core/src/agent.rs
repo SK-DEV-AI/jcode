@@ -959,9 +959,7 @@ impl Agent {
         tool_use_id: &str,
         tool_name: Option<&str>,
         content: &str,
-        was_override: Option<usize>,
     ) -> Option<(PathBuf, String, usize)> {
-        let _ = was_override;
         let dir = crate::storage::jcode_dir()
             .ok()?
             .join("sessions")
@@ -1081,7 +1079,6 @@ impl Agent {
                         tool_use_id,
                         tool_name,
                         content,
-                        None,
                     ) {
                         Some((_path, substitution, nchunks)) => {
                             // O1 byte-min floor: the substitution must never
@@ -1090,16 +1087,27 @@ impl Agent {
                             // small (200-600 char) results EXPAND when
                             // offloaded — pure waste plus cache churn, zero
                             // recoverability gain. Keep the original.
+                            // T-O1: the journal must say which branch won —
+                            // the provider saw the original on floor-kept
+                            // results, so `-> offload` there misattributes.
                             if substitution.chars().count() < was {
                                 *content = substitution;
+                                jcode_base::cache_invalidation::record(
+                                    "tool-result clearing",
+                                    format!(
+                                        "{}/{tool_use_id} {was}ch {nchunks}c -> offload",
+                                        tool_name.unwrap_or("unknown"),
+                                    ),
+                                );
+                            } else {
+                                jcode_base::cache_invalidation::record(
+                                    "tool-result clearing",
+                                    format!(
+                                        "{}/{tool_use_id} {was}ch {nchunks}c -> kept-original (floor)",
+                                        tool_name.unwrap_or("unknown"),
+                                    ),
+                                );
                             }
-                            jcode_base::cache_invalidation::record(
-                                "tool-result clearing",
-                                format!(
-                                    "{}/{tool_use_id} {was}ch {nchunks}c -> offload",
-                                    tool_name.unwrap_or("unknown"),
-                                ),
-                            );
                         }
                         // Fail open: an unwritable offload dir (read-only
                         // home, full disk) must never break a send.
