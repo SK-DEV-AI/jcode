@@ -1002,3 +1002,47 @@ fn progress_md_counts_in_prefix_accounting() {
     assert!(info.has_project_progress_md);
     assert!(info.prompt_prefix_chars() >= "state-bytes".len());
 }
+
+#[test]
+fn cache_prefix_golden_static_stable_across_memory_change() {
+    // C2 golden test: `static_part` byte-equality across a changed memory
+    // set (locks the R2 static/dynamic boundary — the exact bug class V1
+    // fixed: loader duplication moving bytes across the cache boundary).
+    // Memory changes must move ONLY the dynamic part; any static byte
+    // movement fails this test. Clock skew needs no simulation: static
+    // embeds no timestamps (verified by inspection — no Utc/now in the
+    // static assembly), so back-to-back builds are the skew case.
+    let project_dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(project_dir.path().join("AGENTS.md"), "stable instructions").unwrap();
+    let snapshot = load_agents_md_files_from_dirs(project_dir.path(), None);
+
+    let (before, _) = build_system_prompt_split_with_agents_md(
+        None,
+        &[],
+        false,
+        Some("memory set one: alpha beta gamma"),
+        Some(project_dir.path()),
+        snapshot.clone(),
+    );
+    let (after, _) = build_system_prompt_split_with_agents_md(
+        None,
+        &[],
+        false,
+        Some("memory set two: completely different delta epsilon"),
+        Some(project_dir.path()),
+        snapshot,
+    );
+
+    assert_eq!(
+        before.static_part, after.static_part,
+        "static bytes must not move under memory change"
+    );
+    assert_ne!(
+        before.dynamic_part, after.dynamic_part,
+        "dynamic part must carry the memory change (else the split leaks)"
+    );
+    assert!(
+        after.dynamic_part.contains("completely different"),
+        "new memory set must surface in dynamic"
+    );
+}

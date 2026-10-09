@@ -2883,6 +2883,29 @@ pub mod ranking {
         }
 
         #[test]
+        fn truncate_helper_is_byte_identical_with_honest_marker() {
+            // T-P1 gate (honest-doc half): the shared 500-char helper both
+            // legs use cuts deterministically (head-only, position-based)
+            // and marks the cut in-band (`… [truncated]`) — the loss is
+            // declared at the site, not silently dropped. Reruns agree byte
+            // for byte (cache-stability: no timestamps, no counts).
+            let long = "y".repeat(600);
+            let first = crate::truncate_memory_entry_content(&long);
+            let second = crate::truncate_memory_entry_content(&long);
+            assert_eq!(first, second, "reruns must be byte-identical");
+            assert!(
+                first.contains("… [truncated]"),
+                "cut must carry the honest marker"
+            );
+            assert_eq!(first.chars().count(), 500 + "… [truncated]".chars().count());
+            assert!(!first.contains(&long), "content must not land verbatim");
+            // Short content passes through untouched, unmarked.
+            let short = crate::truncate_memory_entry_content("  brief  ");
+            assert_eq!(short.as_ref(), "brief");
+            assert!(!short.contains("[truncated]"));
+        }
+
+        #[test]
         fn episodic_renderer_caps_oversized_entry_with_marker() {
             // G-rend1 gate: the episodic leg applies the same 500-char
             // cap + marker as the profile leg; reruns are byte-identical.
