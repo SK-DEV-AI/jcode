@@ -10,6 +10,15 @@
 # guard the historian flails (find ~, ls elsewhere) then crashes,
 # burning hundreds of k tokens for nothing (2026-10-04: 8 dead runs).
 [ -f "$HOME/.jcode/sessions/$JCODE_HOOK_SESSION_ID.json" ] || exit 0
+# Swarm workers carry parent_id (same tag the picker filters on); their
+# transcripts are task chatter already captured in report files, so
+# consolidating them pollutes the corpus. Skip them (2026-10-09: raccoon's
+# 2KB test notes spawned a 5-min consolidation run). No python/jq needed:
+# grep the parent_id field in either JSON shape (`"parent_id": "…" pretty
+# or `"parent_id":"…"` compact; `null` = user session, keep going).
+if grep -q '"parent_id": *"[^"]' "$HOME/.jcode/sessions/$JCODE_HOOK_SESSION_ID.json" 2>/dev/null; then
+  exit 0
+fi
 # Timeout-bounded; empty extraction writes nothing.
 # Provider auto-detect is the default; no --model flag needed.
 # Recursion guard (JCODE_HOOKS_DISABLED=1) means the nested `jcode run`
