@@ -238,6 +238,65 @@ pub fn spawn_resume_in_new_terminal_with_provider(
     )
 }
 
+/// Resolve the executable to spawn for a new-terminal launch.
+///
+/// `std::env::current_exe()` resolves `/proc/self/exe`, so after an atomic
+/// binary swap (`cp new custom.new && mv custom.new custom`) a long-lived
+/// process reports `<path> (deleted)` — a path that no longer execs, which
+/// makes every pop-out/fork/resume spawn die with ENOENT while the toast
+/// already claimed success (2026-10-09: foot exit 230, jcode child ENOENT
+/// on `builds/custom (deleted)`). The original path still names the
+/// replacement file, so strip the marker when the stripped path exists.
+/// Otherwise keep the raw path (a genuinely missing binary must keep
+/// failing loudly, not silently redirect elsewhere).
+/// Mirrors `server::util::strip_deleted_suffix` (reload path precedent).
+pub fn resilient_spawn_exe(exe: &std::path::Path) -> std::path::PathBuf {
+    const DELETED_MARKER: &str = " (deleted)";
+    let Some(stripped) = exe
+        .to_str()
+        .and_then(|s| s.strip_suffix(DELETED_MARKER))
+        .map(std::path::PathBuf::from)
+    else {
+        return exe.to_path_buf();
+    };
+    if stripped.is_file() {
+        stripped
+    } else {
+        exe.to_path_buf()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod resilient_spawn_exe_tests {
+    use super::resilient_spawn_exe;
+
+    #[test]
+    fn strips_deleted_marker_when_replacement_exists() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let live = temp.path().join("jcode");
+        std::fs::write(&live, b"fake-binary").expect("write replacement");
+        let deleted = std::path::PathBuf::from(format!("{} (deleted)", live.display()));
+        assert_eq!(resilient_spawn_exe(&deleted), live);
+    }
+
+    #[test]
+    fn keeps_raw_path_without_marker_or_replacement() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let plain = temp.path().join("jcode");
+        assert_eq!(
+            resilient_spawn_exe(&plain),
+            plain,
+            "no marker: untouched even when missing"
+        );
+        let gone = std::path::PathBuf::from(format!("{} (deleted)", plain.display()));
+        assert_eq!(
+            resilient_spawn_exe(&gone),
+            gone,
+            "marker but no replacement: keep raw so the failure stays loud"
+        );
+    }
+}
+
 #[cfg(unix)]
 pub fn spawn_resume_in_new_terminal_with_context(
     exe: &std::path::Path,
@@ -253,7 +312,7 @@ pub fn spawn_resume_in_new_terminal_with_context(
         args.push(provider_arg.to_string());
     }
     args.extend(["--resume".to_string(), session_id.to_string()]);
-    let command = crate::terminal_launch::TerminalCommand::new(exe, args)
+    let command = crate::terminal_launch::TerminalCommand::new(&resilient_spawn_exe(exe), args)
         .title(title)
         .fresh_spawn();
     let command = context.apply(command, "resume", session_id);
@@ -304,7 +363,7 @@ pub fn spawn_selfdev_in_new_terminal_with_context(
         session_id.to_string(),
         "self-dev".to_string(),
     ]);
-    let command = crate::terminal_launch::TerminalCommand::new(exe, args)
+    let command = crate::terminal_launch::TerminalCommand::new(&resilient_spawn_exe(exe), args)
         .title(selfdev_title.clone())
         .fresh_spawn();
     let command = context.apply(command, "selfdev", session_id);
