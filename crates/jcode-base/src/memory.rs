@@ -510,6 +510,15 @@ impl MemoryManager {
         "replac",
         "extended to",
         "extend to",
+        "instead of",
+        "no longer",
+        "renamed to",
+        "deprecated in favor of",
+        // L5ab(b) contrast signal: "not <old-value>" states the correction
+        // by contrast ("the port is 8080, not 3000") with no marker verb.
+        // Trailing space avoids matching "nothing"/"notify"/"cannot".
+        // Precision still bound by gates (b)+(c): anchor + novelty required.
+        "not ",
     ];
 
     /// Minimum shared-anchor coverage for the R2 UPDATE gate: the fraction
@@ -562,10 +571,16 @@ impl MemoryManager {
     /// covering ≤ 0.143 of the victim fact, while every true UPDATE pair
     /// covers ≥ 0.25 with subject nouns.
     pub(crate) fn detect_update(old_content: &str, new_content: &str) -> bool {
-        let new_lower = new_content.to_lowercase();
+        // L5ab(b): marker test runs on the old+new CONCATENATION, not
+        // new-text-only — a correction stating the old value without a
+        // marker verb ("the port is 8080, not 3000") carries its signal in
+        // the CONTRAST ("not X"), which lives across the pair. Gates (b)+(c)
+        // below still bind precision (anchor coverage + bidirectional
+        // novelty unchanged).
+        let combined_lower = format!("{old_content} {new_content}").to_lowercase();
         if !Self::UPDATE_MARKERS
             .iter()
-            .any(|marker| new_lower.contains(marker))
+            .any(|marker| combined_lower.contains(marker))
         {
             return false;
         }

@@ -255,6 +255,10 @@ pub(super) async fn maybe_handle_server_state_command(
                 "rejudge_failed_select".to_string(),
                 serde_json::json!(rejudge_failures[2]),
             );
+            map.insert(
+                "pressure_notice_fired".to_string(),
+                serde_json::json!(crate::agent::pressure_notice_fired_count()),
+            );
         }
         return Ok(Some(
             serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()),

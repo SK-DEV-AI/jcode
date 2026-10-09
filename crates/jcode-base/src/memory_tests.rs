@@ -1360,6 +1360,45 @@ fn stale_writer_detect_update_fires_on_all_update_fixture_shapes() {
 }
 
 #[test]
+fn stale_writer_detect_update_catches_paraphrase_shapes() {
+    // L5ab(a): replacement markers observed in real historian output —
+    // "instead of", "no longer", "renamed to", "deprecated in favor of".
+    // L5ab(b): the port-correction shape ("the port is 8080, not 3000")
+    // states the old value with no marker verb; the marker test on the
+    // old+new concatenation still gates on (b)+(c) precision. Each pair
+    // below is a genuine REPLACEMENT (gate (c): the old fact loses a
+    // token the new text drops) — pure additions correctly stay distinct.
+    let pairs = [
+        (
+            "deploy tool ansible legacy prod",
+            "deploy tool terraform instead of ansible prod",
+        ),
+        (
+            "standup 09:00 daily legacy",
+            "standup no longer 09:00 daily, moved 10:30 Monday",
+        ),
+        (
+            "service name auth-gateway v1",
+            "service renamed to identity-edge v2, auth-gateway alias",
+        ),
+        (
+            "cache backend redis legacy",
+            "cache backend dragonfly, deprecated in favor of dragonfly prod",
+        ),
+        (
+            "server port 3000 local",
+            "port 8080, not 3000",
+        ),
+    ];
+    for (old, new) in pairs {
+        assert!(
+            MemoryManager::detect_update(old, new),
+            "paraphrase UPDATE must detect: {old:?} -> {new:?}"
+        );
+    }
+}
+
+#[test]
 fn stale_writer_detect_update_rejects_guard_and_neutral_shapes() {
     // H-006 near-miss: high similarity expected, but no update marker and a
     // different relation noun (mentorship vs buddy) -> must stay distinct.

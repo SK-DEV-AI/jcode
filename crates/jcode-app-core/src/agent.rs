@@ -263,6 +263,18 @@ struct RewindUndoSnapshot {
     visible_message_count: usize,
 }
 
+/// Process-wide pressure-notice fire count (T-N1 measurement half):
+/// how many turns fired a context-pressure notice. Tells whether
+/// notices are live guidance or dead text — the number the T-N1 gate
+/// design needs before code. `Relaxed` (monotonic).
+static PRESSURE_NOTICE_FIRED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Read the pressure-notice fire count (observability; T-N1 input).
+pub fn pressure_notice_fired_count() -> u64 {
+    PRESSURE_NOTICE_FIRED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Agent {
     provider: Arc<dyn Provider>,
     registry: Registry,
@@ -1291,6 +1303,8 @@ impl Agent {
                     {
                         self.last_pressure_band = band;
                         self.pressure_notice_fired_this_turn = true;
+                        PRESSURE_NOTICE_FIRED
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let tokens = manager.effective_token_count_with(&messages) as u64;
                         let memory_exposed = self
                             .allowed_tools

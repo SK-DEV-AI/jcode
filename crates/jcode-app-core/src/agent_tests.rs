@@ -858,6 +858,61 @@ fn pressure_notice_fires_once_then_rearms_after_relief() {
 }
 
 #[test]
+fn pressure_notice_fire_counter_tracks_notice_fires() {
+    // T-N1 measurement half: the process-wide counter bumps once per
+    // fired notice (initial + post-relief = 2). Delta-style (no reset):
+    // proves the fire site — and only the fire site — bumps it.
+    use crate::agent::pressure_notice_fired_count;
+    let provider: Arc<dyn Provider> = Arc::new(NativeAutoCompactionProvider);
+    let mut agent = Agent::new(provider, Registry::empty());
+    agent.add_message(
+        Role::User,
+        vec![ContentBlock::Text {
+            text: "x".repeat(2600),
+            cache_control: None,
+        }],
+    );
+    {
+        let compaction = agent.registry.compaction();
+        let mut manager = compaction.try_write().expect("compaction lock");
+        manager.set_budget(1000);
+    }
+    let before = pressure_notice_fired_count();
+    agent.messages_for_provider();
+    assert!(
+        agent.current_turn_system_reminder.is_some(),
+        "notice must fire for the counter gate"
+    );
+    agent.current_turn_system_reminder = None;
+    agent.messages_for_provider();
+    assert!(
+        agent.current_turn_system_reminder.is_none(),
+        "held pressure must not re-fire (counter stays)"
+    );
+    {
+        let compaction = agent.registry.compaction();
+        let mut manager = compaction.try_write().expect("compaction lock");
+        manager.set_budget(1_000_000);
+    }
+    agent.messages_for_provider();
+    {
+        let compaction = agent.registry.compaction();
+        let mut manager = compaction.try_write().expect("compaction lock");
+        manager.set_budget(1000);
+    }
+    agent.messages_for_provider();
+    assert!(
+        agent.current_turn_system_reminder.is_some(),
+        "relief + regrowth must fire again"
+    );
+    assert_eq!(
+        pressure_notice_fired_count(),
+        before + 2,
+        "two fired notices = two bumps (held-pressure re-runs bump zero)"
+    );
+}
+
+#[test]
 fn pressure_notice_fired_flag_tracks_crossing_turn() {
     let provider: Arc<dyn Provider> = Arc::new(NativeAutoCompactionProvider);
     let mut agent = Agent::new(provider, Registry::empty());
