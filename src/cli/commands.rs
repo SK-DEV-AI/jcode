@@ -1874,6 +1874,18 @@ pub fn run_memory_prefilter_stats_command(json: bool) -> Result<()> {
         println!("  Tail hits:      {}", window.tail_hits);
         println!("  Tail-hit rate:  {:.4}", window.tail_hit);
         println!("  Wilson upper95: {:.4}", window.tail_hit_upper_95);
+        // Same-process counters (this CLI invocation only; the daemon's
+        // own numbers live in its debug-server-state memory-judge JSON).
+        let rejudge_failures = memory::MemoryManager::prefilter_rejudge_failures();
+        println!("\nSame-process only (resets on restart):");
+        println!(
+            "  Keyword fallback served: {}",
+            memory::MemoryManager::keyword_fallback_served()
+        );
+        println!(
+            "  Re-judge skipped (no runtime): {} / no client: {} / select failed: {}",
+            rejudge_failures[0], rejudge_failures[1], rejudge_failures[2]
+        );
         if window.dates.is_empty() {
             println!("  Dates:          (no live re-judge lines yet)");
         } else {

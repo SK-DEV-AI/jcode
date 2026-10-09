@@ -1374,6 +1374,32 @@ impl MemoryManager {
         PREFILTER_ENGAGED_SAMPLED.load(Ordering::Relaxed)
     }
 
+    /// R1 keyword-fallback count (P-J1): recall turns served without the
+    /// Jev judge. Bumped only in the Err arm; judge-ok turns never touch it.
+    pub fn keyword_fallback_served() -> u64 {
+        use std::sync::atomic::Ordering;
+        KEYWORD_FALLBACK_SERVED.load(Ordering::Relaxed)
+    }
+
+    /// Bump the R1 fallback counter (test/maintenance seam + Err-arm call
+    /// site share this: same counter, no Jev call from the seam).
+    pub fn note_keyword_fallback_served() {
+        use std::sync::atomic::Ordering;
+        KEYWORD_FALLBACK_SERVED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Slot-B re-judge failure counts in (no-runtime, no-client,
+    /// select-error) order. Sums with `rejudged` to the total sampled
+    /// tails the hook attempted.
+    pub fn prefilter_rejudge_failures() -> [u64; 3] {
+        use std::sync::atomic::Ordering;
+        [
+            PREFILTER_REJUDGE_SKIPPED_NO_RUNTIME.load(Ordering::Relaxed),
+            PREFILTER_REJUDGE_FAILED_NO_CLIENT.load(Ordering::Relaxed),
+            PREFILTER_REJUDGE_FAILED_SELECT.load(Ordering::Relaxed),
+        ]
+    }
+
     /// Embed-vs-rank stage-elapsed summary (Metric 3 live half).
     pub fn prefilter_stage_stats() -> PrefilterStageStats {
         let (embed_count, embed_sum_us, embed_sum_sq_us, embed_max_us) =
@@ -1613,6 +1639,7 @@ impl MemoryManager {
             crate::logging::info(&format!(
                 "memory prefilter shadow re-judge skipped (no runtime) query_hash={query_hash} split={split_tag}"
             ));
+            PREFILTER_REJUDGE_SKIPPED_NO_RUNTIME.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let handle = tokio::spawn(async move {
@@ -1631,6 +1658,7 @@ impl MemoryManager {
                             crate::logging::info(&format!(
                                 "memory prefilter shadow re-judge failed query_hash={query_hash} split={split_tag}: {e}"
                             ));
+                            PREFILTER_REJUDGE_FAILED_SELECT.fetch_add(1, Ordering::Relaxed);
                             return;
                         }
                     }
@@ -1639,6 +1667,7 @@ impl MemoryManager {
                     crate::logging::info(&format!(
                         "memory prefilter shadow re-judge no client query_hash={query_hash} split={split_tag}: {e}"
                     ));
+                    PREFILTER_REJUDGE_FAILED_NO_CLIENT.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
             };
@@ -2546,6 +2575,7 @@ impl MemoryManager {
                 crate::logging::info(&format!(
                     "memory Jev judge unavailable ({error}): keyword fallback"
                 ));
+                Self::note_keyword_fallback_served();
                 pipeline_update(|p| {
                     p.verify = StepStatus::Done;
                     p.verify_result = Some(StepResult {
@@ -2979,6 +3009,27 @@ static PREFILTER_ENGAGED_SAMPLED: std::sync::atomic::AtomicU64 =
 /// priors are touched (none exist yet; keep it that way).
 static PREFILTER_TAIL_REJUDGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PREFILTER_TAIL_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// R1 keyword-fallback counter (P-J1): how many recall turns served the
+/// deterministic keyword path because the Jev judge was unavailable
+/// (`JevClient::new` or `select` Err). Bumped ONLY in the Err arm —
+/// judge-ok turns never touch it. Process-wide, `Relaxed`. Surfaced in
+/// the debug-server-state metrics JSON (same-process daemon read).
+static KEYWORD_FALLBACK_SERVED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Slot-B tail re-judge failure counters (P-S1 second half): the three
+/// early-return arms of `spawn_shadow_tail_rejudge` that never reach a
+/// `prefilter_shadow_rejudge` log line — no runtime (hook fired outside
+/// one), no Jev client, and select error. Without these, a window with
+/// failures looks identical to a window with no traffic. Process-wide,
+/// `Relaxed`.
+static PREFILTER_REJUDGE_SKIPPED_NO_RUNTIME: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static PREFILTER_REJUDGE_FAILED_NO_CLIENT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static PREFILTER_REJUDGE_FAILED_SELECT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// L5c near-miss counter: write-path pairs with cosine >= threshold that
 /// FAIL `detect_update` (high similarity, no supersede signal). Observability

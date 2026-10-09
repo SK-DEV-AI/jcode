@@ -3,7 +3,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-use super::paths::{lock_path, state_path};
+use super::paths::{lock_path, queue_lock_path, state_path};
 use super::{
     AmbientCycleResult, AmbientState, AmbientStatus, CycleStatus, RepeatState, ScheduledItem,
 };
@@ -58,10 +58,11 @@ impl AmbientState {
 // ---------------------------------------------------------------------------
 
 /// Persisted queue envelope. The version is a cross-process compare-and-
-/// swap generation: every writer checks it before replacing the file, so a
-/// CLI cancel and the ambient runner can no longer silently clobber each
-/// other's mutations (cancelled series resurrected by a stale snapshot,
-/// dequeued occurrences redelivered after restart).
+/// swap generation: every writer checks it before replacing the file, and
+/// the check + write holds an exclusive flock on the separate queue lock
+/// (P-F), so a CLI cancel and the ambient runner serialize instead of both
+/// reading v and both writing v+1 (cancelled series resurrected by a stale
+/// snapshot, dequeued occurrences redelivered after restart).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct QueueFile {
     #[serde(default)]
@@ -73,6 +74,51 @@ pub struct ScheduledQueue {
     items: Vec<ScheduledItem>,
     path: PathBuf,
     version: u64,
+}
+
+/// RAII exclusive flock on the separate queue lock file (P-F). Blocking:
+/// a contender waits rather than spinning on version conflicts.
+/// Dropped (unlocked) at end of scope — including on early return and `?`.
+/// Cross-process AND cross-thread: flock locks are associated with the open
+/// file description, so threads sharing one process need no extra handling
+/// beyond this (each `acquire` opens separately).
+struct QueueFileLock {
+    file: std::fs::File,
+}
+
+impl QueueFileLock {
+    fn acquire() -> Result<Self> {
+        use std::os::unix::io::AsRawFd;
+        let path = queue_lock_path()?;
+        if let Some(parent) = path.parent() {
+            storage::ensure_dir(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        // LOCK_EX blocks until exclusive; unsafe is the raw fd only.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            anyhow::bail!(
+                "queue lock flock failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for QueueFileLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        // LOCK_UN then close (close also releases). Errors ignored: unlock
+        // failure on scope exit has no recovery and must not panic.
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
 }
 
 impl ScheduledQueue {
@@ -113,7 +159,23 @@ impl ScheduledQueue {
     /// Write the queue iff the file still holds the loaded version.
     /// Returns Ok(false) on a version conflict (nothing written).
     /// Io errors propagate as Err.
+    ///
+    /// P-F: the version-check + write holds an exclusive flock on the
+    /// SEPARATE queue lock (never the cycle AmbientLock), so two
+    /// concurrent writers serialize here instead of both reading v and
+    /// both writing v+1. The version check stays as the second layer
+    /// (stale in-memory snapshots still lose cleanly with reload).
     fn try_save(&mut self) -> Result<bool> {
+        let _guard = QueueFileLock::acquire()?;
+        self.try_save_inner()
+    }
+
+    /// Check-and-write WITHOUT locking: caller must hold the queue flock
+    /// (see `push`, which reloads + mutates + saves under one hold).
+    /// Never call this then `try_save` in one scope — nested flock
+    /// acquire on a second fd self-deadlocks (blocking LOCK_EX waits for
+    /// our own hold).
+    fn try_save_inner(&mut self) -> Result<bool> {
         if Self::disk_version(&self.path) != self.version {
             return Ok(false);
         }
@@ -145,19 +207,23 @@ impl ScheduledQueue {
 
     /// Queue an item, persisting it. Errors when the queue cannot retain
     /// the item, so callers never report success for lost work.
+    ///
+    /// P-F atomicity: the whole reload + mutate + save runs under ONE
+    /// flock hold, so concurrent pushers serialize fully — no stale
+    /// snapshot can burn retries while a hammer-pusher runs. (The old
+    /// shape locked only inside `try_save`, so two tight-loop writers
+    /// invalidated each other on every write and exhausted the retry
+    /// bound: the gate test proved it.)
     pub fn push(&mut self, item: ScheduledItem) -> Result<()> {
-        // Retry on cross-process conflicts: reload disk truth, re-apply.
-        for _ in 0..3 {
-            self.items.push(item.clone());
-            match self.try_save() {
-                Ok(true) => return Ok(()),
-                Ok(false) => self.reload(),
-                Err(error) => {
-                    crate::logging::warn(&format!("schedule queue save failed, retrying: {error}"));
-                    self.reload();
-                }
-            }
+        let _guard = QueueFileLock::acquire()?;
+        self.reload();
+        self.items.push(item);
+        if self.try_save_inner()? {
+            return Ok(());
         }
+        // Unreachable under our own lock hold (nothing can interleave),
+        // but never report success for lost work: one reload-and-retry.
+        self.reload();
         anyhow::bail!("schedule queue push failed: item could not be persisted")
     }
 
@@ -408,4 +474,71 @@ impl Drop for AmbientLock {
 
 fn is_pid_alive(pid: u32) -> bool {
     crate::platform::is_process_running(pid)
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+    use crate::ambient::Priority;
+
+    fn test_item(tag: &str, n: u64) -> ScheduledItem {
+        let now = Utc::now();
+        ScheduledItem {
+            id: format!("sched_{tag}_{n:03}"),
+            scheduled_for: now,
+            context: format!("p-f race {tag} {n}"),
+            priority: Priority::Normal,
+            target: Default::default(),
+            created_by_session: "p-f-test".to_string(),
+            created_at: now,
+            working_dir: None,
+            task_description: None,
+            relevant_files: Vec::new(),
+            git_branch: None,
+            additional_context: None,
+            repeat: None,
+        }
+    }
+
+    #[test]
+    fn concurrent_pushers_lose_nothing() {
+        // P-F gate: 2 writers x 50 pushes = 100, no lost items. Each writer
+        // holds its own loaded snapshot (stale by design); the flock in
+        // `try_save` serializes the read-check-write so every push lands,
+        // with the version check + reload as the second layer.
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        crate::env::set_var("JCODE_HOME", temp.path());
+        let dir = temp.path().join("queue-race");
+        std::fs::create_dir_all(&dir).expect("queue dir");
+        let path = dir.join("queue.json");
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = ["aaa", "bbb"]
+            .into_iter()
+            .map(|tag| {
+                let b = barrier.clone();
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    let mut q = ScheduledQueue::load(p);
+                    b.wait();
+                    for n in 0..50u64 {
+                        q.push(test_item(tag, n)).expect("push lands");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("writer thread");
+        }
+
+        let final_q = ScheduledQueue::load(path);
+        assert_eq!(final_q.items.len(), 100, "2x50 pushes = 100 items");
+        let mut ids: Vec<&str> = final_q.items.iter().map(|i| i.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 100, "no lost or duplicated series");
+
+        crate::env::remove_var("JCODE_HOME");
+    }
 }

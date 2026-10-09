@@ -1205,7 +1205,7 @@ mod tests {
     async fn pre_request_oversized_stdout_keeps_veto() {
         let _guard = crate::storage::lock_test_env();
         let temp = tempfile::TempDir::new().expect("temp dir");
-        // Vetoes while spewing past the 1MB stdout cap: the rewrite must
+        // Vetoes while spewing past the 64MB stdout cap: the rewrite must
         // die, the abort must live.
         let veto = write_executable_script(
             temp.path(),

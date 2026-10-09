@@ -6,6 +6,13 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# Dirty-tree guard: this script does a destructive branch recreate; refuse
+# to run over uncommitted work rather than orphan it.
+if [ -n "$(git status --porcelain)" ]; then
+  echo "Dirty tree — commit or stash first; refusing to recreate branches." >&2
+  exit 1
+fi
+
 echo "=== fetch ==="
 git fetch origin
 git fetch fork
@@ -14,6 +21,8 @@ echo "=== recreate local/pr-stack off origin/master ==="
 # STACK.toml + tooling live on local/pr-stack, not origin/master: snapshot
 # them BEFORE the destructive recreate, then restore after.
 TOOLING_TMP=$(mktemp -d)
+# A conflict-exit leaks the tempdir without this (all `exit 1` paths below).
+trap 'rm -rf "$TOOLING_TMP"' EXIT
 for f in STACK.toml STACK.md gen-stack-md.sh update-pr-stack.sh; do
   [ -f "$f" ] && cp "$f" "$TOOLING_TMP/" || true
 done

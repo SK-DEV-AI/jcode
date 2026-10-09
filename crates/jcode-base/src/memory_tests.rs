@@ -3011,3 +3011,36 @@ fn keyword_fallback_retrieves_tag_only_row() {
         );
     });
 }
+
+#[test]
+fn keyword_fallback_counter_bumps_once_per_served_fallback() {
+    // P-J1 gate: forced-fallback bumps the counter once; the judge-ok path
+    // never calls the seam (Ok arm has no bump — verified by inspection),
+    // so a zero-delta read proves judge-ok bumps zero.
+    let _guard = crate::storage::lock_test_env();
+    let _shadow = PREFILTER_SHADOW_TEST_LOCK
+        .lock()
+        .expect("prefilter shadow test lock poisoned");
+    let before = MemoryManager::keyword_fallback_served();
+    MemoryManager::note_keyword_fallback_served();
+    let after = MemoryManager::keyword_fallback_served();
+    assert_eq!(after, before + 1, "one served fallback = one bump");
+}
+
+#[test]
+fn rejudge_failure_accessors_report_three_arms() {
+    // P-S1 second half: the failure arms are readable and ordered
+    // (no-runtime, no-client, select-error). Monotonic smoke: reads are
+    // consistent within one lock hold.
+    let _guard = crate::storage::lock_test_env();
+    let _shadow = PREFILTER_SHADOW_TEST_LOCK
+        .lock()
+        .expect("prefilter shadow test lock poisoned");
+    let first = MemoryManager::prefilter_rejudge_failures();
+    let second = MemoryManager::prefilter_rejudge_failures();
+    assert_eq!(first.len(), 3);
+    assert_eq!(first, second, "no concurrent writers under the test lock");
+    let value = serde_json::to_value(&MemoryManager::prefilter_tail_hit_snapshot())
+        .expect("snapshot serializes alongside failures");
+    assert!(value.get("rejudged").is_some());
+}

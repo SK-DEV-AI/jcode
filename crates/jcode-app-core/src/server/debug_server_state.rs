@@ -227,9 +227,37 @@ pub(super) async fn maybe_handle_server_state_command(
         // Attribution of no-LLM memory-mode conversions: how often a surfacing
         // turn ran the LLM judge vs converted (intended opt-out/cadence vs the
         // degradations we drive to zero). See `memory_judge_metrics`.
+        // Plus the R1 keyword-fallback count (P-J1: recall turns served
+        // without any judge) and the re-judge failure arms (P-S1: sampled
+        // tails that never reached a log line).
+        let rejudge_failures = jcode_base::memory::MemoryManager::prefilter_rejudge_failures();
+        // Flat merge: the existing snapshot fields stay top-level (past
+        // consumers read them flat); the four new counters join beside
+        // them. Nested would break every existing reader.
+        let mut payload = serde_json::to_value(jcode_base::memory_judge_metrics::snapshot())
+            .unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(map) = payload.as_object_mut() {
+            map.insert(
+                "keyword_fallback_served".to_string(),
+                serde_json::json!(
+                    jcode_base::memory::MemoryManager::keyword_fallback_served()
+                ),
+            );
+            map.insert(
+                "rejudge_skipped_no_runtime".to_string(),
+                serde_json::json!(rejudge_failures[0]),
+            );
+            map.insert(
+                "rejudge_failed_no_client".to_string(),
+                serde_json::json!(rejudge_failures[1]),
+            );
+            map.insert(
+                "rejudge_failed_select".to_string(),
+                serde_json::json!(rejudge_failures[2]),
+            );
+        }
         return Ok(Some(
-            serde_json::to_string_pretty(&jcode_base::memory_judge_metrics::snapshot())
-                .unwrap_or_else(|_| "{}".to_string()),
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()),
         ));
     }
 
