@@ -199,6 +199,11 @@ fn agents_md_distinct_project_and_global_files_are_both_loaded() {
 
 #[test]
 fn captured_agents_md_keeps_split_prompt_stable_after_file_write() {
+    // Env lock + JCODE_HOME pin: same parallel flake family as the C2
+    // golden test (cfg(test) config re-reads env per call).
+    let _guard = crate::storage::lock_test_env();
+    let home_dir = tempfile::TempDir::new().unwrap();
+    crate::env::set_var("JCODE_HOME", home_dir.path());
     let project_dir = tempfile::TempDir::new().unwrap();
     let agents_md = project_dir.path().join("AGENTS.md");
     std::fs::write(&agents_md, "original session instructions").unwrap();
@@ -247,6 +252,7 @@ fn captured_agents_md_keeps_split_prompt_stable_after_file_write() {
             .contains("instructions written during the session")
     );
     assert_ne!(before.static_part, next_session.static_part);
+    crate::env::remove_var("JCODE_HOME");
 }
 
 #[test]
@@ -928,6 +934,13 @@ fn progress_md_lives_in_dynamic_part_leaving_static_byte_identical() {
     // V1: PROGRESS.md is model-written state. Adding the file must not move
     // a single byte of the cached static prefix; the state rides uncached in
     // dynamic_parts, ordered before the memory block.
+    //
+    // Env lock + JCODE_HOME pin: same parallel flake as the C2 golden test
+    // (cfg(test) config re-reads env per call; a parallel JCODE_HOME swap
+    // between the two builds moves static bytes).
+    let _guard = crate::storage::lock_test_env();
+    let home_dir = tempfile::TempDir::new().unwrap();
+    crate::env::set_var("JCODE_HOME", home_dir.path());
     let project_dir = tempfile::TempDir::new().unwrap();
     std::fs::write(project_dir.path().join("AGENTS.md"), "project instructions").unwrap();
     let without_progress = load_agents_md_files_from_dirs(project_dir.path(), None);
@@ -975,6 +988,7 @@ fn progress_md_lives_in_dynamic_part_leaving_static_byte_identical() {
         "dynamic was: {}",
         with_memory.dynamic_part
     );
+    crate::env::remove_var("JCODE_HOME");
 }
 
 #[test]
@@ -1012,6 +1026,14 @@ fn cache_prefix_golden_static_stable_across_memory_change() {
     // movement fails this test. Clock skew needs no simulation: static
     // embeds no timestamps (verified by inspection — no Utc/now in the
     // static assembly), so back-to-back builds are the skew case.
+    //
+    // Env lock + JCODE_HOME pin (established pattern): in cfg(test) the
+    // global config re-reads env on EVERY call, so a parallel test's
+    // JCODE_HOME swap between our two builds would move static bytes
+    // (mermaid flag etc.) and flake all three prompt stability tests.
+    let _guard = crate::storage::lock_test_env();
+    let home_dir = tempfile::TempDir::new().unwrap();
+    crate::env::set_var("JCODE_HOME", home_dir.path());
     let project_dir = tempfile::TempDir::new().unwrap();
     std::fs::write(project_dir.path().join("AGENTS.md"), "stable instructions").unwrap();
     let snapshot = load_agents_md_files_from_dirs(project_dir.path(), None);
@@ -1045,4 +1067,5 @@ fn cache_prefix_golden_static_stable_across_memory_change() {
         after.dynamic_part.contains("completely different"),
         "new memory set must surface in dynamic"
     );
+    crate::env::remove_var("JCODE_HOME");
 }
