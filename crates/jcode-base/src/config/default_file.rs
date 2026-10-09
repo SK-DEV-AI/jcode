@@ -44,6 +44,11 @@ model_switch_prev = "ctrl+shift+tab"
 effort_increase = "@EFFORT_INCREASE@"
 effort_decrease = "@EFFORT_DECREASE@"
 
+# Speed tier switching: Standard -> Fast -> Ultrafast (OpenAI), Fast on/off elsewhere.
+# Ctrl/Cmd+Up/Down still recall prompt history.
+speed_increase = "alt+up"
+speed_decrease = "alt+down"
+
 # Centered mode toggle key
 centered_toggle = "alt+c"
 
@@ -363,6 +368,12 @@ disable_base_tools = false
 # kept only so existing configs still parse.
 mcp_tools = "auto"
 mcp_tools_token_threshold = 8000
+# Experimental, opt-in Codemode. Adds a `codemode` tool that runs
+# model-written JavaScript in an embedded QuickJS sandbox. Scripts call any
+# other tool (including MCP tools) via `await tools.<name>(args)`, chain and
+# parallelize calls, and keep intermediate results out of the conversation.
+# Env override: JCODE_CODEMODE=1.
+codemode = false
 
 [acp]
 # Agent Client Protocol adapter compatibility profile: standard, extended, or full.
@@ -683,6 +694,8 @@ swarm_max_concurrent_agents = 32
 # pre_tool_timeout_ms = 5000
 #
 # Runs after each tool call. Extra fields: JCODE_HOOK_TOOL_NAME,
+# JCODE_HOOK_TOOL_CALL_ID, JCODE_HOOK_TOOL_INPUT (tool input JSON, 16 KB cap),
+# JCODE_HOOK_TOUCHED_PATHS (newline-separated absolute paths),
 # JCODE_HOOK_STATUS, JCODE_HOOK_DURATION_MS, JCODE_HOOK_OUTPUT_BYTES,
 # JCODE_HOOK_ERROR.
 # post_tool = ""
@@ -714,6 +727,12 @@ swarm_max_concurrent_agents = 32
 #
 # Max milliseconds to wait for pre_request before failing open (default: 5000).
 # pre_request_timeout_ms = 5000
+#
+# Synchronous hook after each successful tool call. Same fields as post_tool,
+# full tool input JSON on stdin. Anything it prints to stdout is appended to
+# the tool result the model sees, so linters can report findings inline.
+# post_tool_feedback = "~/bin/jcode-vale"
+# post_tool_feedback_timeout_ms = 10000
 
 [ambient]
 # Ambient mode: background agent that maintains your codebase

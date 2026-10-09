@@ -1823,9 +1823,12 @@ pub(super) async fn handle_client(
                         &swarm_event_tx,
                     )
                     .await;
-                    if let Some(snapshot) = try_available_models_snapshot(&agent) {
-                        last_available_models_snapshot = Some(snapshot);
-                    }
+                    // No catalog dedup baseline here. A fresh subscribe sends
+                    // no catalog to the client (History does, and GetHistory
+                    // records the baseline right after). Building the snapshot
+                    // here cost ~200ms on a cold server and sat directly in
+                    // front of the client's GetHistory, delaying first paint.
+                    last_available_models_snapshot = None;
                 }
                 client_subscribed = true;
                 provisional_session = false;
@@ -3554,6 +3557,18 @@ async fn cancel_processing_message(
         .as_deref()
         .unwrap_or(session_control.session_id.as_str())
         .to_string();
+    // Stopping a session also stops the workers it spawned. This runs first
+    // and on every path, including the idle one: a coordinator waiting on
+    // `await_members` has no running turn of its own while its workers do.
+    super::swarm::cancel_spawned_descendant_turns(
+        &session_control.session_id,
+        swarm.members,
+        swarm.swarms_by_id,
+        Some(swarm.event_history),
+        Some(swarm.event_counter),
+        Some(swarm.event_tx),
+    )
+    .await;
     crate::logging::info(&format!(
         "SERVER_INTERRUPT_CANCEL_RECEIVED request_id={:?} session={} control_session={} client_processing={} message_id={:?} has_task={} decoded_age_ms={:?}",
         request_id,

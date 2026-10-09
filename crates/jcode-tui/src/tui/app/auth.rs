@@ -1026,8 +1026,7 @@ impl App {
                 )));
                 // Keep account-sensitive UI state in sync immediately.
                 crate::auth::AuthStatus::invalidate_cache();
-                self.context_limit = self.provider.context_window() as u64;
-                self.context_warning_shown = false;
+                self.set_context_limit_and_sync_budget(self.provider.context_window());
             }
             Err(e) => {
                 self.push_display_message(DisplayMessage::error(format!(
@@ -1098,8 +1097,7 @@ impl App {
                     label
                 )));
                 crate::auth::AuthStatus::invalidate_cache();
-                self.context_limit = self.provider.context_window() as u64;
-                self.context_warning_shown = false;
+                self.set_context_limit_and_sync_budget(self.provider.context_window());
             }
             Err(e) => {
                 self.push_display_message(DisplayMessage::error(format!(
@@ -2293,70 +2291,74 @@ impl App {
                     ],
                 );
 
-                let save_result: anyhow::Result<()> =
-                    if let Some(resolved) = resolved_openai_compatible.as_ref() {
-                        (|| {
-                            if resolved.requires_api_key {
+                let save_result: anyhow::Result<()> = if let Some(resolved) =
+                    resolved_openai_compatible.as_ref()
+                {
+                    (|| {
+                        if resolved.requires_api_key {
+                            crate::provider_catalog::save_env_value_to_env_file(
+                                crate::provider_catalog::OPENAI_COMPAT_LOCAL_ENABLED_ENV,
+                                &resolved.env_file,
+                                None,
+                            )?;
+                            crate::provider_catalog::save_named_api_key(
+                                &resolved.env_file,
+                                &resolved.api_key_env,
+                                key.trim(),
+                            )
+                        } else {
+                            crate::provider_catalog::save_env_value_to_env_file(
+                                crate::provider_catalog::OPENAI_COMPAT_LOCAL_ENABLED_ENV,
+                                &resolved.env_file,
+                                Some("1"),
+                            )?;
+                            if key.trim().is_empty() {
                                 crate::provider_catalog::save_env_value_to_env_file(
-                                    crate::provider_catalog::OPENAI_COMPAT_LOCAL_ENABLED_ENV,
+                                    &resolved.api_key_env,
                                     &resolved.env_file,
                                     None,
-                                )?;
-                                crate::provider_catalog::save_env_value_to_env_file(
-                                    &resolved.api_key_env,
-                                    &resolved.env_file,
-                                    Some(key.trim()),
                                 )
                             } else {
-                                crate::provider_catalog::save_env_value_to_env_file(
-                                    crate::provider_catalog::OPENAI_COMPAT_LOCAL_ENABLED_ENV,
+                                crate::provider_catalog::save_named_api_key(
                                     &resolved.env_file,
-                                    Some("1"),
-                                )?;
-                                crate::provider_catalog::save_env_value_to_env_file(
                                     &resolved.api_key_env,
-                                    &resolved.env_file,
-                                    if key.trim().is_empty() {
-                                        None
-                                    } else {
-                                        Some(key.trim())
-                                    },
+                                    key.trim(),
                                 )
                             }
-                        })()
-                    } else if key_name == crate::subscription_catalog::JCODE_API_KEY_ENV {
-                        (|| {
-                            let mut content = format!("{}={}\n", key_name, key);
-                            if let Some(base) = crate::subscription_catalog::configured_api_base() {
-                                content.push_str(&format!(
-                                    "{}={}\n",
-                                    crate::subscription_catalog::JCODE_API_BASE_ENV,
-                                    base
-                                ));
-                            }
+                        }
+                    })()
+                } else if key_name == crate::subscription_catalog::JCODE_API_KEY_ENV {
+                    (|| {
+                        let mut content = format!("{}={}\n", key_name, key);
+                        if let Some(base) = crate::subscription_catalog::configured_api_base() {
+                            content.push_str(&format!(
+                                "{}={}\n",
+                                crate::subscription_catalog::JCODE_API_BASE_ENV,
+                                base
+                            ));
+                        }
 
-                            let config_dir = crate::storage::app_config_dir()?;
-                            std::fs::create_dir_all(&config_dir)?;
-                            crate::platform::set_directory_permissions_owner_only(&config_dir)?;
+                        let config_dir = crate::storage::app_config_dir()?;
+                        std::fs::create_dir_all(&config_dir)?;
+                        crate::platform::set_directory_permissions_owner_only(&config_dir)?;
 
-                            let file_path = config_dir.join(&env_file);
-                            std::fs::write(&file_path, content)?;
-                            crate::platform::set_permissions_owner_only(&file_path)?;
-                            crate::env::set_var(&key_name, &key);
-                            Ok(())
-                        })()
-                    } else if key_name == crate::provider::bedrock::API_KEY_ENV {
-                        (|| {
-                            Self::save_named_api_key(&env_file, &key_name, &key)?;
-                            crate::provider_catalog::save_env_value_to_env_file(
-                                crate::provider::bedrock::REGION_ENV,
-                                &env_file,
-                                Some("us-east-2"),
-                            )
-                        })()
-                    } else {
-                        Self::save_named_api_key(&env_file, &key_name, &key)
-                    };
+                        let file_path = config_dir.join(&env_file);
+                        std::fs::write(&file_path, content)?;
+                        crate::platform::set_permissions_owner_only(&file_path)?;
+                        Ok(())
+                    })()
+                } else if key_name == crate::provider::bedrock::API_KEY_ENV {
+                    (|| {
+                        crate::provider_catalog::save_named_api_key(&env_file, &key_name, &key)?;
+                        crate::provider_catalog::save_env_value_to_env_file(
+                            crate::provider::bedrock::REGION_ENV,
+                            &env_file,
+                            Some("us-east-2"),
+                        )
+                    })()
+                } else {
+                    crate::provider_catalog::save_named_api_key(&env_file, &key_name, &key)
+                };
 
                 match save_result {
                     Ok(()) => {
@@ -3370,12 +3372,6 @@ impl App {
         ))
     }
 
-    fn save_named_api_key(env_file: &str, key_name: &str, key: &str) -> anyhow::Result<()> {
-        // File only (#1386): delegate to the shared helper (no process-env
-        // copy). Validation lives there too.
-        crate::provider_catalog::save_named_api_key(env_file, key_name, key)
-    }
-
     fn save_azure_config(
         endpoint: &str,
         model: &str,
@@ -3400,8 +3396,6 @@ impl App {
             Some(if use_entra { "1" } else { "0" }),
         )?;
         if let Some(api_key) = api_key {
-            // File only (#1386): endpoint/model/entra above stay mirrored
-            // (ambient config); the SECRET must not enter process env.
             crate::provider_catalog::save_named_api_key(
                 azure::ENV_FILE,
                 azure::API_KEY_ENV,
@@ -3480,7 +3474,6 @@ fn save_tui_openai_compatible_key(
             &resolved.env_file,
             None,
         )?;
-        // File only (#1386): the SECRET must not enter process env.
         crate::provider_catalog::save_named_api_key(
             &resolved.env_file,
             &resolved.api_key_env,
@@ -3492,15 +3485,19 @@ fn save_tui_openai_compatible_key(
             &resolved.env_file,
             Some("1"),
         )?;
-        crate::provider_catalog::save_env_value_to_env_file(
-            &resolved.api_key_env,
-            &resolved.env_file,
-            if key.trim().is_empty() {
-                None
-            } else {
-                Some(key.trim())
-            },
-        )?;
+        if key.trim().is_empty() {
+            crate::provider_catalog::save_env_value_to_env_file(
+                &resolved.api_key_env,
+                &resolved.env_file,
+                None,
+            )?;
+        } else {
+            crate::provider_catalog::save_named_api_key(
+                &resolved.env_file,
+                &resolved.api_key_env,
+                key.trim(),
+            )?;
+        }
     }
     Ok(resolved)
 }

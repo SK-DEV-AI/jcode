@@ -9,7 +9,7 @@ use crate::config::{
 };
 use crate::provider_catalog::{
     api_base_uses_localhost, is_safe_env_file_name, is_safe_env_key_name, normalize_api_base,
-    resolve_login_provider,
+    resolve_login_provider, save_named_api_key,
 };
 
 #[derive(Debug)]
@@ -151,7 +151,7 @@ pub(crate) fn configure_provider_profile(
     ) {
         // File only (#1386): `jcode provider add --api-key` must not copy
         // the secret into the process env.
-        crate::provider_catalog::save_named_api_key(file_name, env_key, key)?;
+        save_named_api_key(file_name, env_key, key)?;
     }
     let api_key_stored = api_key.is_some() && env_file.is_some();
 

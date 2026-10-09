@@ -231,36 +231,21 @@ pub fn save_env_value_to_env_file(
     Ok(())
 }
 
-/// Save a SECRET to its env file WITHOUT copying it into the process
-/// environment (upstream #1386 port, fork-native shape).
+/// Persist a named API key to its provider env file, file-only.
 ///
-/// `save_env_value_to_env_file` above mirrors every write into
-/// `process env`, which is correct for ambient config (regions, model
-/// names) but wrong for credentials: the env copy leaks into child
-/// processes AND shadows later file edits (a long-lived server keeps
-/// serving the stale pasted key after the user corrects the file).
-/// Secret callers (login keys, provider add, key migration, Cursor,
-/// Gemini, Azure) use this; region/config callers stay on the old
-/// helper. Readers must use the file-first loader
-/// (`load_env_value_from_config_file`), never the env-preferring one,
-/// or the fix is void.
-pub fn save_named_api_key(
-    file_name: &str,
-    env_key: &str,
-    key: &str,
-) -> anyhow::Result<()> {
-    if !is_safe_env_key_name(env_key) {
-        anyhow::bail!("Invalid variable name: {}", env_key);
+/// Deliberately unlike [`save_env_value_to_env_file`]: no process env write.
+/// Env wins over file in [`load_api_key_from_env_or_config`], so a `set_var`
+/// here would shadow later file edits until restart (issue #1386).
+pub fn save_named_api_key(env_file: &str, key_name: &str, key: &str) -> anyhow::Result<()> {
+    if !is_safe_env_key_name(key_name) {
+        anyhow::bail!("Invalid API key variable name: {}", key_name);
     }
-    if !is_safe_env_file_name(file_name) {
-        anyhow::bail!("Invalid env file name: {}", file_name);
+    if !is_safe_env_file_name(env_file) {
+        anyhow::bail!("Invalid env file name: {}", env_file);
     }
 
-    let config_dir = jcode_storage::app_config_dir()?;
-    let file_path = config_dir.join(file_name);
-    jcode_storage::upsert_env_file_value(&file_path, env_key, Some(key))?;
-    // File only: NO set_var. `load_api_key_from_env_or_config` falls back
-    // to this file, so the saved key resolves without an env copy.
+    let file_path = jcode_storage::app_config_dir()?.join(env_file);
+    jcode_storage::upsert_env_file_value(&file_path, key_name, Some(key))?;
     Ok(())
 }
 
@@ -380,6 +365,54 @@ mod tests {
     }
 
     #[test]
+    fn save_named_api_key_writes_file_without_poisoning_process_env() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = EnvGuard::new(&["JCODE_HOME", "TEST_NAMED_API_KEY"]);
+        jcode_core::env::set_var("JCODE_HOME", temp.path());
+
+        save_named_api_key("test-named.env", "TEST_NAMED_API_KEY", "sk-live").expect("save key");
+
+        assert_eq!(
+            load_api_key_from_env_or_config("TEST_NAMED_API_KEY", "test-named.env").as_deref(),
+            Some("sk-live"),
+            "the env file must be the source of truth"
+        );
+        assert!(
+            std::env::var_os("TEST_NAMED_API_KEY").is_none(),
+            "saving must not poison the process env"
+        );
+    }
+
+    /// The #1386 scenario end to end: a key pasted in `/login`, then corrected
+    /// by editing the env file, must take effect on the next lookup without a
+    /// restart.
+    #[test]
+    fn corrected_env_file_wins_after_a_saved_key() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = EnvGuard::new(&["JCODE_HOME", "TEST_CORRECTED_API_KEY"]);
+        jcode_core::env::set_var("JCODE_HOME", temp.path());
+
+        save_named_api_key("test-corrected.env", "TEST_CORRECTED_API_KEY", "sk-wrong")
+            .expect("save pasted key");
+        let file_path = jcode_storage::app_config_dir()
+            .expect("config dir")
+            .join("test-corrected.env");
+        jcode_storage::upsert_env_file_value(
+            &file_path,
+            "TEST_CORRECTED_API_KEY",
+            Some("sk-corrected"),
+        )
+        .expect("edit env file");
+
+        assert_eq!(
+            load_api_key_from_env_or_config("TEST_CORRECTED_API_KEY", "test-corrected.env")
+                .as_deref(),
+            Some("sk-corrected"),
+            "an edited env file must not be shadowed by the earlier save"
+        );
+    }
+
+    #[test]
     fn sanitize_strips_unicode_invisible_characters() {
         // Zero-width space, BOM, NBSP, en space around the value.
         assert_eq!(
@@ -436,45 +469,6 @@ mod tests {
             load_api_key_from_env_or_config("JCODE_PROVIDER_BAR_API_KEY", "provider-bar.env")
                 .as_deref(),
             Some("sk-env-key")
-        );
-    }
-
-    /// Upstream #1386 regression (fork-native): a key saved via the
-    /// file-only helper must NOT appear in the process env, and a later
-    /// file edit must win on the next lookup without a restart (the old
-    /// env-mirroring shape served the stale pasted key forever).
-    #[test]
-    fn file_only_save_never_touches_process_env() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _guard = EnvGuard::new(&["JCODE_HOME", "TEST_FILE_ONLY_KEY"]);
-        jcode_core::env::set_var("JCODE_HOME", temp.path());
-        jcode_core::env::remove_var("TEST_FILE_ONLY_KEY");
-
-        save_named_api_key("test-file-only.env", "TEST_FILE_ONLY_KEY", "sk-saved")
-            .expect("file-only save");
-        assert!(
-            std::env::var_os("TEST_FILE_ONLY_KEY").is_none(),
-            "saved secret must not leak into the process env"
-        );
-        assert_eq!(
-            load_api_key_from_env_or_config("TEST_FILE_ONLY_KEY", "test-file-only.env")
-                .as_deref(),
-            Some("sk-saved"),
-            "file fallback resolves the saved key"
-        );
-
-        // Correct the file (user edits); the corrected value wins
-        // immediately — no restart, no stale env shadow.
-        let file_path = jcode_storage::app_config_dir()
-            .expect("config dir")
-            .join("test-file-only.env");
-        jcode_storage::upsert_env_file_value(&file_path, "TEST_FILE_ONLY_KEY", Some("sk-fixed"))
-            .expect("edit env file");
-        assert_eq!(
-            load_api_key_from_env_or_config("TEST_FILE_ONLY_KEY", "test-file-only.env")
-                .as_deref(),
-            Some("sk-fixed"),
-            "corrected file wins without restart"
         );
     }
 

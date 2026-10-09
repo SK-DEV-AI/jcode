@@ -196,6 +196,15 @@ pub fn read_vscdb_machine_id() -> Result<String> {
     read_vscdb_key(&db_path, "storage.serviceMachineId")
 }
 
+/// The email Cursor IDE is signed in with, read from its local state. Only
+/// the address is read, never a token.
+pub fn vscdb_cached_email() -> Option<String> {
+    let path = cursor_vscdb_paths()
+        .into_iter()
+        .find(|path| path.exists())?;
+    read_vscdb_key(&path, "cursorAuth/cachedEmail").ok()
+}
+
 /// Find the Cursor vscdb file on this platform.
 fn find_cursor_vscdb() -> Result<PathBuf> {
     let candidates = cursor_vscdb_paths();
@@ -296,10 +305,10 @@ pub fn load_api_key() -> Result<String> {
 
 /// Save a Cursor API key to `~/.config/jcode/cursor.env`.
 pub fn save_api_key(key: &str) -> Result<()> {
-    // File only (#1386): the process-env copy would shadow later file
-    // edits and leak into child processes. `load_api_key` falls back to
-    // this file.
-    crate::provider_catalog::save_named_api_key("cursor.env", "CURSOR_API_KEY", key)?;
+    let file_path = config_file_path()?;
+    crate::storage::upsert_env_file_value(&file_path, "CURSOR_API_KEY", Some(key))?;
+    // File only (#1386): `load_api_key` falls back to this file, and a process
+    // env copy would shadow later edits and leak into child processes.
     Ok(())
 }
 
@@ -338,8 +347,8 @@ pub fn cursor_auth_file_path() -> Result<PathBuf> {
 
     #[cfg(target_os = "macos")]
     {
-        return crate::storage::user_home_path(".cursor/auth.json")
-            .context("No home directory found for Cursor auth.json");
+        crate::storage::user_home_path(".cursor/auth.json")
+            .context("No home directory found for Cursor auth.json")
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]

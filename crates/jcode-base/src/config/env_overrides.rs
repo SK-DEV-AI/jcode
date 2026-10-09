@@ -39,6 +39,12 @@ impl Config {
         if let Ok(v) = std::env::var("JCODE_EFFORT_DECREASE_KEY") {
             self.keybindings.effort_decrease = v;
         }
+        if let Ok(v) = std::env::var("JCODE_SPEED_INCREASE_KEY") {
+            self.keybindings.speed_increase = v;
+        }
+        if let Ok(v) = std::env::var("JCODE_SPEED_DECREASE_KEY") {
+            self.keybindings.speed_decrease = v;
+        }
         if let Ok(v) = std::env::var("JCODE_CENTERED_TOGGLE_KEY") {
             self.keybindings.centered_toggle = v;
         }
@@ -145,6 +151,11 @@ impl Config {
             && let Ok(parsed) = v.trim().parse::<usize>()
         {
             self.tools.mcp_tools_token_threshold = parsed;
+        }
+        if let Ok(v) = std::env::var("JCODE_CODEMODE")
+            && let Some(parsed) = parse_env_bool(&v)
+        {
+            self.tools.codemode = parsed;
         }
 
         // Compaction / retention
@@ -621,6 +632,15 @@ impl Config {
             "JCODE_HOOK_COMPACTION_EMERGENCY",
         );
         hook_env_override(&mut self.hooks.pre_request, "JCODE_HOOK_PRE_REQUEST");
+        hook_env_override(
+            &mut self.hooks.post_tool_feedback,
+            "JCODE_HOOK_POST_TOOL_FEEDBACK",
+        );
+        if let Ok(v) = std::env::var("JCODE_HOOK_POST_TOOL_FEEDBACK_TIMEOUT_MS")
+            && let Ok(parsed) = v.trim().parse::<u64>()
+        {
+            self.hooks.post_tool_feedback_timeout_ms = parsed;
+        }
         if let Ok(v) = std::env::var("JCODE_HOOK_PRE_TOOL_TIMEOUT_MS") {
             if let Ok(parsed) = v.trim().parse::<u64>() {
                 self.hooks.pre_tool_timeout_ms = parsed;
