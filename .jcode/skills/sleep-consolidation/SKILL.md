@@ -46,7 +46,10 @@ write them into memory files, stop and say so.
    cycle ~12h out via the existing ambient scheduled queue
    (`schedule_ambient` with `wake_in_minutes: 720`, context naming this
    skill). The 12h default follows the Reddit dreaming cadence; tighten
-   only with evidence of proposal starvation.
+   only with evidence of proposal starvation. NOTE (2026-10-09): no
+   scheduler home is installed yet — nothing invokes this skill on a
+   cadence today; the 12h cycle is proposed, not live. Run by hand
+   until the first reader + producer bridge lands (QUEUED.md substrate).
 
 ## Rules
 

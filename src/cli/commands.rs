@@ -1847,11 +1847,19 @@ async fn run_memory_command_for_dir(
 
 pub fn run_memory_prefilter_stats_command(json: bool) -> Result<()> {
     let snapshot = memory::MemoryManager::prefilter_shadow_snapshot();
+    // Persisted window: the flip decision reads this, NOT the atomics
+    // above (a fresh CLI process starts with zeroed counters; these log
+    // lines survive daemon restarts). Live-split only: the flip bar is
+    // test-split gated.
+    let window = crate::memory_log::read_prefilter_window(true);
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&snapshot)
-                .context("serialize prefilter shadow stats")?
+            serde_json::to_string_pretty(&serde_json::json!({
+                "process_counters": snapshot,
+                "persisted_window_live": window,
+            }))
+            .unwrap_or_else(|_| "{}".to_string())
         );
     } else {
         println!("Memory Prefilter Shadow Stats:");
@@ -1861,6 +1869,20 @@ pub fn run_memory_prefilter_stats_command(json: bool) -> Result<()> {
         println!("  Shadow-sampled: {}", snapshot.shadow_sampled);
         println!("\nDropped tail:");
         println!("  {}", snapshot.dropped_tail_summary());
+        println!("\nPersisted window (live split, survives restarts):");
+        println!("  Re-judged:      {}", window.rejudged);
+        println!("  Tail hits:      {}", window.tail_hits);
+        println!("  Tail-hit rate:  {:.4}", window.tail_hit);
+        println!("  Wilson upper95: {:.4}", window.tail_hit_upper_95);
+        if window.dates.is_empty() {
+            println!("  Dates:          (no live re-judge lines yet)");
+        } else {
+            println!(
+                "  Dates:          {} ({} files)",
+                window.dates.join(", "),
+                window.files_scanned
+            );
+        }
     }
     Ok(())
 }

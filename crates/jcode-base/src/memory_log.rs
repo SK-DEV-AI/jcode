@@ -445,6 +445,116 @@ pub fn log_prefilter_rejudge(
     );
 }
 
+/// Aggregated tail-hit window over the persisted `memory-events-*.jsonl`
+/// `prefilter_shadow_rejudge` lines (SHADOW-GATE Metric 2 flip input).
+///
+/// The flip decision reads THIS, not the in-process atomics: a fresh CLI
+/// process starts with zeroed counters, while these log lines survive
+/// daemon restarts (14-day retention). Malformed lines and non-rejudge
+/// events are skipped, never fatal. `live_only` gates on the `"live"`
+/// split tag (the flip bar is test-split only).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PrefilterWindowAggregate {
+    /// `prefilter_shadow_rejudge` lines read (after the split filter).
+    pub rejudged: u64,
+    /// Lines with `tail_accepts > 0` (query-level tail hit).
+    pub tail_hits: u64,
+    /// `tail_hits / rejudged` (0.0 when the window is empty).
+    pub tail_hit: f64,
+    /// Wilson 95% upper bound on the rate (1.0 when empty: vacuous).
+    pub tail_hit_upper_95: f64,
+    /// Distinct dates (YYYY-MM-DD) contributing lines.
+    pub dates: Vec<String>,
+    /// Files scanned (for the report footer).
+    pub files_scanned: u64,
+}
+
+impl PrefilterWindowAggregate {
+    /// Empty window: zero rate, vacuous bound.
+    pub fn empty() -> Self {
+        Self {
+            rejudged: 0,
+            tail_hits: 0,
+            tail_hit: 0.0,
+            tail_hit_upper_95: 1.0,
+            dates: Vec::new(),
+            files_scanned: 0,
+        }
+    }
+}
+
+/// Read the persisted tail-hit window: scan every
+/// `memory-events-*.jsonl` in the log dir, count `prefilter_shadow_rejudge`
+/// lines (optionally `split_tag == "live"` only), and aggregate with the
+/// same Wilson bound the in-process snapshot uses. Pure file I/O, no
+/// scoring, no mutation.
+pub fn read_prefilter_window(live_only: bool) -> PrefilterWindowAggregate {
+    let Some(dir) = log_dir() else {
+        return PrefilterWindowAggregate::empty();
+    };
+    read_prefilter_window_in(&dir, live_only)
+}
+
+/// Core of [`read_prefilter_window`], parameterized on the directory for
+/// unit testing without touching the real log directory.
+pub fn read_prefilter_window_in(
+    dir: &std::path::Path,
+    live_only: bool,
+) -> PrefilterWindowAggregate {
+    let mut agg = PrefilterWindowAggregate::empty();
+    let mut dates: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return agg;
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with("memory-events-") && n.ends_with(".jsonl"))
+        .collect();
+    names.sort();
+    for name in names {
+        agg.files_scanned += 1;
+        let Ok(content) = std::fs::read_to_string(dir.join(&name)) else {
+            continue;
+        };
+        for line in content.lines() {
+            let Ok(entry): Result<serde_json::Value, _> = serde_json::from_str(line) else {
+                continue;
+            };
+            if entry.get("event").and_then(|v| v.as_str()) != Some("prefilter_shadow_rejudge") {
+                continue;
+            }
+            let detail = entry.get("detail");
+            if live_only
+                && detail.and_then(|d| d.get("split_tag")).and_then(|v| v.as_str()) != Some("live")
+            {
+                continue;
+            }
+            let accepts = detail
+                .and_then(|d| d.get("tail_accepts"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            agg.rejudged += 1;
+            if accepts > 0 {
+                agg.tail_hits += 1;
+            }
+            if let Some(ts) = entry.get("timestamp").and_then(|v| v.as_str())
+                && ts.len() >= 10
+            {
+                dates.insert(ts[..10].to_string());
+            }
+        }
+    }
+    agg.tail_hit = if agg.rejudged == 0 {
+        0.0
+    } else {
+        agg.tail_hits as f64 / agg.rejudged as f64
+    };
+    agg.tail_hit_upper_95 = crate::memory::MemoryManager::wilson_upper_95(agg.tail_hits, agg.rejudged);
+    agg.dates = dates.into_iter().collect();
+    agg
+}
+
 /// Remove `memory-events-*.jsonl` files older than the documented 14-day
 /// retention window. The general log rotation deliberately leaves these files
 /// alone (they are analysis data, not debug logs), so this is the only place
@@ -524,6 +634,103 @@ mod tests {
             "non-memory files are out of scope for this cleanup"
         );
 
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    fn window_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jcode-mem-window-test-{}-{}-{}",
+            std::process::id(),
+            tag,
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn write_window_file(dir: &std::path::Path, name: &str, lines: &[&str]) {
+        let mut f = File::create(dir.join(name)).expect("create");
+        for line in lines {
+            writeln!(f, "{line}").expect("write line");
+        }
+    }
+
+    fn rejudge_line(ts: &str, hash: &str, split: &str, accepts: u64) -> String {
+        serde_json::json!({
+            "timestamp": ts,
+            "session_id": null,
+            "event": "prefilter_shadow_rejudge",
+            "detail": {
+                "query_hash": hash,
+                "split_tag": split,
+                "tail_accepts": accepts,
+                "tail_hit": accepts > 0,
+                "rate": 0.01,
+            },
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn prefilter_window_aggregates_live_split_with_wilson() {
+        let dir = window_test_dir("live");
+        write_window_file(
+            &dir,
+            "memory-events-2026-10-08.jsonl",
+            &[
+                &rejudge_line("2026-10-08T10:00:00.000+0000", "aaa", "live", 2),
+                &rejudge_line("2026-10-08T10:01:00.000+0000", "bbb", "live", 0),
+                &rejudge_line("2026-10-08T10:02:00.000+0000", "ccc", "train", 5),
+                r#"{"timestamp":"2026-10-08T10:03:00.000+0000","event":"memory_injected","detail":{}}"#,
+                "not json at all",
+            ],
+        );
+
+        // live_only: the train line is excluded; the foreign event and the
+        // malformed line are skipped, never fatal.
+        let agg = read_prefilter_window_in(&dir, true);
+        assert_eq!(agg.rejudged, 2);
+        assert_eq!(agg.tail_hits, 1);
+        assert!((agg.tail_hit - 0.5).abs() < 1e-9);
+        assert_eq!(agg.dates, vec!["2026-10-08".to_string()]);
+        assert_eq!(agg.files_scanned, 1);
+        let expected_upper =
+            crate::memory::MemoryManager::wilson_upper_95(1, 2);
+        assert!((agg.tail_hit_upper_95 - expected_upper).abs() < 1e-12);
+
+        // all splits: train line joins.
+        let agg_all = read_prefilter_window_in(&dir, false);
+        assert_eq!(agg_all.rejudged, 3);
+        assert_eq!(agg_all.tail_hits, 2);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn prefilter_window_empty_dir_is_vacuous() {
+        let dir = window_test_dir("empty");
+        let agg = read_prefilter_window_in(&dir, true);
+        assert_eq!(agg, PrefilterWindowAggregate::empty());
+        assert_eq!(agg.tail_hit, 0.0);
+        assert_eq!(agg.tail_hit_upper_95, 1.0);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn prefilter_window_missing_detail_counts_as_clean_miss() {
+        let dir = window_test_dir("nodetail");
+        write_window_file(
+            &dir,
+            "memory-events-2026-10-08.jsonl",
+            &[r#"{"timestamp":"2026-10-08T10:00:00.000+0000","event":"prefilter_shadow_rejudge"}"#],
+        );
+        let agg = read_prefilter_window_in(&dir, false);
+        assert_eq!(agg.rejudged, 1);
+        assert_eq!(agg.tail_hits, 0);
+        assert_eq!(agg.tail_hit, 0.0);
         fs::remove_dir_all(&dir).ok();
     }
 }

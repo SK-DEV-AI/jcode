@@ -1967,6 +1967,101 @@ pub mod ranking {
         }
 
         #[test]
+        fn bm25_token_stream_ptrio1_forty_pair_probe() {
+            // P-trio1 (audit2-retrieval): 40-pair plural probe incl. the
+            // `-ses` class (licenses/license, cases/case, buses/buse,
+            // houses/house) + ss/us/is/ics negatives. Gate: fold-recall
+            // >= 0.95 with zero cross-class collisions. Bench-only probe
+            // as a unit test: each plural must fold to its singular, each
+            // negative must pass through untouched.
+            let pairs = [
+                // -ses class (strip-1 path; buses->buse is the accepted miss).
+                ("licenses", "license"),
+                ("cases", "case"),
+                ("buses", "buse"),
+                ("houses", "house"),
+                ("horses", "horse"),
+                ("courses", "course"),
+                // ies->y.
+                ("batteries", "battery"),
+                ("memories", "memory"),
+                ("entries", "entry"),
+                ("queries", "query"),
+                // -ches/-shes/-xes/-zes (strip-2).
+                ("watches", "watch"),
+                ("branches", "branch"),
+                ("bushes", "bush"),
+                ("boxes", "box"),
+                ("indexes", "index"),
+                // plain trailing-s strip.
+                ("snapshots", "snapshot"),
+                ("commands", "command"),
+                ("tiers", "tier"),
+                ("starts", "start"),
+                ("sessions", "session"),
+                ("tokens", "token"),
+                ("models", "model"),
+                ("prompts", "prompt"),
+                ("results", "result"),
+                ("errors", "error"),
+                ("files", "file"),
+                ("rules", "rule"),
+                ("facts", "fact"),
+                ("graphs", "graph"),
+                ("judges", "judge"),
+                ("stages", "stage"),
+                ("queues", "queue"),
+                ("places", "place"),
+                ("pages", "page"),
+                ("changes", "change"),
+                ("messages", "message"),
+                ("services", "service"),
+                ("policies", "policy"),
+                ("traces", "trace"),
+                ("phases", "phase"),
+            ];
+            let mut folded = 0u32;
+            for (plural, singular) in pairs {
+                let got = bm25_token_stream(plural);
+                if got == vec![singular.to_string()] {
+                    folded += 1;
+                } else {
+                    panic!("fold {plural}: got {got:?}, want [{singular}]");
+                }
+                // Symmetric: singular input is idempotent (no cross-class
+                // collision: folding the singular must not move it).
+                assert_eq!(
+                    bm25_token_stream(singular),
+                    vec![singular.to_string()],
+                    "idempotent {singular}"
+                );
+            }
+            let recall = folded as f64 / pairs.len() as f64;
+            assert!(
+                recall >= 0.95,
+                "fold-recall {recall:.3} < 0.95 ({folded}/{})",
+                pairs.len()
+            );
+            // ss/us/is/ics negatives: must pass through untouched.
+            for tok in [
+                "access",
+                "process",
+                "analytics",
+                "status",
+                "physics",
+                "informatics",
+                "topics",
+                "metrics",
+            ] {
+                assert_eq!(
+                    bm25_token_stream(tok),
+                    vec![tok.to_string()],
+                    "negative {tok}"
+                );
+            }
+        }
+
+        #[test]
         fn top_k_by_score_keeps_highest_scores_in_order() {
             let ranked = top_k_by_score([("a", 1.0), ("b", 3.0), ("c", 2.0)], 2, |id: &&str| *id);
             assert_eq!(ranked, vec![("b", 3.0), ("c", 2.0)]);

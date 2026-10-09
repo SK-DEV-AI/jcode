@@ -738,6 +738,71 @@ mod batch_crash_tests {
     }
 
     #[test]
+    fn pid_detector_disposition_end_to_end() {
+        // P-C3 e2e: dead owner PID + marker -> Crashed; dead owner PID
+        // without marker -> Closed. The dead PID comes from a real exited
+        // child (a bare integer like u32::MAX is unusable: as i32 it is -1
+        // and kill(-1, 0) reports "some process" as running).
+        // `Session::create_with_id` + `save` builds the session files the
+        // detector loads.
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        crate::env::set_var("JCODE_HOME", temp.path());
+
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn short-lived child");
+        let dead_pid = child.id();
+        child.wait().expect("reap child (now dead)");
+
+        let pid_dir = active_pids_dir().expect("active pids dir");
+        std::fs::create_dir_all(&pid_dir).expect("pid dir");
+        let stream_dir = storage::streaming_pids_dir().expect("streaming dir");
+        std::fs::create_dir_all(&stream_dir).expect("marker dir");
+
+        let mid_id = "session_e2e_midturn_1";
+        // A title forces persistence: `save` on a message-less session
+        // writes nothing (#1144 path), leaving no file to load.
+        let mut mid =
+            Session::create_with_id(mid_id.to_string(), None, Some("e2e mid".to_string()));
+        mid.save().expect("save midturn session");
+        std::fs::write(pid_dir.join(mid_id), dead_pid.to_string()).expect("pid file");
+        std::fs::write(stream_dir.join(mid_id), dead_pid.to_string()).expect("marker");
+
+        let idle_id = "session_e2e_idle_1";
+        let mut idle =
+            Session::create_with_id(idle_id.to_string(), None, Some("e2e idle".to_string()));
+        idle.save().expect("save idle session");
+        std::fs::write(pid_dir.join(idle_id), dead_pid.to_string()).expect("pid file");
+
+        let crashed = find_crashed_via_pid_files().expect("pid detector runs");
+        // The detector lists every dead-PID session (resume hints); the
+        // idle-vs-interrupted contract lives in the PERSISTED status.
+        // Downstream (`arm_auto_restore_from_recent_crashes`) reloads and
+        // filters on `Crashed`, so Closed sessions never auto-restore.
+        assert!(
+            crashed.iter().any(|(id, _)| id == mid_id),
+            "mid-turn session is listed"
+        );
+        assert!(
+            matches!(
+                Session::load(mid_id).expect("reload").status,
+                SessionStatus::Crashed { .. }
+            ),
+            "marker + dead PID persists Crashed"
+        );
+        assert!(
+            matches!(
+                Session::load(idle_id).expect("reload").status,
+                SessionStatus::Closed
+            ),
+            "no marker + dead PID persists Closed"
+        );
+
+        crate::env::remove_var("JCODE_HOME");
+    }
+
+    #[test]
     fn find_session_by_name_or_id_matches_custom_title() {
         let _guard = crate::storage::lock_test_env();
         let temp = tempfile::tempdir().expect("tempdir");
