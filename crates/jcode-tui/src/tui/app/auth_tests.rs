@@ -129,9 +129,16 @@ fn tui_api_key_logout_clears_saved_key_and_process_env() -> anyhow::Result<()> {
         )
         .map(|_| resolved)?;
 
+        // File only (#1386): the save must NOT export to process env;
+        // the file fallback resolves the key.
+        assert!(std::env::var_os(&resolved.api_key_env).is_none());
         assert_eq!(
-            std::env::var(&resolved.api_key_env).as_deref(),
-            Ok("sk-test-tui-login")
+            crate::provider_catalog::load_api_key_from_env_or_config(
+                &resolved.api_key_env,
+                &resolved.env_file,
+            )
+            .as_deref(),
+            Some("sk-test-tui-login")
         );
 
         App::clear_api_key_login(&resolved.api_key_env, &resolved.env_file)?;

@@ -231,6 +231,39 @@ pub fn save_env_value_to_env_file(
     Ok(())
 }
 
+/// Save a SECRET to its env file WITHOUT copying it into the process
+/// environment (upstream #1386 port, fork-native shape).
+///
+/// `save_env_value_to_env_file` above mirrors every write into
+/// `process env`, which is correct for ambient config (regions, model
+/// names) but wrong for credentials: the env copy leaks into child
+/// processes AND shadows later file edits (a long-lived server keeps
+/// serving the stale pasted key after the user corrects the file).
+/// Secret callers (login keys, provider add, key migration, Cursor,
+/// Gemini, Azure) use this; region/config callers stay on the old
+/// helper. Readers must use the file-first loader
+/// (`load_env_value_from_config_file`), never the env-preferring one,
+/// or the fix is void.
+pub fn save_named_api_key(
+    file_name: &str,
+    env_key: &str,
+    key: &str,
+) -> anyhow::Result<()> {
+    if !is_safe_env_key_name(env_key) {
+        anyhow::bail!("Invalid variable name: {}", env_key);
+    }
+    if !is_safe_env_file_name(file_name) {
+        anyhow::bail!("Invalid env file name: {}", file_name);
+    }
+
+    let config_dir = jcode_storage::app_config_dir()?;
+    let file_path = config_dir.join(file_name);
+    jcode_storage::upsert_env_file_value(&file_path, env_key, Some(key))?;
+    // File only: NO set_var. `load_api_key_from_env_or_config` falls back
+    // to this file, so the saved key resolves without an env copy.
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,4 +438,44 @@ mod tests {
             Some("sk-env-key")
         );
     }
+
+    /// Upstream #1386 regression (fork-native): a key saved via the
+    /// file-only helper must NOT appear in the process env, and a later
+    /// file edit must win on the next lookup without a restart (the old
+    /// env-mirroring shape served the stale pasted key forever).
+    #[test]
+    fn file_only_save_never_touches_process_env() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = EnvGuard::new(&["JCODE_HOME", "TEST_FILE_ONLY_KEY"]);
+        jcode_core::env::set_var("JCODE_HOME", temp.path());
+        jcode_core::env::remove_var("TEST_FILE_ONLY_KEY");
+
+        save_named_api_key("test-file-only.env", "TEST_FILE_ONLY_KEY", "sk-saved")
+            .expect("file-only save");
+        assert!(
+            std::env::var_os("TEST_FILE_ONLY_KEY").is_none(),
+            "saved secret must not leak into the process env"
+        );
+        assert_eq!(
+            load_api_key_from_env_or_config("TEST_FILE_ONLY_KEY", "test-file-only.env")
+                .as_deref(),
+            Some("sk-saved"),
+            "file fallback resolves the saved key"
+        );
+
+        // Correct the file (user edits); the corrected value wins
+        // immediately — no restart, no stale env shadow.
+        let file_path = jcode_storage::app_config_dir()
+            .expect("config dir")
+            .join("test-file-only.env");
+        jcode_storage::upsert_env_file_value(&file_path, "TEST_FILE_ONLY_KEY", Some("sk-fixed"))
+            .expect("edit env file");
+        assert_eq!(
+            load_api_key_from_env_or_config("TEST_FILE_ONLY_KEY", "test-file-only.env")
+                .as_deref(),
+            Some("sk-fixed"),
+            "corrected file wins without restart"
+        );
+    }
+
 }

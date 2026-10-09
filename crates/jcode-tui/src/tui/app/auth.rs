@@ -3371,18 +3371,9 @@ impl App {
     }
 
     fn save_named_api_key(env_file: &str, key_name: &str, key: &str) -> anyhow::Result<()> {
-        if !crate::provider_catalog::is_safe_env_key_name(key_name) {
-            anyhow::bail!("Invalid API key variable name: {}", key_name);
-        }
-        if !crate::provider_catalog::is_safe_env_file_name(env_file) {
-            anyhow::bail!("Invalid env file name: {}", env_file);
-        }
-
-        let config_dir = crate::storage::app_config_dir()?;
-        let file_path = config_dir.join(env_file);
-        crate::storage::upsert_env_file_value(&file_path, key_name, Some(key))?;
-        crate::env::set_var(key_name, key);
-        Ok(())
+        // File only (#1386): delegate to the shared helper (no process-env
+        // copy). Validation lives there too.
+        crate::provider_catalog::save_named_api_key(env_file, key_name, key)
     }
 
     fn save_azure_config(
@@ -3409,10 +3400,12 @@ impl App {
             Some(if use_entra { "1" } else { "0" }),
         )?;
         if let Some(api_key) = api_key {
-            crate::provider_catalog::save_env_value_to_env_file(
-                azure::API_KEY_ENV,
+            // File only (#1386): endpoint/model/entra above stay mirrored
+            // (ambient config); the SECRET must not enter process env.
+            crate::provider_catalog::save_named_api_key(
                 azure::ENV_FILE,
-                Some(api_key),
+                azure::API_KEY_ENV,
+                api_key,
             )?;
         }
         azure::apply_runtime_env()?;
@@ -3487,10 +3480,11 @@ fn save_tui_openai_compatible_key(
             &resolved.env_file,
             None,
         )?;
-        crate::provider_catalog::save_env_value_to_env_file(
-            &resolved.api_key_env,
+        // File only (#1386): the SECRET must not enter process env.
+        crate::provider_catalog::save_named_api_key(
             &resolved.env_file,
-            Some(key.trim()),
+            &resolved.api_key_env,
+            key.trim(),
         )?;
     } else {
         crate::provider_catalog::save_env_value_to_env_file(

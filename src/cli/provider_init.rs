@@ -1414,7 +1414,8 @@ pub fn save_named_api_key(env_file: &str, key_name: &str, key: &str) -> Result<(
     let file_path = config_dir.join(env_file);
     crate::storage::upsert_env_file_value(&file_path, key_name, Some(key))?;
 
-    crate::env::set_var(key_name, key);
+    // File only (#1386): no process-env copy (child-process leak + stale
+    // shadow on later file edits). Callers resolve via the file fallback.
     Ok(())
 }
 

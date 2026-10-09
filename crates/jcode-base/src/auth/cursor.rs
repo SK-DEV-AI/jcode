@@ -296,10 +296,10 @@ pub fn load_api_key() -> Result<String> {
 
 /// Save a Cursor API key to `~/.config/jcode/cursor.env`.
 pub fn save_api_key(key: &str) -> Result<()> {
-    let file_path = config_file_path()?;
-    crate::storage::upsert_env_file_value(&file_path, "CURSOR_API_KEY", Some(key))?;
-
-    crate::env::set_var("CURSOR_API_KEY", key);
+    // File only (#1386): the process-env copy would shadow later file
+    // edits and leak into child processes. `load_api_key` falls back to
+    // this file.
+    crate::provider_catalog::save_named_api_key("cursor.env", "CURSOR_API_KEY", key)?;
     Ok(())
 }
 
