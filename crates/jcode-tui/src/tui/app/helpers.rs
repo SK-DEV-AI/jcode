@@ -184,11 +184,28 @@ pub(super) fn extract_bracketed_system_message(message: &str) -> Option<String> 
     }
 }
 
+/// Strip a post-swap ` (deleted)` suffix from a resolved spawn candidate.
+///
+/// `std::env::current_exe()` resolves `/proc/self/exe`, so after an atomic
+/// binary swap a long-lived process reports `<path> (deleted)` — a path that
+/// no longer execs, which makes every pop-out/fork/resume spawn die with
+/// ENOENT while the toast already claimed success. Delegates to the canonical
+/// `session_launch::resilient_spawn_exe` (strip only when the replacement
+/// exists, otherwise keep the raw path so the failure stays loud); split out
+/// so tests can pin the strip without depending on channel layout or
+/// `current_exe()`. Every TUI spawn path (resume, fork, fresh) routes its exe
+/// through here (C-P1-4).
+fn resolve_spawn_executable(candidate: PathBuf) -> PathBuf {
+    jcode_app_core::session_launch::resilient_spawn_exe(&candidate)
+}
+
 pub(super) fn launch_client_executable() -> PathBuf {
-    crate::build::client_update_candidate(jcode_selfdev_types::client_selfdev_requested())
-        .map(|(path, _label)| path)
-        .or_else(|| std::env::current_exe().ok())
-        .unwrap_or_else(|| PathBuf::from("jcode"))
+    resolve_spawn_executable(
+        crate::build::client_update_candidate(jcode_selfdev_types::client_selfdev_requested())
+            .map(|(path, _label)| path)
+            .or_else(|| std::env::current_exe().ok())
+            .unwrap_or_else(|| PathBuf::from("jcode")),
+    )
 }
 
 pub(super) fn partition_queued_messages(
@@ -788,7 +805,10 @@ fn spawn_command_in_new_terminal(
         // tests is the libtest harness and would pop up a broken window.
         return Ok(false);
     }
-    let command = crate::terminal_launch::TerminalCommand::new(program, args.to_vec())
+    // Defense in depth: strip a ` (deleted)` suffix (post-swap exe) so even a
+    // caller that bypasses `launch_client_executable` spawns the live binary.
+    let program = resolve_spawn_executable(program.to_path_buf());
+    let command = crate::terminal_launch::TerminalCommand::new(&program, args.to_vec())
         .title(title.to_string());
     crate::terminal_launch::spawn_command_in_new_terminal(&command, cwd)
 }
@@ -807,6 +827,9 @@ pub(super) fn spawn_resume_target_in_new_terminal(
 /// invocation without launching a window.
 fn build_fresh_session_command(socket: Option<&str>) -> crate::terminal_launch::TerminalCommand {
     let exe = launch_client_executable();
+    // Belt and suspenders: `launch_client_executable` already strips, but this
+    // builder hands the exe straight to the launcher, so strip here too.
+    let exe = resolve_spawn_executable(exe);
     let mut args = vec!["--fresh-spawn".to_string()];
     if let Some(socket) = socket.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--socket".to_string());

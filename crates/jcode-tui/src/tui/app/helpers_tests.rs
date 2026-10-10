@@ -565,6 +565,49 @@ fn fresh_session_command_omits_blank_socket() {
     assert_eq!(command.args, vec!["--fresh-spawn".to_string()]);
 }
 
+/// Regression for C-P1-4: after an atomic binary swap, `current_exe()` reports
+/// `<path> (deleted)`. The TUI spawn seam (`resolve_spawn_executable`, which
+/// every resume/fork/fresh path routes through) must strip the marker when the
+/// replacement exists, or every spawn dies with ENOENT while the UI claims
+/// "no terminal found". Fails without the fix (identity seam returns the
+/// `(deleted)` path verbatim); passes with the canonical `resilient_spawn_exe`
+/// delegation.
+#[test]
+fn spawn_seam_strips_deleted_suffix_when_replacement_exists() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let live = temp.path().join("jcode");
+    std::fs::write(&live, b"fake-binary").expect("write replacement");
+
+    let deleted = std::path::PathBuf::from(format!("{} (deleted)", live.display()));
+    assert_eq!(
+        super::resolve_spawn_executable(deleted),
+        live,
+        "spawn seam must resolve the deleted-suffix exe to the live binary"
+    );
+
+    // And the plain path still flows through untouched (no marker, no rewrite).
+    assert_eq!(
+        super::resolve_spawn_executable(live.clone()),
+        live,
+        "plain exe path must pass through the spawn seam untouched"
+    );
+}
+
+/// The seam must keep failing loudly when there is no replacement: a
+/// ` (deleted)` path with nothing behind it stays raw so the spawn error names
+/// the real binary instead of silently redirecting elsewhere.
+#[test]
+fn spawn_seam_without_replacement_keeps_raw_path() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let missing = temp.path().join("jcode-missing");
+    let deleted = std::path::PathBuf::from(format!("{} (deleted)", missing.display()));
+    assert_eq!(
+        super::resolve_spawn_executable(deleted.clone()),
+        deleted,
+        "marker with no replacement must keep the raw path (loud failure)"
+    );
+}
+
 /// Regression for issue #424: `Instant::now() - Duration` panics with
 /// "overflow when subtracting duration from instant" when the monotonic clock
 /// epoch (boot time) is more recent than the backdate amount. `backdated_now`
