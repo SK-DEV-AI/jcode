@@ -49,7 +49,13 @@ impl MemoryLogger {
 }
 
 fn log_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".jcode").join("logs"))
+    // JCODE_HOME-aware (same as every other log path): tests that sandbox
+    // JCODE_HOME must not spill lines into the user's real ~/.jcode/logs/.
+    // Proven 2026-10-10: the raw dirs::home_dir() form let the
+    // note_shadow_tail_rejudged snapshot test write 2 synthetic rejudge
+    // lines to the live window on every verify run (160 total, Oct 1-9),
+    // poisoning the flip gate's persisted input.
+    crate::storage::logs_dir().ok()
 }
 
 fn ensure_logger(date: &str) -> bool {
@@ -63,6 +69,20 @@ fn ensure_logger(date: &str) -> bool {
         guard.is_some()
     } else {
         false
+    }
+}
+
+/// Test-only: drop the cached open log file so the next write re-resolves
+/// `log_dir()` (which honors `JCODE_HOME`). A test that sandboxes
+/// `JCODE_HOME` must call this after swapping the env, or its lines ride
+/// the stale handle opened by an earlier test under a different home
+/// (proven 2026-10-10: sandbox file missing in full-suite runs, present
+/// solo). Never call in production: the daemon's home never changes, and
+/// reopening per write would waste a file open on every log line.
+#[cfg(test)]
+pub fn reset_logger_for_tests() {
+    if let Ok(mut guard) = MEMORY_LOGGER.lock() {
+        *guard = None;
     }
 }
 

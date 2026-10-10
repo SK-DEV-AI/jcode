@@ -2462,40 +2462,116 @@ fn prefilter_tail_hit_snapshot_rates_and_bounds() {
     // and hits only on tail_accepts > 0; the snapshot reports the
     // query-level rate with the Wilson upper bound beside the joint
     // (ENGAGED_SAMPLED) denominator cross-check.
-    let _guard = crate::storage::lock_test_env();
+    //
+    // Sandboxing: the seam writes a real log line via `memory_log::log_dir`,
+    // which is JCODE_HOME-aware. `with_temp_home` (not bare `lock_test_env`)
+    // keeps these 2 synthetic lines OUT of the user's real
+    // ~/.jcode/logs/ window — pre-2026-10-10 form used a bare lock and every
+    // verify run spilled hash-hit/hash-clean pairs into the live flip-gate
+    // input (160 lines, Oct 1-9). The tail of this test pins the placement.
+    //
+    // Lock note: global order here is env-lock THEN shadow-lock, matching
+    // every sibling shadow test. (`with_temp_home` re-takes the
+    // non-reentrant env lock, so the temp-home swap below is inlined while
+    // both guards are held — never nest them or parallel runs ABBA-deadlock.
+    // Proven 2026-10-10: shadow-first + with_temp_home hung the full
+    // memory:: suite at 0 CPU / futex_wait.)
+    let _env = crate::storage::lock_test_env();
     let _shadow = PREFILTER_SHADOW_TEST_LOCK
         .lock()
         .expect("prefilter shadow test lock poisoned");
-    let before = MemoryManager::prefilter_tail_hit_snapshot();
-    MemoryManager::note_shadow_tail_rejudged("hash-hit", "live", 3);
-    MemoryManager::note_shadow_tail_rejudged("hash-clean", "live", 0);
-    let after = MemoryManager::prefilter_tail_hit_snapshot();
-    assert_eq!(after.rejudged, before.rejudged + 2);
-    assert_eq!(after.tail_hits, before.tail_hits + 1);
-    assert!(
-        after.tail_hits <= after.rejudged,
-        "hits can never exceed rejudged (hit implies a completed re-judge)"
-    );
-    let expected = after.tail_hits as f64 / after.rejudged as f64;
-    assert!(
-        (after.tail_hit - expected).abs() < 1e-12,
-        "tail_hit must be hits/rejudged"
-    );
-    assert!(
-        after.tail_hit_upper_95 >= after.tail_hit,
-        "Wilson upper must bound the point estimate"
-    );
-    assert_eq!(
-        after.tail_hit_upper_95,
-        MemoryManager::wilson_upper_95(after.tail_hits, after.rejudged),
-        "snapshot upper must match the pure Wilson helper"
-    );
-    let value = serde_json::to_value(&after).expect("tail-hit snapshot serializes");
-    assert!(value.get("tail_hit").is_some());
-    assert!(value.get("tail_hit_upper_95").is_some());
-    // Split lives per log line (tail + rejudge), not in the aggregate:
-    // the gate filters offline on `split_tag` before counting.
-    assert!(value.get("split_tag").is_none());
+    let home = std::env::temp_dir().join(format!(
+        "jcode-test-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time went backwards")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&home).expect("create temp dir");
+    let old_home = std::env::var_os("JCODE_HOME");
+    crate::env::set_var("JCODE_HOME", &home);
+    // Drop any cached log handle from an earlier test: without this the 2
+    // seam lines below ride the stale file (different home, maybe deleted).
+    crate::memory_log::reset_logger_for_tests();
+    // Unwind-safe like with_temp_home: a failed assert must still restore
+    // JCODE_HOME and remove the temp dir, or later tests in this process
+    // inherit a deleted home.
+    let run = || {
+        // Real-home today-file must not grow while sandboxed.
+        let real_today = dirs::home_dir().map(|h| {
+            h.join(".jcode").join("logs").join(format!(
+                "memory-events-{}.jsonl",
+                chrono::Local::now().format("%Y-%m-%d")
+            ))
+        });
+        let real_before = real_today
+            .as_ref()
+            .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0));
+        let before = MemoryManager::prefilter_tail_hit_snapshot();
+        MemoryManager::note_shadow_tail_rejudged("hash-hit", "live", 3);
+        MemoryManager::note_shadow_tail_rejudged("hash-clean", "live", 0);
+        let after = MemoryManager::prefilter_tail_hit_snapshot();
+        assert_eq!(after.rejudged, before.rejudged + 2);
+        assert_eq!(after.tail_hits, before.tail_hits + 1);
+        assert!(
+            after.tail_hits <= after.rejudged,
+            "hits can never exceed rejudged (hit implies a completed re-judge)"
+        );
+        let expected = after.tail_hits as f64 / after.rejudged as f64;
+        assert!(
+            (after.tail_hit - expected).abs() < 1e-12,
+            "tail_hit must be hits/rejudged"
+        );
+        assert!(
+            after.tail_hit_upper_95 >= after.tail_hit,
+            "Wilson upper must bound the point estimate"
+        );
+        assert_eq!(
+            after.tail_hit_upper_95,
+            MemoryManager::wilson_upper_95(after.tail_hits, after.rejudged),
+            "snapshot upper must match the pure Wilson helper"
+        );
+        let value =
+            serde_json::to_value(&after).expect("tail-hit snapshot serializes");
+        assert!(value.get("tail_hit").is_some());
+        assert!(value.get("tail_hit_upper_95").is_some());
+        // Split lives per log line (tail + rejudge), not in the aggregate:
+        // the gate filters offline on `split_tag` before counting.
+        assert!(value.get("split_tag").is_none());
+        // Placement: both lines landed under the sandbox home, real home
+        // untouched. (MEMORY_LOGGER caches one open file per date per
+        // process; both guards serialize this test, so the cached handle
+        // belongs here.)
+        let sandbox_today = home.join("logs").join(format!(
+            "memory-events-{}.jsonl",
+            chrono::Local::now().format("%Y-%m-%d")
+        ));
+        let body = std::fs::read_to_string(&sandbox_today).expect(
+            "sandboxed seam lines must land in the temp-home log file, not the real one",
+        );
+        assert!(
+            body.contains("hash-hit") && body.contains("hash-clean"),
+            "both seam lines must be in the sandbox log"
+        );
+        if let (Some(path), Some(before_len)) = (real_today, real_before) {
+            let after_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            assert_eq!(
+                after_len, before_len,
+                "real-home window file must not grow during a sandboxed test run"
+            );
+        }
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    // Restore (mirror with_temp_home): env back, temp dir removed.
+    match old_home {
+        Some(v) => crate::env::set_var("JCODE_HOME", v),
+        None => crate::env::remove_var("JCODE_HOME"),
+    }
+    let _ = std::fs::remove_dir_all(&home);
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
 }
 
 /// Serializes tests that mutate the process-global Jev provider selector
