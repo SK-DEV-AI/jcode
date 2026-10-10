@@ -18,6 +18,7 @@
 //!   context, no prescription). Kept (not deleted) so the call site and old
 //!   tests read as intent, and a future heterogeneous-sequence detector has
 //!   a home.
+//!
 //! Fail-open everywhere: I/O errors, missing dirs, and empty transcripts
 //! record nothing and change nothing.
 
@@ -187,15 +188,28 @@ pub fn scan_tool_runs(
     Vec::new()
 }
 
-/// Load the persisted buffer, append `episodes`, save back. Fail-open:
-/// any I/O or parse error keeps the old file (or nothing) and reports
-/// `Ok(0)`. Returns the number of episodes appended.
+/// Load the persisted buffer, append `episodes`, save back.
+///
+/// B-P1-4: the whole load-modify-save holds ONE blocking flock on the
+/// buffer's sibling lock (`rule-buffer.json.lock`), mirroring the graph path
+/// (`MemoryManager::update_graph_file`) — concurrent session closes
+/// serialize instead of losing one writer's episodes last-writer-wins while
+/// both report success. B-P1-5: the save goes through
+/// [`crate::storage::write_json`] (pid+nonce tmp, fsync, `.bak` hard-link),
+/// not a fixed-name tmp+rename that let concurrent writers share one tmp.
+///
+/// Fail-open on control, fail-closed on data: save errors report `0` and
+/// keep the old file; an unreadable file is never overwritten with an empty
+/// buffer unless its bytes were first preserved aside (corrupt case) or
+/// there was no file at all (first run).
 ///
 /// P0-1 idempotency: a session that already contributed is skipped whole.
 /// Episodes are transcript-deterministic (same input rescans to the same
 /// output), so a re-close appends only duplicates — the audit's mega-session
-/// held 3.1x its transcript via three closes. Fail-open: an unreadable
-/// buffer records (better a possible dup than a lost correction).
+/// held 3.1x its transcript via three closes. Unreadable-but-present files
+/// are never defaulted over: corrupt JSON is preserved aside (loud warn)
+/// and other read errors skip the append (loud warn), so the unknown old
+/// bytes always survive.
 pub fn append_episodes(episodes: &[Episode]) -> usize {
     if episodes.is_empty() {
         return 0;
@@ -204,7 +218,50 @@ pub fn append_episodes(episodes: &[Episode]) -> usize {
         Some(p) => p,
         None => return 0,
     };
-    let mut buffer = load_buffer(&path).unwrap_or_default();
+    let _guard = match BufferFileLock::acquire(&path) {
+        Ok(guard) => guard,
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "rule buffer append skipped: lock failed on {}: {error:#}",
+                path.display()
+            ));
+            return 0;
+        }
+    };
+    let mut buffer = match load_buffer(&path) {
+        Ok(BufferLoad::Loaded(buffer)) => buffer,
+        // First run: no file yet, nothing to preserve, no warning.
+        Ok(BufferLoad::Missing) => RuleBuffer::new(),
+        // Corrupt JSON: preserve the bytes aside and start empty LOUDLY —
+        // never silent-default (a silent empty start would let the save
+        // below overwrite months of Phase-C signal with no recovery).
+        Ok(BufferLoad::Corrupt { raw }) => match preserve_corrupt_buffer(&path) {
+            Ok(backup) => {
+                crate::logging::warn(&format!(
+                    "rule buffer {} is corrupt: preserved {} bytes aside at {}, starting empty",
+                    path.display(),
+                    raw.len(),
+                    backup.display()
+                ));
+                RuleBuffer::new()
+            }
+            Err(error) => {
+                crate::logging::warn(&format!(
+                    "rule buffer append skipped: corrupt file {} could not be preserved: {error:#}",
+                    path.display()
+                ));
+                return 0;
+            }
+        },
+        // Any other read error (permissions, I/O): leave the file alone.
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "rule buffer append skipped: unreadable file {}: {error:#}",
+                path.display()
+            ));
+            return 0;
+        }
+    };
     let session_id = episodes
         .first()
         .map(|episode| episode.session_id.as_str())
@@ -235,25 +292,133 @@ fn buffer_path() -> Option<std::path::PathBuf> {
     Some(dir.join("rules").join(BUFFER_FILE_NAME))
 }
 
-fn load_buffer(path: &std::path::Path) -> anyhow::Result<RuleBuffer> {
-    let data = std::fs::read(path)?;
-    let episodes: Vec<Episode> = serde_json::from_slice(&data)?;
-    let mut buffer = RuleBuffer::new();
-    for episode in episodes {
-        buffer.record(episode);
-    }
-    Ok(buffer)
+/// RAII exclusive flock on the buffer file's sibling lock
+/// (`rule-buffer.json.lock`), mirroring the graph path's `GraphFileLock`
+/// and the ambient queue's `QueueFileLock` discipline. Blocking: a contender
+/// waits rather than racing. Dropped (unlocked) at end of scope — including
+/// on early return and `?`. Cross-process AND cross-thread: flock locks are
+/// associated with the open file description, and each `acquire` opens
+/// separately. Crash-safe with no stale-lock handling: flock releases on
+/// close(2), so a dead holder's lock dies with its fd, and the `.lock` file
+/// itself is never the data file.
+///
+/// Never nest: the load-modify-save inside the hold must not call back into
+/// `append_episodes` (a second fd would self-deadlock on the blocking
+/// LOCK_EX). No current caller does — the only caller is the
+/// session-close recorder.
+struct BufferFileLock {
+    file: std::fs::File,
 }
 
-fn save_buffer(path: &std::path::Path, buffer: &RuleBuffer) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+impl BufferFileLock {
+    fn acquire(buffer_path: &std::path::Path) -> anyhow::Result<Self> {
+        use std::os::fd::AsRawFd;
+        let lock_path = buffer_path.with_extension("json.lock");
+        if let Some(parent) = lock_path.parent() {
+            crate::storage::ensure_dir(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)?;
+        let wait_started = std::time::Instant::now();
+        // LOCK_EX blocks until exclusive; unsafe is the raw fd only.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            anyhow::bail!(
+                "rule buffer lock flock failed on {}: {}",
+                lock_path.display(),
+                std::io::Error::last_os_error()
+            );
+        }
+        let waited = wait_started.elapsed();
+        // Contention log (log-only, never fail): a non-trivial wait means two
+        // session closes overlapped on the buffer and serialized here
+        // instead of racing.
+        if waited >= std::time::Duration::from_millis(100) {
+            crate::logging::info(&format!(
+                "rule buffer lock contention on {}: waited {}ms",
+                lock_path.display(),
+                waited.as_millis()
+            ));
+        }
+        Ok(Self { file })
     }
-    let data = serde_json::to_vec_pretty(buffer.episodes())?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+}
+
+impl Drop for BufferFileLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // LOCK_UN then close (close also releases). Errors ignored: unlock
+        // failure on scope exit has no recovery and must not panic.
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+/// What the buffer file held when we tried to read it.
+enum BufferLoad {
+    /// Valid JSON: the working buffer.
+    Loaded(RuleBuffer),
+    /// No file at all: first run.
+    Missing,
+    /// Bytes present but unparseable: the raw bytes travel along so the
+    /// caller can preserve them without re-reading (which could race).
+    Corrupt { raw: Vec<u8> },
+}
+
+fn load_buffer(path: &std::path::Path) -> anyhow::Result<BufferLoad> {
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BufferLoad::Missing);
+        }
+        Err(error) => return Err(anyhow::Error::from(error)),
+    };
+    match serde_json::from_slice::<Vec<Episode>>(&data) {
+        Ok(episodes) => {
+            let mut buffer = RuleBuffer::new();
+            for episode in episodes {
+                buffer.record(episode);
+            }
+            Ok(BufferLoad::Loaded(buffer))
+        }
+        Err(_) => Ok(BufferLoad::Corrupt { raw: data }),
+    }
+}
+
+/// Copy the corrupt buffer bytes to `rule-buffer.json.corrupt-<unix-ms>`
+/// and return the backup path. The corrupt original stays in place until
+/// the append's save atomically replaces it (B-P1-5's `write_json` keeps a
+/// `.bak` hard-link too), so a crash between backup and save loses nothing.
+/// A fresh timestamp per call means concurrent preservers never collide.
+fn preserve_corrupt_buffer(path: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .map(|name| {
+            let mut name = name.to_os_string();
+            name.push(format!(".corrupt-{stamp}"));
+            name
+        })
+        .unwrap_or_else(|| format!("rule-buffer.json.corrupt-{stamp}").into());
+    let backup = path.with_file_name(file_name);
+    std::fs::copy(path, &backup)?;
+    Ok(backup)
+}
+
+/// B-P1-5: atomic durable save via [`crate::storage::write_json`]
+/// (pid+nonce tmp, fsync, `.bak` hard-link of the previous version) — the
+/// fixed-name `json.tmp` + bare rename is gone, so concurrent holders of
+/// the lock can no longer share one tmp and power loss after rename can no
+/// longer leave a zero-length file with no recovery.
+fn save_buffer(path: &std::path::Path, buffer: &RuleBuffer) -> anyhow::Result<()> {
+    crate::storage::write_json(path, buffer.episodes())
 }
 
 #[cfg(test)]
@@ -420,5 +585,161 @@ mod tests {
     fn empty_inputs_propose_nothing() {
         assert!(scan_user_text(&[], "s1", project()).is_empty());
         assert!(scan_tool_runs(&[], "s1", project()).is_empty());
+    }
+
+    /// Sandbox `JCODE_HOME` into a fresh temp dir for the duration of `run`,
+    /// restoring the old value (and removing the dir) even on panic. Holds
+    /// the process-wide test-env lock so parallel tests cannot observe the
+    /// swapped home — and so scoped threads spawned inside `run` see a
+    /// stable home for their whole lifetime.
+    fn with_sandboxed_home<F, T>(run: F) -> T
+    where
+        F: FnOnce(&std::path::Path) -> T,
+    {
+        let _guard = crate::storage::lock_test_env();
+        let old = std::env::var_os("JCODE_HOME");
+        let dir = tempfile::tempdir().expect("sandbox home");
+        crate::env::set_var("JCODE_HOME", dir.path());
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(dir.path())));
+        match old {
+            Some(value) => crate::env::set_var("JCODE_HOME", value),
+            None => crate::env::remove_var("JCODE_HOME"),
+        }
+        match result {
+            Ok(value) => value,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    #[test]
+    fn concurrent_appends_lose_nothing() {
+        // B-P1-4: N threads x M appends with distinct sessions, released at
+        // once through a barrier for maximum overlap. Every episode must be
+        // present afterwards. Pre-fix the unlocked load-modify-save lost
+        // episodes last-writer-wins while every caller got Ok.
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 10;
+        with_sandboxed_home(|_| {
+            let barrier = std::sync::Barrier::new(THREADS);
+            let barrier_ref = &barrier;
+            std::thread::scope(|scope| {
+                for thread in 0..THREADS {
+                    scope.spawn(move || {
+                        barrier_ref.wait();
+                        for row in 0..PER_THREAD {
+                            let episode = Episode::now(
+                                RuleKind::Correction,
+                                project(),
+                                &format!("conc-t{thread}-r{row}"),
+                                "that's wrong",
+                            );
+                            assert_eq!(
+                                append_episodes(&[episode]),
+                                1,
+                                "append must succeed under contention"
+                            );
+                        }
+                    });
+                }
+            });
+            let path = buffer_path().expect("sandboxed buffer path");
+            let loaded = load_buffer(&path).expect("reload after concurrent appends");
+            let super::BufferLoad::Loaded(buffer) = loaded else {
+                panic!("buffer must parse after concurrent appends");
+            };
+            assert_eq!(
+                buffer.len(),
+                THREADS * PER_THREAD,
+                "all concurrent episodes present, none lost"
+            );
+            for thread in 0..THREADS {
+                for row in 0..PER_THREAD {
+                    let session = format!("conc-t{thread}-r{row}");
+                    assert!(
+                        !buffer.episodes_for_session(&session).is_empty(),
+                        "missing episode from session {session}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn load_buffer_classifies_missing_and_corrupt_without_error() {
+        // B-P1-4: a missing file is Missing (first run), garbage bytes are
+        // Corrupt (preservable) — neither is an Err, so callers never
+        // confuse "no history yet" with "history destroyed".
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.json");
+        assert!(matches!(
+            load_buffer(&missing),
+            Ok(super::BufferLoad::Missing)
+        ));
+        let corrupt_path = dir.path().join("rule-buffer.json");
+        std::fs::write(&corrupt_path, b"{ not valid json \x00\xff").unwrap();
+        match load_buffer(&corrupt_path) {
+            Ok(super::BufferLoad::Corrupt { raw }) => {
+                assert_eq!(raw, b"{ not valid json \x00\xff");
+            }
+            _ => panic!("garbage bytes must classify as Corrupt, not error or load"),
+        }
+    }
+
+    #[test]
+    fn corrupt_buffer_preserves_backup_and_starts_empty_loudly() {
+        // B-P1-4: one corrupt byte must not silently restart Phase-C's sole
+        // input empty. The corrupt bytes are preserved aside, the append
+        // succeeds (returns the new count, not 0/error), and the new file
+        // holds exactly the fresh episodes — the old content is in the
+        // backup, never silently dropped. Pre-fix: no backup existed and
+        // the save overwrote the good file with an empty-defaulted buffer.
+        with_sandboxed_home(|_| {
+            let seed = Episode::now(
+                RuleKind::Correction,
+                project(),
+                "seed-session",
+                "that's wrong",
+            );
+            assert_eq!(append_episodes(&[seed]), 1);
+            let path = buffer_path().expect("sandboxed buffer path");
+            let garbage = b"{\"seed\": valid json, then truncated".to_vec();
+            std::fs::write(&path, &garbage).unwrap();
+
+            let fresh = Episode::now(
+                RuleKind::Preference,
+                project(),
+                "fresh-session",
+                "never force-push to main",
+            );
+            assert_eq!(
+                append_episodes(&[fresh]),
+                1,
+                "corrupt buffer must preserve-then-record, not skip with 0"
+            );
+
+            let rules_dir = path.parent().expect("buffer parent");
+            let mut backups = Vec::new();
+            for entry in std::fs::read_dir(rules_dir).expect("list rules dir") {
+                let entry = entry.expect("dir entry");
+                let name = entry.file_name();
+                let name = name.to_str().expect("utf8 file name").to_string();
+                if name.starts_with("rule-buffer.json.corrupt-") {
+                    backups.push(entry.path());
+                }
+            }
+            assert_eq!(backups.len(), 1, "exactly one corrupt backup: {backups:?}");
+            assert_eq!(
+                std::fs::read(&backups[0]).expect("read backup"),
+                garbage,
+                "backup must hold the exact corrupt bytes"
+            );
+
+            let data = std::fs::read(&path).expect("read new buffer");
+            let episodes: Vec<Episode> =
+                serde_json::from_slice(&data).expect("new buffer parses");
+            assert_eq!(episodes.len(), 1, "fresh start: only the new episode");
+            assert_eq!(episodes[0].session_id, "fresh-session");
+        });
     }
 }
