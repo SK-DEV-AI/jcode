@@ -1847,17 +1847,26 @@ async fn run_memory_command_for_dir(
 
 pub fn run_memory_prefilter_stats_command(json: bool) -> Result<()> {
     let snapshot = memory::MemoryManager::prefilter_shadow_snapshot();
-    // Persisted window: the flip decision reads this, NOT the atomics
-    // above (a fresh CLI process starts with zeroed counters; these log
-    // lines survive daemon restarts). Live-split only: the flip bar is
-    // test-split gated.
+    // Persisted windows: the flip decision reads ORGANIC only, never the
+    // probe scope (probe lane, 2026-10-10 — scored separately until the
+    // Oct-24 interim rule decides on probe evidence). Organic is post-fix
+    // genuine traffic: split live + source live + 16-hex query hash (the
+    // pre-schema synthetic exhaust can never count). A fresh CLI process
+    // starts with zeroed counters; these log lines survive restarts.
     let window = crate::memory_log::read_prefilter_window(true);
+    let probe = crate::memory_log::read_prefilter_window_in(
+        &crate::storage::logs_dir().unwrap_or_default(),
+        crate::memory_log::WindowScope::Probe,
+    );
+    let verdict = crate::memory_log::evaluate_flip_bar(&window, &probe);
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "process_counters": snapshot,
                 "persisted_window_live": window,
+                "persisted_window_probe": probe,
+                "flip_bar": verdict,
             }))
             .unwrap_or_else(|_| "{}".to_string())
         );
@@ -1869,11 +1878,46 @@ pub fn run_memory_prefilter_stats_command(json: bool) -> Result<()> {
         println!("  Shadow-sampled: {}", snapshot.shadow_sampled);
         println!("\nDropped tail:");
         println!("  {}", snapshot.dropped_tail_summary());
-        println!("\nPersisted window (live split, survives restarts):");
+        println!("\nPersisted window ORGANIC (flip-bar input, survives restarts):");
         println!("  Re-judged:      {}", window.rejudged);
         println!("  Tail hits:      {}", window.tail_hits);
         println!("  Tail-hit rate:  {:.4}", window.tail_hit);
         println!("  Wilson upper95: {:.4}", window.tail_hit_upper_95);
+        println!(
+            "  Flip bar (n>=100, upper<=0.05, >=3 dates): {}",
+            if verdict.organic_flip {
+                "PASS — flip to default-ON"
+            } else {
+                "HOLD — stay OFF"
+            }
+        );
+        println!("\nPersisted window PROBE (scored separately, not flip input):");
+        println!("  Re-judged:      {}", probe.rejudged);
+        println!("  Tail hits:      {}", probe.tail_hits);
+        println!("  Tail-hit rate:  {:.4}", probe.tail_hit);
+        println!("  Wilson upper95: {:.4}", probe.tail_hit_upper_95);
+        println!(
+            "  Interim bar (Oct 24: n>=100, upper<=0.05): {}",
+            if verdict.probe_interim_flip {
+                "PASS — flip on probe evidence, organic becomes monitor"
+            } else {
+                "HOLD"
+            }
+        );
+        if probe.dates.is_empty() && window.dates.is_empty() {
+            println!("  Dates:          (no re-judge lines yet)");
+        } else {
+            if !window.dates.is_empty() {
+                println!(
+                    "  Organic dates:  {} ({} files)",
+                    window.dates.join(", "),
+                    window.files_scanned
+                );
+            }
+            if !probe.dates.is_empty() {
+                println!("  Probe dates:    {}", probe.dates.join(", "));
+            }
+        }
         // Same-process counters (this CLI invocation only; the daemon's
         // own numbers live in its debug-server-state memory-judge JSON).
         let rejudge_failures = memory::MemoryManager::prefilter_rejudge_failures();
