@@ -55,6 +55,7 @@ include!("tests/issue_699_ctrl_d_delete.rs");
 include!("tests/issue_832_remote_ctrl_k.rs");
 include!("tests/voice_input.rs");
 include!("tests/issue_998_model_status_overlay.rs");
+include!("tests/issue_1685_bounded_auto_resume.rs");
 include!("tests/spinner_slash_commands.rs");
 include!("tests/command_suggestions_cache.rs");
 include!("tests/merge_command.rs");
@@ -1199,6 +1200,7 @@ fn stale_server_history_is_deferred_before_remote_state_is_applied() {
             provider_name: Some("stale-provider".to_string()),
             provider_model: Some("stale-model".to_string()),
             subagent_model: Some("stale-subagent".to_string()),
+            agent_model_overrides: Default::default(),
             autoreview_enabled: Some(true),
             autojudge_enabled: Some(true),
             available_models: vec!["stale-model".to_string()],
@@ -1291,6 +1293,7 @@ fn deferred_stale_server_history_captures_session_id_for_reload_handoff() {
             provider_name: Some("stale-provider".to_string()),
             provider_model: Some("stale-model".to_string()),
             subagent_model: None,
+            agent_model_overrides: Default::default(),
             autoreview_enabled: None,
             autojudge_enabled: None,
             available_models: vec![],
@@ -1375,6 +1378,7 @@ fn ancient_server_history_is_deferred_via_client_side_release_check() {
             provider_name: Some("ancient-provider".to_string()),
             provider_model: Some("ancient-model".to_string()),
             subagent_model: Some("ancient-subagent".to_string()),
+            agent_model_overrides: Default::default(),
             autoreview_enabled: Some(true),
             autojudge_enabled: Some(true),
             available_models: vec!["ancient-model".to_string()],
@@ -1458,6 +1462,7 @@ fn older_server_reporting_no_update_is_still_deferred_via_client_check() {
             provider_name: Some("p".to_string()),
             provider_model: Some("m".to_string()),
             subagent_model: None,
+            agent_model_overrides: Default::default(),
             autoreview_enabled: None,
             autojudge_enabled: None,
             available_models: vec!["m".to_string()],
@@ -1563,6 +1568,7 @@ fn older_server_history_repairs_stale_shared_server_channel_end_to_end() {
             provider_name: Some("p".to_string()),
             provider_model: Some("m".to_string()),
             subagent_model: None,
+            agent_model_overrides: Default::default(),
             autoreview_enabled: None,
             autojudge_enabled: None,
             available_models: vec!["m".to_string()],
@@ -1640,6 +1646,7 @@ fn current_release_server_history_is_not_deferred_by_client_check() {
             provider_name: Some("p".to_string()),
             provider_model: Some("m".to_string()),
             subagent_model: None,
+            agent_model_overrides: Default::default(),
             autoreview_enabled: None,
             autojudge_enabled: None,
             available_models: vec!["m".to_string()],

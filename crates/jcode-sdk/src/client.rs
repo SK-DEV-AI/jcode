@@ -93,18 +93,18 @@ impl UnixTransport {
                 ErrorKind::ConnectFailed,
                 match cause.kind() {
                     std::io::ErrorKind::NotFound => format!(
-                        "no harness API socket at {}: the jcode harness is not running. \
-                         Start it with `jcode serve` and `jcode-harness-api-bridge`, or \
-                         connect with ensure_runtime enabled.",
+                        "harness not running (no socket at {}). Start `jcode-harness-api-bridge` \
+                         or connect with ensure_runtime.",
                         path.display()
                     ),
+                    // Also seen briefly while the bridge restarts, so do not
+                    // claim the socket is stale.
                     std::io::ErrorKind::ConnectionRefused => format!(
-                        "{} exists but refuses connections: a previous harness left a \
-                         stale socket behind. Remove it and start the harness again.",
+                        "harness refused the connection at {}. It may be restarting or stopped.",
                         path.display()
                     ),
                     std::io::ErrorKind::PermissionDenied => format!(
-                        "permission denied on {}: the socket belongs to another user.",
+                        "permission denied on {}. The socket belongs to another user.",
                         path.display()
                     ),
                     _ => format!("could not connect to {}: {cause}", path.display()),
@@ -1179,6 +1179,36 @@ impl JcodeClient {
     }
 
     /// Read safe filesystem metadata for a path under the session root.
+    /// The session's persisted todo state for the auto-poke and quality-gate
+    /// policy. Requires the `todo_state` capability.
+    pub fn todo_state(&self, session_id: &str) -> Result<jcode_todo_policy::TodoSnapshot> {
+        match self
+            .request_ok(ApiRequest::GetTodoState {
+                session_id: session_id.to_string(),
+            })?
+            .event
+        {
+            ApiEvent::TodoState { state, .. } => Ok(state),
+            other => Err(unexpected("todo_state", &other)),
+        }
+    }
+
+    /// Apply a follow-up decision's persistent effects. A no-op when empty.
+    pub fn ack_todo_follow_up(
+        &self,
+        session_id: &str,
+        effects: jcode_todo_policy::TodoEffects,
+    ) -> Result<()> {
+        if effects.is_empty() {
+            return Ok(());
+        }
+        self.request_ok(ApiRequest::AckTodoFollowUp {
+            session_id: session_id.to_string(),
+            effects,
+        })
+        .map(drop)
+    }
+
     pub fn file_status(&self, session_id: &str, path: &str) -> Result<FileStatus> {
         match self
             .request_ok(ApiRequest::FileStatus {

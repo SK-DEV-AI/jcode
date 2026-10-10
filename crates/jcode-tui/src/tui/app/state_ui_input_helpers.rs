@@ -1,6 +1,5 @@
 use super::*;
 use crate::tui::core;
-use std::path::PathBuf;
 
 #[derive(Clone, Copy)]
 struct RegisteredCommand {
@@ -609,7 +608,18 @@ impl App {
                         "/agents memory".into(),
                         "Configure optional memory extraction model",
                     ),
-                    ("/agents ambient".into(), "Configure ambient model"),
+                    (
+                        "/agents ambient".into(),
+                        "Configure ambient model [session]",
+                    ),
+                    (
+                        "/agents default".into(),
+                        "Configure saved global agent defaults",
+                    ),
+                    (
+                        "/agents global".into(),
+                        "Configure saved global agent defaults",
+                    ),
                 ],
             );
         }
