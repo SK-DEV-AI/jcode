@@ -238,10 +238,10 @@ fn test_on_auth_changed_hot_initializes_anthropic_from_api_key_and_marks_routes_
             post_auth_refreshes_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
 
-        crate::provider_catalog::save_env_value_to_env_file(
-            "ANTHROPIC_API_KEY",
+        crate::provider_catalog::save_named_api_key(
             "anthropic.env",
-            Some("sk-ant-test-key"),
+            "ANTHROPIC_API_KEY",
+            "sk-ant-test-key",
         )
         .expect("save test Anthropic API key");
 
@@ -260,10 +260,10 @@ fn test_startup_initializes_anthropic_from_saved_api_key_and_marks_routes_availa
         let runtime = enter_test_runtime();
         let _enter = runtime.enter();
 
-        crate::provider_catalog::save_env_value_to_env_file(
-            "ANTHROPIC_API_KEY",
+        crate::provider_catalog::save_named_api_key(
             "anthropic.env",
-            Some("sk-ant-test-key"),
+            "ANTHROPIC_API_KEY",
+            "sk-ant-test-key",
         )
         .expect("save test Anthropic API key");
 

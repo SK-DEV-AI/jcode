@@ -3,7 +3,7 @@ pub use graph::{
     ClusterEntry, Edge, EdgeKind, GRAPH_VERSION, GraphMetadata, MemoryGraph, TagEntry,
 };
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Represents current memory system activity.
 #[derive(Debug, Clone)]
@@ -978,7 +978,142 @@ pub fn find_repo_root(start: &std::path::Path) -> std::path::PathBuf {
 /// clone's origin points at its source, the original's at upstream. Moves
 /// preserve it; re-clones from the same upstream reproduce it. Absent
 /// outside git.
+///
+/// Read goes through the per-thread probe cache (A-P1-3): at most one
+/// `git config` spawn per root per thread, so the per-turn citation
+/// verify loop (up to ~20 spawns worst case across all three probes)
+/// drops to ~3. Thread-local (not process-wide) so parallel tests share
+/// nothing and a bank in one test can never poison a re-read in another.
 pub fn repo_origin(root: &std::path::Path) -> Option<String> {
+    cached_git_probe(root, GitProbe::Origin, repo_origin_uncached)
+}
+
+/// Cache scope: how long a cached HEAD answer stays valid (30s).
+///
+/// HEAD advances on every commit, so this must stay short enough that a
+/// commit-then-recall turn still names the new revision. Identity and
+/// origin are cached for the thread's life (history rewrite / remote
+/// re-point mid-thread is out of scope; a stale identity fails
+/// Unverifiable-safe).
+const GIT_PROBE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Which git probe a cache entry answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum GitProbe {
+    Identity,
+    Origin,
+    Head,
+}
+
+/// One cached probe answer: the stringified value (`None` as empty) plus
+/// the wall time it was taken. HEAD entries expire after
+/// [`GIT_PROBE_CACHE_TTL`]; identity/origin entries are history-pinned.
+#[derive(Clone)]
+struct GitProbeEntry {
+    value: String,
+    empty: bool,
+    at: Instant,
+}
+
+thread_local! {
+    /// Per-thread git probe cache, keyed by (canonical root, probe).
+    /// Bounded (256 roots): clears when full rather than growing without
+    /// bound across long-lived daemon threads.
+    static GIT_PROBE_CACHE: std::cell::RefCell<
+        std::collections::HashMap<(String, GitProbe), GitProbeEntry>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Test seam: forget every cached probe answer on this thread. Tests that
+/// bank citations and then rewrite history (new commits, new remotes) must
+/// call this between the bank and the re-read, or the verify path keeps
+/// serving the bank-time answer.
+#[cfg(test)]
+pub(crate) fn clear_git_probe_cache_for_tests() {
+    GIT_PROBE_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+/// Canonical cache key for `root`: canonicalized absolute path when the
+/// root exists, else the raw spelling. Falls back (never fails) so probes
+/// against not-yet-created dirs still cache.
+pub(crate) fn git_probe_key(root: &std::path::Path) -> String {
+    root.canonicalize()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.to_string_lossy().into_owned())
+}
+
+/// Cached `repo_identity`: identity is history-pinned (never expires), but
+/// a `path:` fallback embeds the canonical path — still stable per key, so
+/// forever-caching is sound for both shapes.
+fn cached_repo_identity(root: &std::path::Path) -> String {
+    let key = git_probe_key(root);
+    if let Some(hit) = GIT_PROBE_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .get(&(key.clone(), GitProbe::Identity))
+            .cloned()
+    }) {
+        return hit.value;
+    }
+    let value = repo_identity_uncached(root);
+    GIT_PROBE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(
+            (key, GitProbe::Identity),
+            GitProbeEntry {
+                value: value.clone(),
+                empty: value.is_empty(),
+                at: Instant::now(),
+            },
+        );
+    });
+    value
+}
+
+/// Generic cached probe for `Option<String>` answers (`None` round-trips
+/// as empty). HEAD answers expire after [`GIT_PROBE_CACHE_TTL`]; origin
+/// answers are remote-pinned (cached for the thread's life).
+fn cached_git_probe(
+    root: &std::path::Path,
+    probe: GitProbe,
+    run: fn(&std::path::Path) -> Option<String>,
+) -> Option<String> {
+    let key = git_probe_key(root);
+    if let Some(hit) = GIT_PROBE_CACHE.with(|cache| {
+        cache.borrow().get(&(key.clone(), probe)).cloned()
+    }) {
+        let fresh = probe == GitProbe::Origin || hit.at.elapsed() < GIT_PROBE_CACHE_TTL;
+        if fresh {
+            return if hit.empty {
+                None
+            } else {
+                Some(hit.value.clone())
+            };
+        }
+    }
+    let value = run(root);
+    GIT_PROBE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(
+            (key, probe),
+            GitProbeEntry {
+                value: value.clone().unwrap_or_default(),
+                empty: value.is_none(),
+                at: Instant::now(),
+            },
+        );
+    });
+    value
+}
+
+fn repo_origin_uncached(root: &std::path::Path) -> Option<String> {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(root)
@@ -1015,7 +1150,14 @@ fn strip_url_credentials(url: &str) -> String {
 /// determinable, else `path:<canonical-root>`. The root commit survives
 /// renames and moves of the checkout (same .git, same history); the path
 /// fallback preserves behavior for non-git trees and missing git.
+///
+/// Cached per thread like [`repo_origin`] (A-P1-3): the identity of a
+/// root cannot change unless the history itself is rewritten.
 pub fn repo_identity(root: &std::path::Path) -> String {
+    cached_repo_identity(root)
+}
+
+fn repo_identity_uncached(root: &std::path::Path) -> String {
     let git_id = std::process::Command::new("git")
         .arg("-C")
         .arg(root)
@@ -1039,7 +1181,14 @@ pub fn repo_identity(root: &std::path::Path) -> String {
 /// Best-effort short git HEAD for `root` (`rev-parse --short HEAD`).
 /// `None` outside a repo, without git, or on any failure: revision is
 /// advisory metadata, never a banking requirement.
+///
+/// Cached per thread like [`repo_origin`] (A-P1-3): the current HEAD moves
+/// with commits, so this entry expires with [`GIT_PROBE_CACHE_TTL`].
 pub fn git_head_for(root: &std::path::Path) -> Option<String> {
+    cached_git_probe(root, GitProbe::Head, git_head_for_uncached)
+}
+
+fn git_head_for_uncached(root: &std::path::Path) -> Option<String> {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(root)
@@ -1428,38 +1577,64 @@ pub fn is_foreign_checkout(citation: &SourceCitation, repo_root: &std::path::Pat
 }
 
 /// Advisory stale mark for a cited memory, or `None` when no mark applies.
-/// Fresh, relocated, unverifiable, and uncited memories render unmarked:
+/// Fresh and relocated memories render unmarked; stale memories carry the
+/// drift note; unverifiable memories fall back to the age hedge (below):
 /// staleness never blocks recall, it only informs the model that the source
 /// changed since banking so it can re-verify before relying on the fact.
+///
+/// A-P1-3: verifies ONCE per entry (the old shape called `verify` up to
+/// twice — foreign-check then stale-check — doubling the identity spawns).
+/// An Unverifiable verdict is an infra/content unknown (git broken
+/// mid-rebase, lock contention, missing file), not a content verdict —
+/// rendering nothing would drop every signal exactly when marks matter
+/// most, so an old entry keeps its age hedge instead of going silent.
 pub fn citation_stale_mark(
     entry: &MemoryEntry,
     repo_root: Option<&std::path::Path>,
 ) -> Option<String> {
     let citation = entry.citation.as_ref()?;
     let root = repo_root?;
-    if is_foreign_checkout(citation, root)
-        && matches!(
-            citation.verify(root),
-            CitationStatus::Fresh | CitationStatus::Relocated { .. }
-        )
-    {
-        return Some(format!(
-            "  (source verified in a different checkout of this history (origin {}) — re-read the file if the project context matters)",
-            // Defense in depth: origins are redacted at capture, but a
-            // citation banked before the redaction still carries secrets.
-            strip_url_credentials(citation.origin.as_deref().unwrap_or("unknown")),
-        ));
-    }
-    if citation.verify(root) == CitationStatus::Stale {
-        let commit_note = match (&citation.git_head, git_head_for(root)) {
-            (Some(old), Some(new)) if old != &new => {
-                format!(" (recorded at {old}, tree now at {new})")
+    match citation.verify(root) {
+        CitationStatus::Fresh | CitationStatus::Relocated { .. } => {
+            if is_foreign_checkout(citation, root) {
+                Some(format!(
+                    "  (source verified in a different checkout of this history (origin {}) — re-read the file if the project context matters)",
+                    // Defense in depth: origins are redacted at capture, but a
+                    // citation banked before the redaction still carries secrets.
+                    strip_url_credentials(citation.origin.as_deref().unwrap_or("unknown")),
+                ))
+            } else {
+                None
             }
-            _ => String::new(),
-        };
+        }
+        CitationStatus::Stale => {
+            let commit_note = match (&citation.git_head, git_head_for(root)) {
+                (Some(old), Some(new)) if old != &new => {
+                    format!(" (recorded at {old}, tree now at {new})")
+                }
+                _ => String::new(),
+            };
+            Some(format!(
+                "  (source changed since this was recorded: {} — re-read the file before relying on it{})",
+                citation.path, commit_note
+            ))
+        }
+        CitationStatus::Unverifiable => age_hedge_mark_infra(entry),
+    }
+}
+
+/// Age hedge for a cited-but-currently-unverifiable memory (A-P1-3):
+/// same bucketed wording as [`age_hedge_mark`], minus the cited-memory
+/// exemption. Fires only on old entries, so a young cited memory whose
+/// file just vanished still renders unmarked (no new noise); an old one
+/// keeps an age signal instead of going triple-silent during a git outage.
+fn age_hedge_mark_infra(entry: &MemoryEntry) -> Option<String> {
+    let age_days = (Utc::now() - entry.updated_at).num_days();
+    if age_days >= AGE_HEDGE_DAYS {
+        let weeks = age_days / 7;
+        let week_word = if weeks == 1 { "week" } else { "weeks" };
         Some(format!(
-            "  (source changed since this was recorded: {} — re-read the file before relying on it{})",
-            citation.path, commit_note
+            "  (recorded ~{weeks} {week_word} ago — source currently unverifiable, verify against current code before asserting as fact)",
         ))
     } else {
         None
@@ -1918,7 +2093,11 @@ pub mod ranking {
             SourceCitation, age_hedge_mark, bm25_token_stream, citation_stale_mark,
             contains_secret, find_repo_root, format_relevant_prompt,
             format_relevant_prompt_verified, git_head_for, is_foreign_checkout, memory_score,
-            recall_visible, safety_penalty, strip_url_credentials, tool_ingested_quarantine_on,
+            recall_visible, repo_identity, repo_origin, safety_penalty, strip_url_credentials,
+            tool_ingested_quarantine_on,
+        };
+        use crate::{
+            GIT_PROBE_CACHE, GitProbe, clear_git_probe_cache_for_tests, git_probe_key,
         };
         use chrono::{Duration, Utc};
 
@@ -2462,6 +2641,7 @@ pub mod ranking {
 
         #[test]
         fn repo_binding_rejects_foreign_root() {
+            clear_git_probe_cache_for_tests();
             let dir_a = write_tree(&[("s.rs", "fn same() {}\n")]);
             let dir_b = write_tree(&[("s.rs", "fn same() {}\n")]);
             let cited = SourceCitation::bank(dir_a.path(), "s.rs", 0, 1).expect("bank");
@@ -2489,6 +2669,7 @@ pub mod ranking {
 
         #[test]
         fn git_head_recorded_and_drift_named_in_mark() {
+            clear_git_probe_cache_for_tests();
             if std::process::Command::new("git")
                 .arg("--version")
                 .output()
@@ -2518,6 +2699,8 @@ pub mod ranking {
             std::fs::write(dir.path().join("s.rs"), "fn v2() {}\n").unwrap();
             assert!(run(&["add", "."]).status.success());
             assert!(run(&["commit", "-qm", "two"]).status.success());
+            // The bank cached the pre-commit HEAD; the tree has moved on.
+            clear_git_probe_cache_for_tests();
             let head_two = git_head_for(dir.path()).expect("head now");
             assert_ne!(head_one, head_two);
             let entry = MemoryEntry {
@@ -2567,6 +2750,7 @@ pub mod ranking {
 
         #[test]
         fn checkout_move_keeps_verifying() {
+            clear_git_probe_cache_for_tests();
             if std::process::Command::new("git")
                 .arg("--version")
                 .output()
@@ -2604,6 +2788,7 @@ pub mod ranking {
 
         #[test]
         fn foreign_clone_verifies_fresh_but_marked() {
+            clear_git_probe_cache_for_tests();
             if std::process::Command::new("git")
                 .arg("--version")
                 .output()
@@ -2641,6 +2826,8 @@ pub mod ranking {
             );
             let cited = SourceCitation::bank(&repo_a, "s.rs", 0, 1).expect("bank");
             assert_eq!(cited.origin.as_deref(), Some("https://example.com/up.git"));
+            // Clone B's origin is read fresh below (never probed before).
+            clear_git_probe_cache_for_tests();
             // Clone B: same history, but its origin points at A, not upstream.
             let repo_b = outer.path().join("b");
             assert!(
@@ -2668,7 +2855,70 @@ pub mod ranking {
         }
 
         #[test]
+        fn old_cited_unverifiable_keeps_age_hedge() {
+            // A-P1-3 hedge fallback: an old cited memory whose source is
+            // currently unverifiable (file gone — the git-outage shape)
+            // must keep an age signal, not go triple-silent. FAILS
+            // pre-fix: cited entries render with no mark at all.
+            clear_git_probe_cache_for_tests();
+            let dir = write_tree(&[("a.rs", SAMPLE)]);
+            let old = chrono::Utc::now() - chrono::Duration::days(60);
+            let mut entry = cited_entry("gone.rs", 1, 4, SAMPLE);
+            entry.updated_at = old;
+            assert_eq!(
+                entry.citation.as_ref().unwrap().verify(dir.path()),
+                CitationStatus::Unverifiable
+            );
+            let mark =
+                citation_stale_mark(&entry, Some(dir.path())).expect("hedge fallback mark");
+            assert!(mark.contains("recorded ~8 weeks ago"), "mark was: {mark}");
+            assert!(mark.contains("currently unverifiable"), "mark was: {mark}");
+            let out =
+                format_relevant_prompt_verified(std::slice::from_ref(&entry), 10, dir.path())
+                    .expect("prompt");
+            assert!(out.contains("currently unverifiable"), "prompt was: {out}");
+        }
+
+        #[test]
+        fn young_cited_unverifiable_stays_unmarked() {
+            // The hedge fires only on old entries: a young cited memory
+            // whose file just vanished renders unmarked (no new noise).
+            clear_git_probe_cache_for_tests();
+            let dir = write_tree(&[("a.rs", SAMPLE)]);
+            let entry = cited_entry("gone.rs", 1, 4, SAMPLE);
+            assert_eq!(citation_stale_mark(&entry, Some(dir.path())), None);
+        }
+
+        #[test]
+        fn git_probes_cached_per_thread() {
+            // A-P1-3 fan-out: repeated probes against one root must not
+            // re-spawn git each time. FAILS pre-fix (no cache exists).
+            clear_git_probe_cache_for_tests();
+            let dir = write_tree(&[("a.rs", SAMPLE)]);
+            let root = dir.path();
+            let first_id = repo_identity(root);
+            let first_origin = repo_origin(root);
+            let first_head = git_head_for(root);
+            let has = |probe: GitProbe| {
+                GIT_PROBE_CACHE.with(|cache| {
+                    cache.borrow().contains_key(&(git_probe_key(root), probe))
+                })
+            };
+            assert!(has(GitProbe::Identity), "identity cached");
+            assert!(has(GitProbe::Origin), "origin cached");
+            assert!(has(GitProbe::Head), "head cached");
+            assert_eq!(repo_identity(root), first_id);
+            assert_eq!(repo_origin(root), first_origin);
+            assert_eq!(git_head_for(root), first_head);
+            // Non-git dirs cache the fallback too (path identity + None).
+            assert!(first_id.starts_with("path:"));
+            assert_eq!(first_origin, None);
+            assert_eq!(first_head, None);
+        }
+
+        #[test]
         fn credentialed_origins_never_persist_or_render() {
+            clear_git_probe_cache_for_tests();
             assert_eq!(
                 strip_url_credentials("https://user:s3cret@host.com/a.git"),
                 "https://host.com/a.git"
@@ -2741,11 +2991,13 @@ pub mod ranking {
                 ..MemoryEntry::new(MemoryCategory::Fact, "old fact")
             };
             // Point the checkout elsewhere so the mark fires as foreign.
+            // The bank cached the credentialed origin; the remote moved on.
             assert!(
                 run(&["remote", "set-url", "origin", "https://other.com/b.git"])
                     .status
                     .success()
             );
+            clear_git_probe_cache_for_tests();
             let out = format_relevant_prompt_verified(&[entry], 10, dir.path()).expect("renders");
             assert!(out.contains("different checkout"), "{out}");
             assert!(!out.contains("s3cret"), "{out}");

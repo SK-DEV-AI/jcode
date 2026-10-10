@@ -140,10 +140,10 @@ fn save_test_openai_compatible_login_config(default_model: &str) {
         Some("https://example-openai-compatible.test/v1"),
     )
     .expect("save api base");
-    crate::provider_catalog::save_env_value_to_env_file(
-        "OPENAI_COMPAT_API_KEY",
+    crate::provider_catalog::save_named_api_key(
         env_file,
-        Some("sk-test-openai-compatible"),
+        "OPENAI_COMPAT_API_KEY",
+        "sk-test-openai-compatible",
     )
     .expect("save api key");
     crate::provider_catalog::save_env_value_to_env_file(
@@ -660,16 +660,16 @@ fn openai_compatible_api_key_setup_survives_process_restart_without_relogin() {
 #[test]
 fn configured_openai_compatible_profile_routes_use_live_cache_when_not_active_provider() {
     with_clean_provider_test_env(|| {
-        crate::provider_catalog::save_env_value_to_env_file(
-            "OPENROUTER_API_KEY",
+        crate::provider_catalog::save_named_api_key(
             "openrouter.env",
-            Some("sk-test-openrouter"),
+            "OPENROUTER_API_KEY",
+            "sk-test-openrouter",
         )
         .expect("save openrouter key");
-        crate::provider_catalog::save_env_value_to_env_file(
-            "OPENCODE_API_KEY",
+        crate::provider_catalog::save_named_api_key(
             "opencode.env",
-            Some("oc-test-opencode"),
+            "OPENCODE_API_KEY",
+            "oc-test-opencode",
         )
         .expect("save opencode key");
         save_test_openrouter_model_cache(
@@ -707,10 +707,10 @@ fn standard_openrouter_catalog_refresh_is_noop_when_cache_fresh() {
     with_clean_provider_test_env(|| {
         let runtime = enter_test_runtime();
         runtime.block_on(async {
-            crate::provider_catalog::save_env_value_to_env_file(
-                "OPENROUTER_API_KEY",
+            crate::provider_catalog::save_named_api_key(
                 "openrouter.env",
-                Some("sk-test-openrouter"),
+                "OPENROUTER_API_KEY",
+                "sk-test-openrouter",
             )
             .expect("save openrouter key");
             // A fresh, non-empty standard OpenRouter cache should suppress the
@@ -754,10 +754,10 @@ fn standard_openrouter_catalog_refresh_fires_when_named_profile_owns_slot() {
     with_clean_provider_test_env(|| {
         let runtime = enter_test_runtime();
         runtime.block_on(async {
-            crate::provider_catalog::save_env_value_to_env_file(
-                "OPENROUTER_API_KEY",
+            crate::provider_catalog::save_named_api_key(
                 "openrouter.env",
-                Some("sk-test-openrouter"),
+                "OPENROUTER_API_KEY",
+                "sk-test-openrouter",
             )
             .expect("save openrouter key");
             // Simulate an active named profile (e.g. NVIDIA NIM) occupying the
@@ -1218,10 +1218,10 @@ fn building_direct_profile_routes_does_not_schedule_catalog_refreshes() {
     with_clean_provider_test_env(|| {
         let runtime = enter_test_runtime();
         runtime.block_on(async {
-            crate::provider_catalog::save_env_value_to_env_file(
-                "OPENROUTER_API_KEY",
+            crate::provider_catalog::save_named_api_key(
                 "openrouter.env",
-                Some("sk-test-openrouter"),
+                "OPENROUTER_API_KEY",
+                "sk-test-openrouter",
             )
             .expect("save openrouter key");
 

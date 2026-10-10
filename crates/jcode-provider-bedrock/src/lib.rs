@@ -1601,8 +1601,7 @@ mod tests {
         }
 
         assert!(!BedrockProvider::has_credentials());
-        jcode_provider_env::save_env_value_to_env_file(API_KEY_ENV, ENV_FILE, Some("test-key"))
-            .unwrap();
+        jcode_provider_env::save_named_api_key(ENV_FILE, API_KEY_ENV, "test-key").unwrap();
         jcode_core::env::remove_var(API_KEY_ENV);
         assert!(!BedrockProvider::has_credentials());
 
@@ -1641,12 +1640,8 @@ mod tests {
         ]
         .map(EnvVarGuard::remove);
 
-        jcode_provider_env::save_env_value_to_env_file(
-            API_KEY_ENV,
-            ENV_FILE,
-            Some("expired-bearer-token"),
-        )
-        .unwrap();
+        jcode_provider_env::save_named_api_key(ENV_FILE, API_KEY_ENV, "expired-bearer-token")
+            .unwrap();
         jcode_provider_env::save_env_value_to_env_file(REGION_ENV, ENV_FILE, Some("us-east-2"))
             .unwrap();
         jcode_provider_env::save_env_value_to_env_file(

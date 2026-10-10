@@ -485,7 +485,7 @@ impl App {
     }
 
     fn clear_api_key_login(env_key: &str, env_file: &str) -> anyhow::Result<()> {
-        crate::provider_catalog::save_env_value_to_env_file(env_key, env_file, None)
+        crate::provider_catalog::clear_named_api_key(env_file, env_key)
     }
 
     fn clear_api_key_logout_summary(

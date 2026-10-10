@@ -217,6 +217,18 @@ pub fn save_env_value_to_env_file(
     if !is_safe_env_file_name(file_name) {
         anyhow::bail!("Invalid env file name: {}", file_name);
     }
+    // E-P1-3: the mirror writes into the live process env, where env wins
+    // over file on every load — a secret saved here shadows later file
+    // edits until restart (#1386) and lingers in-process after logout.
+    // Secrets go through `save_named_api_key` (file-only); refuse
+    // secret-shaped names on this path so a future caller cannot
+    // re-open the hole with no tripwire.
+    if is_secret_shaped_key_name(env_key) {
+        anyhow::bail!(
+            "Refusing to save secret-shaped key '{}' via the process-env mirror; use save_named_api_key (file-only)",
+            env_key
+        );
+    }
 
     let config_dir = jcode_storage::app_config_dir()?;
     let file_path = config_dir.join(file_name);
@@ -229,6 +241,14 @@ pub fn save_env_value_to_env_file(
     }
 
     Ok(())
+}
+
+/// True when `env_key` looks like it names a secret: contains
+/// KEY/SECRET/TOKEN (case-insensitive). Callers pass compile-time
+/// constants, so the scan is a cheap substring match, not a regex.
+fn is_secret_shaped_key_name(env_key: &str) -> bool {
+    let upper = env_key.to_ascii_uppercase();
+    upper.contains("KEY") || upper.contains("SECRET") || upper.contains("TOKEN")
 }
 
 /// Persist a named API key to its provider env file, file-only.
@@ -246,6 +266,28 @@ pub fn save_named_api_key(env_file: &str, key_name: &str, key: &str) -> anyhow::
 
     let file_path = jcode_storage::app_config_dir()?.join(env_file);
     jcode_storage::upsert_env_file_value(&file_path, key_name, Some(key))?;
+    Ok(())
+}
+
+/// Clear a named API key from its provider env file, file-only.
+///
+/// The clear half of [`save_named_api_key`]: removes the file line (via
+/// `upsert_env_file_value` with `None`) and the live process env var,
+/// without touching the process-env mirror write path. This is the
+/// re-route target for logout/clear callers that previously passed key
+/// NAMES through `save_env_value_to_env_file(..., None)` (E-P1-3: the
+/// mirror now refuses secret-shaped names).
+pub fn clear_named_api_key(env_file: &str, key_name: &str) -> anyhow::Result<()> {
+    if !is_safe_env_key_name(key_name) {
+        anyhow::bail!("Invalid API key variable name: {}", key_name);
+    }
+    if !is_safe_env_file_name(env_file) {
+        anyhow::bail!("Invalid env file name: {}", env_file);
+    }
+
+    let file_path = jcode_storage::app_config_dir()?.join(env_file);
+    jcode_storage::upsert_env_file_value(&file_path, key_name, None)?;
+    jcode_core::env::remove_var(key_name);
     Ok(())
 }
 
@@ -295,10 +337,13 @@ mod tests {
         let _guard = EnvGuard::new(&["JCODE_HOME", "JCODE_PROVIDER_ENV_TEST_KEY"]);
         jcode_core::env::set_var("JCODE_HOME", temp.path());
 
-        save_env_value_to_env_file(
-            "JCODE_PROVIDER_ENV_TEST_KEY",
+        // E-P1-3: secret-shaped names no longer go through the mirror;
+        // file-only save + explicit env set preserves the test's intent
+        // (env wins over file on load).
+        save_named_api_key(
             "provider-env-test.env",
-            Some("file-key"),
+            "JCODE_PROVIDER_ENV_TEST_KEY",
+            "file-key",
         )
         .expect("save file key");
         jcode_core::env::set_var("JCODE_PROVIDER_ENV_TEST_KEY", "env-key");
@@ -354,7 +399,7 @@ mod tests {
         let _guard = EnvGuard::new(&["JCODE_HOME", "ZHIPU_API_KEY", "ZAI_API_KEY"]);
         jcode_core::env::set_var("JCODE_HOME", temp.path());
 
-        save_env_value_to_env_file("ZAI_API_KEY", "zai.env", Some("legacy-zai-key"))
+        save_named_api_key("zai.env", "ZAI_API_KEY", "legacy-zai-key")
             .expect("save legacy key");
         jcode_core::env::remove_var("ZAI_API_KEY");
 
@@ -410,6 +455,61 @@ mod tests {
             Some("sk-corrected"),
             "an edited env file must not be shadowed by the earlier save"
         );
+    }
+
+    #[test]
+    fn mirror_refuses_secret_shaped_names() {
+        // E-P1-3: the mirror writes into the live process env, so a
+        // secret saved here shadows later file edits until restart
+        // (#1386). Secret-shaped names must fail LOUDLY on this path.
+        // FAILS pre-fix (the mirror accepts any safe name).
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = EnvGuard::new(&[
+            "JCODE_HOME",
+            "TEST_MIRROR_API_KEY",
+            "TEST_MIRROR_SECRET",
+            "TEST_MIRROR_TOKEN",
+            "JCODE_MIRROR_PLAIN_VALUE",
+        ]);
+        jcode_core::env::set_var("JCODE_HOME", temp.path());
+
+        for key in [
+            "TEST_MIRROR_API_KEY",
+            "TEST_MIRROR_SECRET",
+            "TEST_MIRROR_TOKEN",
+        ] {
+            let err = save_env_value_to_env_file(key, "mirror-guard.env", Some("v"))
+                .expect_err("secret-shaped name must be refused");
+            assert!(
+                err.to_string().contains("save_named_api_key"),
+                "error must point at the file-only path: {err}"
+            );
+            // Refused before any write: no file, no env.
+            assert!(
+                std::env::var_os(key).is_none(),
+                "refused save must not touch process env"
+            );
+        }
+        // Clearing is refused too (logout paths must use file-only).
+        assert!(
+            save_env_value_to_env_file("TEST_MIRROR_API_KEY", "mirror-guard.env", None)
+                .is_err(),
+            "secret-shaped clear must be refused"
+        );
+        // Non-secret config values still mirror (the live-read path).
+        save_env_value_to_env_file(
+            "JCODE_MIRROR_PLAIN_VALUE",
+            "mirror-guard.env",
+            Some("1"),
+        )
+        .expect("plain config value mirrors");
+        assert_eq!(
+            std::env::var("JCODE_MIRROR_PLAIN_VALUE").as_deref(),
+            Ok("1")
+        );
+        save_env_value_to_env_file("JCODE_MIRROR_PLAIN_VALUE", "mirror-guard.env", None)
+            .expect("plain clear mirrors");
+        assert!(std::env::var_os("JCODE_MIRROR_PLAIN_VALUE").is_none());
     }
 
     #[test]

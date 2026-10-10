@@ -56,6 +56,29 @@ pub enum GateDecision {
     Block { reason: String },
 }
 
+/// `pre_tool` gate timeouts (C-P1-1): turns where a slow-but-legit hook
+/// was killed and its verdict discarded as Allow. Bumped ONLY in the
+/// timeout arm — spawn-failures and hook errors never touch it.
+/// Process-wide, `Relaxed`. Surfaced in the debug-server-state metrics
+/// JSON (same-process daemon read) so silent Allow-everything under
+/// backend load becomes visible instead of log-only.
+static PRE_TOOL_TIMEOUTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// `pre_tool` gate timeout count: hook kills whose verdict was discarded
+/// as Allow. Judge-ok and fast-hook turns never touch it.
+pub fn pre_tool_timeouts() -> u64 {
+    use std::sync::atomic::Ordering;
+    PRE_TOOL_TIMEOUTS.load(Ordering::Relaxed)
+}
+
+/// Bump the `pre_tool` timeout counter (test seam + timeout-arm call
+/// site share this: same counter, no hook spawn from the seam).
+pub fn note_pre_tool_timeout() {
+    use std::sync::atomic::Ordering;
+    PRE_TOOL_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// A lifecycle event to deliver to a hook.
 #[derive(Debug, Clone)]
 pub struct HookEvent {
@@ -485,6 +508,7 @@ async fn run_pre_tool_command(
                 "Hook 'pre_tool' command '{command_line}' timed out after {}ms (allowing tool call)",
                 timeout.as_millis()
             ));
+            note_pre_tool_timeout();
             return GateDecision::Allow;
         }
     };
@@ -1460,28 +1484,49 @@ mod tests {
         let _guard = crate::storage::lock_test_env();
         let temp = tempfile::TempDir::new().expect("temp dir");
 
-        // Hook that hangs: must fail open after the timeout.
+        // Hook that hangs: must fail open after the timeout. FAILS
+        // pre-fix (C-P1-1): the timeout arm returns Allow with only a
+        // log line — no counter moves.
         let hang = write_executable_script(temp.path(), "hang.sh", "#!/bin/sh\nsleep 30\n");
         {
+            let before = pre_tool_timeouts();
             let _env = gate_test_config(&hang.to_string_lossy(), 200);
             let decision = run_pre_tool_gate("ses_g", None, "bash", "{}").await;
             assert_eq!(decision, GateDecision::Allow);
+            assert_eq!(
+                pre_tool_timeouts(),
+                before + 1,
+                "timeout arm must bump PRE_TOOL_TIMEOUTS"
+            );
         }
 
-        // Hook with an unexpected exit code: fail open.
+        // Hook with an unexpected exit code: fail open, counter untouched.
         let odd = write_executable_script(temp.path(), "odd.sh", "#!/bin/sh\nexit 7\n");
         {
+            let before = pre_tool_timeouts();
             let _env = gate_test_config(&odd.to_string_lossy(), 5000);
             let decision = run_pre_tool_gate("ses_g", None, "bash", "{}").await;
             assert_eq!(decision, GateDecision::Allow);
+            assert_eq!(pre_tool_timeouts(), before, "odd exit is not a timeout");
         }
 
-        // Missing hook binary: fail open.
+        // Missing hook binary: fail open, counter untouched.
         {
+            let before = pre_tool_timeouts();
             let _env = gate_test_config("/nonexistent/hook-binary", 5000);
             let decision = run_pre_tool_gate("ses_g", None, "bash", "{}").await;
             assert_eq!(decision, GateDecision::Allow);
+            assert_eq!(pre_tool_timeouts(), before, "spawn failure is not a timeout");
         }
+    }
+
+    #[test]
+    fn pre_tool_timeout_counter_seam_bumps() {
+        // Unit seam: the reader/bump pair shares one counter without
+        // spawning any hook (same shape as the R1 fallback seam).
+        let before = pre_tool_timeouts();
+        note_pre_tool_timeout();
+        assert_eq!(pre_tool_timeouts(), before + 1);
     }
 
     #[cfg(unix)]
