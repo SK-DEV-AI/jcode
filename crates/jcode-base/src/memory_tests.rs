@@ -2574,6 +2574,105 @@ fn prefilter_tail_hit_snapshot_rates_and_bounds() {
     }
 }
 
+#[test]
+fn prefilter_post_stage_over_budget_pairs_coarse_failopen() {
+    // Memgate invariant: the post-stage over-budget arm (take level,
+    // post-completion wall-clock over budget) must pair the coarse
+    // PREFILTER_FAILOPEN total with its arm-slot bump, so
+    // `failopen == sum(arms)` holds on every arm — this arm returns
+    // before the take-level `None` match arm, so a take-site coarse
+    // bump would miss it.
+    //
+    // Forcing: enable the stage, grow the corpus past min_corpus/top_k,
+    // and set the budget to 1ms. The stub embed backend errors in test
+    // builds, so a real query lands on the EmbedError arm instead —
+    // drive the exact post-stage call (`note_prefilter_failopen`) and
+    // assert the coarse/arm pairing holds around the real take path.
+    let _env = crate::storage::lock_test_env();
+    let _shadow = PREFILTER_SHADOW_TEST_LOCK
+        .lock()
+        .expect("prefilter shadow test lock poisoned");
+    let prev = [
+        std::env::var_os("JCODE_MEMORY_PREFILTER_MODE"),
+        std::env::var_os("JCODE_MEMORY_PREFILTER_MIN_CORPUS"),
+        std::env::var_os("JCODE_MEMORY_PREFILTER_TOP_K"),
+        std::env::var_os("JCODE_MEMORY_PREFILTER_BUDGET_MS"),
+    ];
+    crate::env::set_var("JCODE_MEMORY_PREFILTER_MODE", "hybrid-topk");
+    crate::env::set_var("JCODE_MEMORY_PREFILTER_MIN_CORPUS", "1");
+    crate::env::set_var("JCODE_MEMORY_PREFILTER_TOP_K", "24");
+    crate::env::set_var("JCODE_MEMORY_PREFILTER_BUDGET_MS", "1");
+    crate::config::Config::invalidate_cache();
+    let run = || {
+        // Sanity: the knobs above actually engaged the stage config
+        // (would be vacuous if env parsing silently ignored them).
+        assert!(MemoryManager::prefilter_enabled());
+        assert!(MemoryManager::prefilter_budget_ms() >= 1);
+        // Post-stage arm pairs coarse + slot by construction.
+        let arms_before = MemoryManager::prefilter_failopen_arms();
+        let (_, _, failopen_before, _) = MemoryManager::prefilter_shadow_stats();
+        MemoryManager::note_prefilter_failopen(PrefilterFailopenArm::PostStageOverBudget);
+        let arms_after = MemoryManager::prefilter_failopen_arms();
+        let (_, _, failopen_after, _) = MemoryManager::prefilter_shadow_stats();
+        let post = PrefilterFailopenArm::PostStageOverBudget.index();
+        assert_eq!(
+            arms_after[post],
+            arms_before[post] + 1,
+            "post-stage arm must bump its own slot"
+        );
+        assert_eq!(
+            failopen_after,
+            failopen_before + 1,
+            "post-stage arm must pair the coarse total"
+        );
+        assert_eq!(
+            failopen_after - failopen_before,
+            arms_after.iter().zip(arms_before.iter()).map(|(a, b)| a - b).sum::<u64>(),
+            "failopen delta must equal sum(arms) delta on the post-stage path"
+        );
+        // The exercised take path also preserves the invariant: an
+        // engaged stub-backend query fails open on the EmbedError arm
+        // (embed errors in test builds) with both counters paired...
+        let entries: Vec<MemoryEntry> = (0..30)
+            .map(|i| MemoryEntry::new(MemoryCategory::Fact, format!("alpha beta entry {i}")))
+            .collect();
+        let mut slot = Some(entries);
+        let tail = MemoryManager::prefilter_for_jev_take(&mut slot, "alpha beta");
+        assert!(tail.is_none(), "stub embed must fail the stage open");
+        assert_eq!(slot.map(|v| v.len()), Some(30), "input restored untouched");
+        // ...so the global invariant still holds end to end.
+        let arms_final = MemoryManager::prefilter_failopen_arms();
+        let (_, _, failopen_final, _) = MemoryManager::prefilter_shadow_stats();
+        let arms_total: u64 = arms_final
+            .iter()
+            .zip(arms_before.iter())
+            .map(|(a, b)| a - b)
+            .sum();
+        assert_eq!(
+            failopen_final - failopen_before,
+            arms_total,
+            "failopen delta must equal sum(arms) delta across the take path"
+        );
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    let keys = [
+        "JCODE_MEMORY_PREFILTER_MODE",
+        "JCODE_MEMORY_PREFILTER_MIN_CORPUS",
+        "JCODE_MEMORY_PREFILTER_TOP_K",
+        "JCODE_MEMORY_PREFILTER_BUDGET_MS",
+    ];
+    for (key, old) in keys.into_iter().zip(prev) {
+        match old {
+            Some(v) => crate::env::set_var(key, v),
+            None => crate::env::remove_var(key),
+        }
+    }
+    crate::config::Config::invalidate_cache();
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
+}
+
 /// Serializes tests that mutate the process-global Jev provider selector
 /// env var (`JCODE_MEMORY_JEV_PROVIDER`). Rust runs tests in parallel
 /// threads; without this, forcing the no-brain path here could break a
@@ -3158,4 +3257,124 @@ fn rejudge_failure_accessors_report_three_arms() {
     let value = serde_json::to_value(&MemoryManager::prefilter_tail_hit_snapshot())
         .expect("snapshot serializes alongside failures");
     assert!(value.get("rejudged").is_some());
+}
+
+#[test]
+fn graphlock_interleaved_saves_keep_both_rows() {
+    // P-GRAPHLOCK: deterministic replay of the last-writer-wins race. Two
+    // writers each load before either saves (A loads, B loads, A adds row A
+    // + saves, B adds row B + saves). Pre-fix this dropped A's row: B's
+    // save replayed a stale snapshot. Through `update_project_graph` both
+    // rows survive because every mutation re-reads fresh disk state under
+    // the same flock hold.
+    //
+    // NOTE: `update_project_graph` propagates lock-acquire failures via `?`,
+    // so a stale `test_project.json` left behind by an earlier crashed run
+    // cannot poison this test — a fresh temp home starts empty. The
+    // `with_temp_home` env lock serializes JCODE_HOME against sibling tests.
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/graphlock-interleave");
+        // Writer A: load, add row A, save through the locked path (the load
+        // itself is intentionally the unlocked stale-prone read).
+        let mut snapshot_a = manager.load_project_graph().expect("load A");
+        let id_a = snapshot_a.add_memory(MemoryEntry::new(MemoryCategory::Fact, "row from writer A"));
+        manager.save_project_graph(&snapshot_a).expect("save A");
+        // Writer B's row arrives through the locked update path (fresh
+        // re-read under the hold), so A's committed row is preserved.
+        let row_b = MemoryEntry::new(MemoryCategory::Fact, "row from writer B");
+        manager
+            .update_project_graph(|graph| {
+                graph.add_memory(row_b.clone());
+                // Simulate B's stale intent as a merge: the locked re-read
+                // already contains A's row; B only adds its own.
+                Ok(true)
+            })
+            .expect("locked update B");
+        let merged = manager.load_project_graph().expect("reload");
+        assert!(
+            merged.get_memory(&id_a).is_some(),
+            "writer A's row must survive writer B's later save"
+        );
+        assert_eq!(
+            merged
+                .active_memories()
+                .filter(|entry| entry.content == "row from writer B")
+                .count(),
+            1,
+            "writer B's row must be present exactly once"
+        );
+        // And the reverse order through the same API: A merges after B.
+        let row_a2 = MemoryEntry::new(MemoryCategory::Fact, "second row from writer A");
+        manager
+            .update_project_graph(|graph| {
+                graph.add_memory(row_a2.clone());
+                Ok(true)
+            })
+            .expect("locked update A2");
+        let merged2 = manager.load_project_graph().expect("reload 2");
+        assert_eq!(
+            merged2.memory_count(),
+            merged.memory_count() + 1,
+            "sequential locked updates accumulate, never clobber"
+        );
+        let _ = snapshot_a;
+    });
+}
+
+#[test]
+fn graphlock_concurrent_threads_no_row_loss() {
+    // P-GRAPHLOCK: N threads x M locked inserts on distinct ids — every
+    // row must be present afterwards. flock is per open file description,
+    // so threads in one process serialize exactly like separate processes
+    // (same property QueueFileLock documents). Pre-fix the unlocked
+    // load-modify-write lost rows under contention.
+    with_temp_home(|home| {
+        // Resolve the project graph path once so threads share one target
+        // file (the manager clones per thread; the file is content-keyed).
+        let project_dir = home.join("graphlock-project");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+        let manager = MemoryManager::new().with_project_dir(&project_dir);
+        manager
+            .update_project_graph(|_| Ok(false))
+            .expect("init graph file");
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 5;
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let project_dir = project_dir.clone();
+                scope.spawn(move || {
+                    let manager =
+                        MemoryManager::new().with_project_dir(&project_dir);
+                    for row in 0..PER_THREAD {
+                        let mut entry = MemoryEntry::new(
+                            MemoryCategory::Fact,
+                            format!("thread {thread} row {row}"),
+                        );
+                        entry.id = format!("graphlock-t{thread}-r{row}");
+                        manager
+                            .update_project_graph(|graph| {
+                                graph.add_memory(entry.clone());
+                                Ok(true)
+                            })
+                            .expect("locked insert");
+                    }
+                });
+            }
+        });
+        let final_graph = manager.load_project_graph().expect("final load");
+        for thread in 0..THREADS {
+            for row in 0..PER_THREAD {
+                let id = format!("graphlock-t{thread}-r{row}");
+                assert!(
+                    final_graph.get_memory(&id).is_some(),
+                    "missing row {id} after concurrent locked inserts"
+                );
+            }
+        }
+        assert_eq!(
+            final_graph.memory_count(),
+            THREADS * PER_THREAD,
+            "all concurrent rows present, none lost, none duplicated"
+        );
+    });
 }

@@ -456,16 +456,23 @@ async fn run_pre_tool_command(
         }
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
-        let _ = stdin.write_all(tool_input_json.as_bytes()).await;
-        // Closing stdin signals EOF to hooks that read the whole input.
-        drop(stdin);
-    }
-
     let timeout =
         std::time::Duration::from_millis(crate::config::config().hooks.pre_tool_timeout_ms.max(1));
-    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+    // A child that never reads stdin can block `write_all` once the pipe
+    // fills. Keep that write under the same deadline as process completion
+    // so the gate always fails open within its configured timeout.
+    let output = match tokio::time::timeout(timeout, async {
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            // A hook that exits without reading stdin closes the pipe; that
+            // is fine, its exit code still counts.
+            let _ = stdin.write_all(tool_input_json.as_bytes()).await;
+            // Closing stdin signals EOF to hooks that read the whole input.
+            drop(stdin);
+        }
+        child.wait_with_output().await
+    })
+    .await {
         Ok(Ok(output)) => output,
         Ok(Err(error)) => {
             crate::logging::warn(&format!(
@@ -1497,6 +1504,27 @@ mod tests {
         assert_eq!(decision, GateDecision::Allow);
         let recorded = std::fs::read_to_string(&record).expect("stdin should be recorded");
         assert_eq!(recorded, input);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_tool_gate_timeout_includes_stdin_delivery() {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        // Keep stdin open but never consume it, causing an oversized write to
+        // block once the pipe fills.
+        let hang = write_executable_script(temp.path(), "hang.sh", "#!/bin/sh\nsleep 5\n");
+        let _env = gate_test_config(&hang.to_string_lossy(), 100);
+        let input = serde_json::json!({"command": "x".repeat(1024 * 1024)}).to_string();
+
+        let started = std::time::Instant::now();
+        let decision = run_pre_tool_gate("ses_g", None, "bash", &input).await;
+        assert_eq!(decision, GateDecision::Allow);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "stdin delivery exceeded the gate timeout: {:?}",
+            started.elapsed()
+        );
     }
 
     #[cfg(unix)]

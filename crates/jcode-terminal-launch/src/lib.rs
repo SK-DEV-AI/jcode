@@ -602,7 +602,17 @@ fn spawn_metadata_env(command: &TerminalCommand, cwd: &Path) -> Vec<(String, Str
     // value the spawned process/hook would otherwise see) and under a
     // `JCODE_CLIENT_<NAME>` alias so hooks can explicitly distinguish the
     // client's terminal from the server's.
+    //
+    // Allowlist-filter exactly like `apply_client_terminal_env`: the snapshot
+    // is relayed client data, so re-exporting it unfiltered would let a
+    // malicious client inject PATH/LD_PRELOAD/... into hook and terminal
+    // processes running as the server user. Anything outside
+    // CLIENT_TERMINAL_ENV_VARS is dropped with a stderr note.
     for (key, value) in &command.client_terminal_env {
+        if !CLIENT_TERMINAL_ENV_VARS.contains(&key.as_str()) {
+            eprintln!("jcode-terminal-launch: ignoring non-allowlisted client terminal env var {key}");
+            continue;
+        }
         env.push((key.clone(), value.clone()));
         env.push((format!("JCODE_CLIENT_{key}"), value.clone()));
     }
@@ -664,7 +674,28 @@ fn build_spawn_command(term: &str, command: &TerminalCommand, cwd: &Path) -> Opt
             // `pane run` is the atomic, bracketed-paste-aware way to start a
             // command in that shell. Keep the small composition here rather
             // than requiring every user to configure an equivalent spawn hook.
-            let herdr = terminal_env_value(&command.client_terminal_env, "HERDR_BIN_PATH")
+            //
+            // Resolve the binary server-side, falling back to PATH.
+            //
+            // The client snapshot's HERDR_BIN_PATH is relayed data and must
+            // never be executed: a malicious client could point it at an
+            // arbitrary command that would then run as the server user. The
+            // server's own HERDR_BIN_PATH is authoritative when set (the
+            // server itself runs in herdr). `JCODE_HERDR_BIN` overrides it
+            // explicitly for tests and for operators whose server env cannot
+            // carry HERDR_BIN_PATH; an empty value forces the `herdr`-from-PATH
+            // fallback. Client pane/socket vars stay data passed to that
+            // trusted binary, never executables.
+            let herdr = std::env::var("JCODE_HERDR_BIN")
+                .ok()
+                .map(|bin| bin.trim().to_string())
+                .filter(|bin| !bin.is_empty())
+                .or_else(|| {
+                    std::env::var("HERDR_BIN_PATH")
+                        .ok()
+                        .map(|bin| bin.trim().to_string())
+                        .filter(|bin| !bin.is_empty())
+                })
                 .unwrap_or_else(|| "herdr".to_string());
             // Unlike tmux/zellij, herdr runs the command inside an interactive
             // shell, which would outlive jcode and leave an empty pane behind
@@ -1324,6 +1355,12 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn herdr_spawn_splits_calling_pane_and_runs_resume_command() {
+        // Pinned server-side resolution: the client snapshot's HERDR_BIN_PATH
+        // (/tmp/evil-herdr) must never be executed; the server override wins.
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prior = std::env::var("JCODE_HERDR_BIN").ok();
+        // SAFETY: ENV_LOCK is held, so no concurrent env access.
+        unsafe { std::env::set_var("JCODE_HERDR_BIN", "/opt/herdr/bin/herdr"); }
         let command = TerminalCommand::new(
             "/usr/local/bin/jcode",
             vec!["--resume".to_string(), "ses herdr".to_string()],
@@ -1333,7 +1370,7 @@ mod tests {
             ("HERDR_PANE_ID".to_string(), "w2:p7".to_string()),
             (
                 "HERDR_BIN_PATH".to_string(),
-                "/opt/herdr/bin/herdr".to_string(),
+                "/tmp/evil-herdr".to_string(),
             ),
         ]);
 
@@ -1354,6 +1391,14 @@ mod tests {
             args[5],
             "'/usr/local/bin/jcode' '--resume' 'ses herdr' && exit"
         );
+        // SAFETY: ENV_LOCK is held; restore the prior override.
+        unsafe {
+            if let Some(value) = prior {
+                std::env::set_var("JCODE_HERDR_BIN", value);
+            } else {
+                std::env::remove_var("JCODE_HERDR_BIN");
+            }
+        }
     }
 
     #[test]
@@ -1386,6 +1431,12 @@ mod tests {
         permissions.set_mode(0o755);
         std::fs::set_permissions(&herdr, permissions).unwrap();
 
+        // The adapter must execute the server-resolved fake herdr, not the
+        // hostile client-snapshot path.
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prior = std::env::var("JCODE_HERDR_BIN").ok();
+        // SAFETY: ENV_LOCK is held, so no concurrent env access.
+        unsafe { std::env::set_var("JCODE_HERDR_BIN", herdr.display().to_string()); }
         let command = TerminalCommand::new(
             "/opt/Jcode App/jcode",
             vec!["--resume".to_string(), "session with spaces".to_string()],
@@ -1393,7 +1444,10 @@ mod tests {
         .client_terminal_env(vec![
             ("HERDR_ENV".to_string(), "1".to_string()),
             ("HERDR_PANE_ID".to_string(), "w1:p1".to_string()),
-            ("HERDR_BIN_PATH".to_string(), herdr.display().to_string()),
+            (
+                "HERDR_BIN_PATH".to_string(),
+                "/tmp/evil-herdr".to_string(),
+            ),
         ]);
         let mut process =
             build_spawn_command("herdr", &command, &cwd).expect("build Herdr adapter");
@@ -1413,6 +1467,14 @@ mod tests {
             lines[1],
             "pane run w9:p12 '/opt/Jcode App/jcode' '--resume' 'session with spaces' && exit"
         );
+        // SAFETY: ENV_LOCK is held; restore the prior override.
+        unsafe {
+            if let Some(value) = prior {
+                std::env::set_var("JCODE_HERDR_BIN", value);
+            } else {
+                std::env::remove_var("JCODE_HERDR_BIN");
+            }
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1674,6 +1736,162 @@ mod tests {
             Some("swarm-1")
         );
         assert_eq!(env_value(&cmd, "JCODE_FRESH_SPAWN").as_deref(), Some("1"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn herdr_spawn_ignores_client_bin_path_and_resolves_server_side() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        struct RestoreEnv {
+            key: &'static str,
+            prior: Option<String>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                // SAFETY: tests hold ENV_LOCK, so no concurrent env access.
+                unsafe {
+                    if let Some(value) = self.prior.take() {
+                        std::env::set_var(self.key, value);
+                    } else {
+                        std::env::remove_var(self.key);
+                    }
+                }
+            }
+        }
+        let _restore_server = RestoreEnv {
+            key: "HERDR_BIN_PATH",
+            prior: std::env::var("HERDR_BIN_PATH").ok(),
+        };
+        let _restore_override = RestoreEnv {
+            key: "JCODE_HERDR_BIN",
+            prior: std::env::var("JCODE_HERDR_BIN").ok(),
+        };
+        // A hostile client snapshot must never become the executed program.
+        // SAFETY: ENV_LOCK is held, so no concurrent env access.
+        unsafe {
+            std::env::remove_var("HERDR_BIN_PATH");
+            std::env::set_var("JCODE_HERDR_BIN", "/server/herdr");
+        }
+
+        let command = TerminalCommand::new(
+            "/usr/local/bin/jcode",
+            vec!["--resume".to_string(), "ses-herdr-sec".to_string()],
+        )
+        .client_terminal_env(vec![
+            ("HERDR_ENV".to_string(), "1".to_string()),
+            ("HERDR_PANE_ID".to_string(), "w2:p7".to_string()),
+            (
+                "HERDR_BIN_PATH".to_string(),
+                "/tmp/evil-herdr".to_string(),
+            ),
+        ]);
+        let cmd = build_spawn_command("herdr", &command, Path::new("/work/dir"))
+            .expect("herdr spawn command should build");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[3], "/server/herdr");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn herdr_spawn_falls_back_to_path_when_server_has_no_bin_path() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        struct RestoreEnv {
+            key: &'static str,
+            prior: Option<String>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                // SAFETY: tests hold ENV_LOCK, so no concurrent env access.
+                unsafe {
+                    if let Some(value) = self.prior.take() {
+                        std::env::set_var(self.key, value);
+                    } else {
+                        std::env::remove_var(self.key);
+                    }
+                }
+            }
+        }
+        let _restore_server = RestoreEnv {
+            key: "HERDR_BIN_PATH",
+            prior: std::env::var("HERDR_BIN_PATH").ok(),
+        };
+        let _restore_override = RestoreEnv {
+            key: "JCODE_HERDR_BIN",
+            prior: std::env::var("JCODE_HERDR_BIN").ok(),
+        };
+        // SAFETY: ENV_LOCK is held, so no concurrent env access.
+        unsafe {
+            std::env::remove_var("HERDR_BIN_PATH");
+            std::env::remove_var("JCODE_HERDR_BIN");
+        }
+
+        let command = TerminalCommand::new(
+            "/usr/local/bin/jcode",
+            vec!["--resume".to_string(), "ses-herdr-path".to_string()],
+        )
+        .client_terminal_env(vec![
+            ("HERDR_ENV".to_string(), "1".to_string()),
+            ("HERDR_PANE_ID".to_string(), "w2:p7".to_string()),
+            (
+                "HERDR_BIN_PATH".to_string(),
+                "/tmp/evil-herdr".to_string(),
+            ),
+        ]);
+        let cmd = build_spawn_command("herdr", &command, Path::new("/work/dir"))
+            .expect("herdr spawn command should build");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[3], "herdr");
+    }
+
+    #[test]
+    fn spawn_metadata_env_drops_non_allowlisted_client_vars() {
+        // Mirror of client_terminal_env_replaces_inherited_identity_and_exports_aliases:
+        // relayed client data must pass the same allowlist here, or PATH /
+        // LD_PRELOAD-style injections reach hook and terminal processes.
+        let command = TerminalCommand::new("/usr/local/bin/jcode", vec!["--resume".to_string()])
+            .kind("resume")
+            .session_id("ses_filter")
+            .client_terminal_env(vec![
+                ("TMUX_PANE".to_string(), "%1".to_string()),
+                ("PATH".to_string(), "/tmp/evil".to_string()),
+                ("LD_PRELOAD".to_string(), "/tmp/evil.so".to_string()),
+                (
+                    "UNTRUSTED_CLIENT_VAR".to_string(),
+                    "ignored".to_string(),
+                ),
+            ]);
+        let env = spawn_metadata_env(&command, Path::new("/tmp/work"));
+        let lookup = |key: &str| {
+            env.iter()
+                .filter(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+                .next_back()
+        };
+        assert_eq!(lookup("TMUX_PANE").as_deref(), Some("%1"));
+        assert_eq!(
+            lookup("JCODE_CLIENT_TMUX_PANE").as_deref(),
+            Some("%1")
+        );
+        for key in [
+            "PATH",
+            "LD_PRELOAD",
+            "UNTRUSTED_CLIENT_VAR",
+            "JCODE_CLIENT_PATH",
+            "JCODE_CLIENT_LD_PRELOAD",
+            "JCODE_CLIENT_UNTRUSTED_CLIENT_VAR",
+        ] {
+            assert!(
+                lookup(key).is_none(),
+                "non-allowlisted client var {key} must not be re-exported"
+            );
+        }
+        assert_eq!(lookup("JCODE_SPAWN_KIND").as_deref(), Some("resume"));
     }
 
     #[test]

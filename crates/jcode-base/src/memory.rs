@@ -397,20 +397,20 @@ impl MemoryManager {
     /// row later. Fail-open: without a usable backend the entry is added
     /// exactly as before (no vector, keyword-only).
     pub fn remember_project(&self, entry: MemoryEntry) -> Result<String> {
-        anyhow::ensure!(
-            self.project_memory_path()?.is_some(),
-            "Project memory requires a working directory; use global scope explicitly"
-        );
-        let mut graph = self.load_project_graph()?;
-        let id = Self::remember_in_graph(&mut graph, entry);
-        self.save_project_graph(&graph)?;
+        let mut id = String::new();
+        self.update_project_graph(|graph| {
+            id = Self::remember_in_graph(graph, entry.clone());
+            Ok(true)
+        })?;
         Ok(id)
     }
 
     pub fn remember_global(&self, entry: MemoryEntry) -> Result<String> {
-        let mut graph = self.load_global_graph()?;
-        let id = Self::remember_in_graph(&mut graph, entry);
-        self.save_global_graph(&graph)?;
+        let mut id = String::new();
+        self.update_global_graph(|graph| {
+            id = Self::remember_in_graph(graph, entry.clone());
+            Ok(true)
+        })?;
         Ok(id)
     }
 
@@ -660,9 +660,11 @@ impl MemoryManager {
     /// Preserves existing inbound/outbound graph relationships while refreshing
     /// content and tags.
     pub fn upsert_project_memory(&self, entry: MemoryEntry) -> Result<String> {
-        let mut graph = self.load_project_graph()?;
-        let id = self.upsert_memory_in_graph(&mut graph, entry);
-        self.save_project_graph(&graph)?;
+        let mut id = String::new();
+        self.update_project_graph(|graph| {
+            id = self.upsert_memory_in_graph(graph, entry.clone());
+            Ok(true)
+        })?;
         Ok(id)
     }
 
@@ -670,9 +672,11 @@ impl MemoryManager {
     /// Preserves existing inbound/outbound graph relationships while refreshing
     /// content and tags.
     pub fn upsert_global_memory(&self, entry: MemoryEntry) -> Result<String> {
-        let mut graph = self.load_global_graph()?;
-        let id = self.upsert_memory_in_graph(&mut graph, entry);
-        self.save_global_graph(&graph)?;
+        let mut id = String::new();
+        self.update_global_graph(|graph| {
+            id = self.upsert_memory_in_graph(graph, entry.clone());
+            Ok(true)
+        })?;
         Ok(id)
     }
 
@@ -1350,21 +1354,23 @@ impl MemoryManager {
             }
             None => {
                 // Inner already restored the FULL input on every fail-open
-                // arm and bumped that arm's counter; the coarse total moves
-                // here so the call-site diff stays one line per arm.
-                PREFILTER_FAILOPEN.fetch_add(1, Ordering::Relaxed);
+                // arm and paired both counters via `note_prefilter_failopen`
+                // (arm slot + coarse total); nothing left to bump here.
                 None
             }
         }
     }
 
-    /// Bump one fail-open arm's counter (SHADOW-GATE Metric 4). The coarse
-    /// `PREFILTER_FAILOPEN` total moves at the `prefilter_for_jev_take`
-    /// call site, so every arm increment preserves `failopen ==
-    /// sum(arms)` and the existing CLI/tuple readers never change.
+    /// Bump one fail-open arm's counter AND the coarse `PREFILTER_FAILOPEN`
+    /// total together (SHADOW-GATE Metric 4). The pairing lives here by
+    /// construction, so every arm preserves `failopen == sum(arms)` —
+    /// including the post-stage over-budget arm, which returns before the
+    /// take-level `None` match arm — and the existing CLI/tuple readers
+    /// never change.
     fn note_prefilter_failopen(arm: PrefilterFailopenArm) {
         use std::sync::atomic::Ordering;
         PREFILTER_FAILOPEN_ARMS[arm.index()].fetch_add(1, Ordering::Relaxed);
+        PREFILTER_FAILOPEN.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Per-arm fail-open counts in [`PrefilterFailopenArm::ALL`] order.
@@ -2069,38 +2075,53 @@ impl MemoryManager {
         let mut failed = 0;
 
         // Process project memories
-        if let Ok(mut graph) = self.load_project_graph() {
-            let mut changed = false;
-            for entry in graph.memories.values_mut() {
-                if entry.embedding.is_none() {
-                    if entry.ensure_embedding() {
-                        generated += 1;
-                        changed = true;
-                    } else {
-                        failed += 1;
+        {
+            let mut generated_local = 0;
+            let mut failed_local = 0;
+            // Best-effort under lock: the update API locks, so `?` on a
+            // lock error must not abort the global half — swallow the
+            // lock result and keep counts already accumulated.
+            let locked = self.update_project_graph(|graph| {
+                let mut changed = false;
+                for entry in graph.memories.values_mut() {
+                    if entry.embedding.is_none() {
+                        if entry.ensure_embedding() {
+                            generated_local += 1;
+                            changed = true;
+                        } else {
+                            failed_local += 1;
+                        }
                     }
                 }
-            }
-            if changed {
-                self.save_project_graph(&graph)?;
+                Ok(changed)
+            });
+            if locked.is_ok() {
+                generated += generated_local;
+                failed += failed_local;
             }
         }
 
         // Process global memories
-        if let Ok(mut graph) = self.load_global_graph() {
-            let mut changed = false;
-            for entry in graph.memories.values_mut() {
-                if entry.embedding.is_none() {
-                    if entry.ensure_embedding() {
-                        generated += 1;
-                        changed = true;
-                    } else {
-                        failed += 1;
+        {
+            let mut generated_local = 0;
+            let mut failed_local = 0;
+            let locked = self.update_global_graph(|graph| {
+                let mut changed = false;
+                for entry in graph.memories.values_mut() {
+                    if entry.embedding.is_none() {
+                        if entry.ensure_embedding() {
+                            generated_local += 1;
+                            changed = true;
+                        } else {
+                            failed_local += 1;
+                        }
                     }
                 }
-            }
-            if changed {
-                self.save_global_graph(&graph)?;
+                Ok(changed)
+            });
+            if locked.is_ok() {
+                generated += generated_local;
+                failed += failed_local;
             }
         }
 
@@ -2230,41 +2251,63 @@ impl MemoryManager {
         // Tombstone first in project, then global scope (same order as the
         // old hard removal). No Invalidates edge here: a forget carries no
         // invalidator memory, and inventing one would be a phantom node.
-        let mut project_graph = self.load_project_graph()?;
-        if let Some(tombstone) = project_graph.get_memory_mut(id) {
-            tombstone.active = false;
-            tombstone.superseded_by = None;
-            self.save_project_graph(&project_graph)?;
+        // Each scope probes under its own lock: a miss is a clean locked
+        // read (no write), a hit mutates and writes atomically.
+        let mut tombstoned_project = false;
+        self.update_project_graph(|graph| {
+            if let Some(tombstone) = graph.get_memory_mut(id) {
+                tombstone.active = false;
+                tombstone.superseded_by = None;
+                tombstoned_project = true;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })?;
+        if tombstoned_project {
             return Ok(true);
         }
 
-        let mut global_graph = self.load_global_graph()?;
-        if let Some(tombstone) = global_graph.get_memory_mut(id) {
-            tombstone.active = false;
-            tombstone.superseded_by = None;
-            self.save_global_graph(&global_graph)?;
-            return Ok(true);
-        }
-
-        Ok(false)
+        let mut tombstoned_global = false;
+        self.update_global_graph(|graph| {
+            if let Some(tombstone) = graph.get_memory_mut(id) {
+                tombstone.active = false;
+                tombstone.superseded_by = None;
+                tombstoned_global = true;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })?;
+        Ok(tombstoned_global)
     }
 
     /// Privacy-flagged erasure: hard row removal, no tombstone, no edge.
     fn hard_forget(&self, id: &str) -> Result<bool> {
         // Try graph-based removal first (new format)
-        let mut project_graph = self.load_project_graph()?;
-        if project_graph.remove_memory(id).is_some() {
-            self.save_project_graph(&project_graph)?;
+        let mut removed_project = false;
+        self.update_project_graph(|graph| {
+            if graph.remove_memory(id).is_some() {
+                removed_project = true;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })?;
+        if removed_project {
             return Ok(true);
         }
 
-        let mut global_graph = self.load_global_graph()?;
-        if global_graph.remove_memory(id).is_some() {
-            self.save_global_graph(&global_graph)?;
-            return Ok(true);
-        }
-
-        Ok(false)
+        let mut removed_global = false;
+        self.update_global_graph(|graph| {
+            if graph.remove_memory(id).is_some() {
+                removed_global = true;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })?;
+        Ok(removed_global)
     }
 
     // === Sidecar Integration ===
@@ -2392,33 +2435,30 @@ impl MemoryManager {
         for entry in kept.iter_mut() {
             entry.mark_recalled();
         }
-        let ids: Vec<&str> = kept.iter().map(|entry| entry.id.as_str()).collect();
-        // Project graph write-back (best-effort).
-        if let Ok(mut graph) = self.load_project_graph() {
+        let ids: Vec<String> = kept.iter().map(|entry| entry.id.clone()).collect();
+        // Project graph write-back (best-effort, locked: the fresh re-read
+        // under the hold means a concurrent writer's rows survive).
+        let _ = self.update_project_graph(|graph| {
             let mut touched = false;
             for id in &ids {
-                if let Some(stored) = graph.memories.get_mut(*id) {
+                if let Some(stored) = graph.memories.get_mut(id) {
                     stored.mark_recalled();
                     touched = true;
                 }
             }
-            if touched {
-                let _ = self.save_project_graph(&graph);
-            }
-        }
+            Ok(touched)
+        });
         // Global graph write-back (best-effort; ids live in one scope).
-        if let Ok(mut graph) = self.load_global_graph() {
+        let _ = self.update_global_graph(|graph| {
             let mut touched = false;
             for id in &ids {
-                if let Some(stored) = graph.memories.get_mut(*id) {
+                if let Some(stored) = graph.memories.get_mut(id) {
                     stored.mark_recalled();
                     touched = true;
                 }
             }
-            if touched {
-                let _ = self.save_global_graph(&graph);
-            }
-        }
+            Ok(touched)
+        });
     }
 
     // === Async Memory Checking ===
@@ -2668,6 +2708,141 @@ impl MemoryManager {
         })
     }
 
+    /// Shared locked load-modify-write-save core behind
+    /// [`Self::update_project_graph`] and [`Self::update_global_graph`].
+    ///
+    /// Holds ONE blocking flock on the graph file's sibling lock
+    /// (`<graph>.lock`) across the fresh re-read, the mutation, and the
+    /// write — mirroring the ambient queue `QueueFileLock` discipline — so
+    /// concurrent writers (live agent vs background historian) serialize
+    /// instead of losing rows last-writer-wins. A `false` return from
+    /// `mutate` skips the write (clean conditional read under lock). The
+    /// in-process mtime cache is bypassed on the read and refreshed after
+    /// the write.
+    ///
+    /// Never nest: `mutate` must not call back into `update_*_graph` (a
+    /// second fd would self-deadlock on the blocking LOCK_EX). No current
+    /// caller does — mutation closures only touch the in-memory graph plus
+    /// memory/log side channels, never the graph file.
+    fn update_graph_file(
+        &self,
+        path: &std::path::Path,
+        load_uncached: fn(&Self, &std::path::Path) -> Result<MemoryGraph>,
+        mutate: impl FnOnce(&mut MemoryGraph) -> Result<bool>,
+    ) -> Result<()> {
+        // RAII exclusive flock on the sibling lock file. A function-local
+        // item (`impl` blocks cannot hold struct definitions), and the
+        // sole flock site. Blocking: a contender waits rather than
+        // spinning on a retry bound. Dropped (unlocked) at end of scope —
+        // including on early return and `?`. Cross-process AND
+        // cross-thread: flock locks are associated with the open file
+        // description, and each `acquire` opens separately. Crash-safe
+        // with no stale-lock handling: flock releases on close(2), so a
+        // dead holder's lock dies with its fd, and the `.lock` file
+        // itself is never the data file.
+        struct GraphFileLock {
+            file: std::fs::File,
+        }
+
+        impl GraphFileLock {
+            fn acquire(lock_path: &std::path::Path) -> Result<Self> {
+                use std::os::fd::AsRawFd;
+                if let Some(parent) = lock_path.parent() {
+                    storage::ensure_dir(parent)?;
+                }
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(lock_path)?;
+                let wait_started = std::time::Instant::now();
+                // LOCK_EX blocks until exclusive; unsafe is the raw fd only.
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+                if rc != 0 {
+                    anyhow::bail!(
+                        "graph lock flock failed on {}: {}",
+                        lock_path.display(),
+                        std::io::Error::last_os_error()
+                    );
+                }
+                let waited = wait_started.elapsed();
+                // Contention log (log-only, never fail): a non-trivial wait
+                // means a live agent and the background historian overlapped
+                // on this graph file and serialized here instead of racing.
+                if waited >= std::time::Duration::from_millis(100) {
+                    crate::logging::info(&format!(
+                        "graph lock contention on {}: waited {}ms",
+                        lock_path.display(),
+                        waited.as_millis()
+                    ));
+                }
+                Ok(Self { file })
+            }
+
+            /// Lock path for a graph file: sibling `<stem>.lock`.
+            fn lock_path_for(graph_path: &std::path::Path) -> std::path::PathBuf {
+                let file_name = graph_path
+                    .file_name()
+                    .map(|name| name.to_os_string())
+                    .unwrap_or_default();
+                let mut lock_name = file_name;
+                lock_name.push(".lock");
+                graph_path.with_file_name(lock_name)
+            }
+        }
+
+        impl Drop for GraphFileLock {
+            fn drop(&mut self) {
+                use std::os::fd::AsRawFd;
+                // LOCK_UN then close (close also releases). Errors ignored:
+                // unlock failure on scope exit has no recovery and must not
+                // panic.
+                unsafe {
+                    libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+                }
+            }
+        }
+
+        let lock_path = GraphFileLock::lock_path_for(path);
+        let _guard = GraphFileLock::acquire(&lock_path)?;
+        let mut graph = load_uncached(self, path)?;
+        if mutate(&mut graph)? {
+            storage::write_json(path, &graph)?;
+            if !self.test_mode {
+                cache_graph(path.to_path_buf(), &graph);
+            }
+        }
+        Ok(())
+    }
+
+    /// Load-modify-write-save on the project graph under ONE flock hold.
+    ///
+    /// Locking only inside `save_project_graph` cannot fix the
+    /// last-writer-wins race: two writers that each loaded before either
+    /// saved would still serialize stale snapshots. Every mutation must go
+    /// through here so the fresh re-read and the write are atomic against
+    /// concurrent writers (live agent vs background historian).
+    pub fn update_project_graph(
+        &self,
+        mutate: impl FnOnce(&mut MemoryGraph) -> Result<bool>,
+    ) -> Result<()> {
+        let Some(path) = self.project_memory_path()? else {
+            anyhow::bail!(
+                "Project memory requires a working directory; use global scope explicitly"
+            );
+        };
+        self.update_graph_file(&path, Self::load_project_graph_uncached, mutate)
+    }
+
+    /// Global-scope twin of [`Self::update_project_graph`].
+    pub fn update_global_graph(
+        &self,
+        mutate: impl FnOnce(&mut MemoryGraph) -> Result<bool>,
+    ) -> Result<()> {
+        let path = self.global_memory_path()?;
+        self.update_graph_file(&path, Self::load_global_graph_uncached, mutate)
+    }
+
     /// Load the existing project graph without generating embeddings.
     pub fn load_project_graph(&self) -> Result<MemoryGraph> {
         let Some(path) = self.project_memory_path()? else {
@@ -2683,9 +2858,23 @@ impl MemoryManager {
             return Ok(graph);
         }
 
+        self.load_project_graph_uncached(&path)
+    }
+
+    /// Uncached project-graph read from a known path: migration +
+    /// normalization + cache refresh, no cache consult. The locked writer
+    /// ([`Self::update_project_graph`]) reads through here so a concurrent
+    /// committed write is never masked by a stale in-process entry.
+    ///
+    /// NOTE: the legacy-notes import and migration saves below can write
+    /// the graph file even when reached from the locked writer. That is
+    /// safe: the plain save path takes no lock (the flock is held by the
+    /// caller, never re-acquired), and the mutation plus final write
+    /// follow inside the same hold, so nothing is lost.
+    fn load_project_graph_uncached(&self, path: &std::path::Path) -> Result<MemoryGraph> {
         if path.exists() {
             // Try loading as MemoryGraph first
-            if let Ok(graph) = storage::read_json::<MemoryGraph>(&path)
+            if let Ok(graph) = storage::read_json::<MemoryGraph>(path)
                 && graph.graph_version == GRAPH_VERSION
             {
                 let mut graph = graph;
@@ -2693,32 +2882,32 @@ impl MemoryManager {
                 if self.import_legacy_notes_into_graph(&mut graph)? {
                     self.save_project_graph(&graph)?;
                 } else if normalized {
-                    storage::write_json(&path, &graph)?;
+                    storage::write_json(path, &graph)?;
                 }
                 if !self.test_mode {
-                    cache_graph(path, &graph);
+                    cache_graph(path.to_path_buf(), &graph);
                 }
                 return Ok(graph);
             }
 
             // Fall back to legacy MemoryStore and migrate
-            let store: MemoryStore = storage::read_json(&path)?;
+            let store: MemoryStore = storage::read_json(path)?;
             let mut graph = MemoryGraph::from_legacy_store(store);
             let _ = self.import_legacy_notes_into_graph(&mut graph)?;
 
             // Save migrated format (create backup first)
             let backup_path = path.with_extension("json.bak");
             if !backup_path.exists() {
-                let _ = std::fs::copy(&path, &backup_path);
+                let _ = std::fs::copy(path, &backup_path);
             }
-            storage::write_json(&path, &graph)?;
+            storage::write_json(path, &graph)?;
 
             crate::logging::info(&format!(
                 "Migrated memory store to graph format: {}",
                 path.display()
             ));
             if !self.test_mode {
-                cache_graph(path, &graph);
+                cache_graph(path.to_path_buf(), &graph);
             }
             Ok(graph)
         } else {
@@ -2727,7 +2916,7 @@ impl MemoryManager {
                 self.save_project_graph(&graph)?;
             }
             if !self.test_mode {
-                cache_graph(path, &graph);
+                cache_graph(path.to_path_buf(), &graph);
             }
             Ok(graph)
         }
@@ -2745,44 +2934,57 @@ impl MemoryManager {
             return Ok(graph);
         }
 
+        self.load_global_graph_uncached(&path)
+    }
+
+    /// Uncached global-graph read from a known path: migration +
+    /// normalization + cache refresh, no cache consult. The locked writer
+    /// ([`Self::update_global_graph`]) reads through here so a concurrent
+    /// committed write is never masked by a stale in-process entry.
+    ///
+    /// NOTE: the migration save below can write the graph file even when
+    /// reached from the locked writer. That is safe: the plain write path
+    /// takes no lock (the flock is held by the caller, never re-acquired),
+    /// and the mutation plus final write follow inside the same hold.
+    fn load_global_graph_uncached(&self, path: &std::path::Path) -> Result<MemoryGraph> {
         if path.exists() {
             // Try loading as MemoryGraph first
-            if let Ok(graph) = storage::read_json::<MemoryGraph>(&path)
+            if let Ok(graph) = storage::read_json::<MemoryGraph>(path)
                 && graph.graph_version == GRAPH_VERSION
             {
                 let mut graph = graph;
                 if Self::normalize_graph_search_text(&mut graph) {
-                    storage::write_json(&path, &graph)?;
+                    storage::write_json(path, &graph)?;
                 }
                 if !self.test_mode {
-                    cache_graph(path, &graph);
+                    cache_graph(path.to_path_buf(), &graph);
                 }
                 return Ok(graph);
             }
 
             // Fall back to legacy MemoryStore and migrate
-            let store: MemoryStore = storage::read_json(&path)?;
+            let store: MemoryStore = storage::read_json(path)?;
             let graph = MemoryGraph::from_legacy_store(store);
 
             // Save migrated format (create backup first)
             let backup_path = path.with_extension("json.bak");
             if !backup_path.exists() {
-                let _ = std::fs::copy(&path, &backup_path);
+                let _ = std::fs::copy(path, &backup_path);
             }
-            storage::write_json(&path, &graph)?;
+            storage::write_json(path, &graph)?;
 
             crate::logging::info(&format!(
                 "Migrated global memory store to graph format: {}",
                 path.display()
             ));
             if !self.test_mode {
-                cache_graph(path, &graph);
+                cache_graph(path.to_path_buf(), &graph);
             }
             Ok(graph)
         } else {
             let graph = MemoryGraph::new();
             if !self.test_mode {
-                cache_graph(path, &graph);
+                cache_graph(path.to_path_buf(), &graph);
             }
             Ok(graph)
         }
@@ -2812,17 +3014,33 @@ impl MemoryManager {
     /// Add a tag to a memory
     pub fn tag_memory(&self, memory_id: &str, tag: &str) -> Result<()> {
         // Try project first
-        let mut graph = self.load_project_graph()?;
-        if graph.memories.contains_key(memory_id) {
-            graph.tag_memory(memory_id, tag);
-            return self.save_project_graph(&graph);
+        let mut found_project = false;
+        self.update_project_graph(|graph| {
+            if graph.memories.contains_key(memory_id) {
+                graph.tag_memory(memory_id, tag);
+                found_project = true;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })?;
+        if found_project {
+            return Ok(());
         }
 
         // Try global
-        let mut graph = self.load_global_graph()?;
-        if graph.memories.contains_key(memory_id) {
-            graph.tag_memory(memory_id, tag);
-            return self.save_global_graph(&graph);
+        let mut found_global = false;
+        self.update_global_graph(|graph| {
+            if graph.memories.contains_key(memory_id) {
+                graph.tag_memory(memory_id, tag);
+                found_global = true;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })?;
+        if found_global {
+            return Ok(());
         }
 
         Err(anyhow::anyhow!("Memory not found: {}", memory_id))
@@ -2831,17 +3049,33 @@ impl MemoryManager {
     /// Link two memories with a RelatesTo edge
     pub fn link_memories(&self, from_id: &str, to_id: &str, weight: f32) -> Result<()> {
         // Try project first
-        let mut graph = self.load_project_graph()?;
-        if graph.memories.contains_key(from_id) && graph.memories.contains_key(to_id) {
-            graph.link_memories(from_id, to_id, weight);
-            return self.save_project_graph(&graph);
+        let mut found_project = false;
+        self.update_project_graph(|graph| {
+            if graph.memories.contains_key(from_id) && graph.memories.contains_key(to_id) {
+                graph.link_memories(from_id, to_id, weight);
+                found_project = true;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })?;
+        if found_project {
+            return Ok(());
         }
 
         // Try global
-        let mut graph = self.load_global_graph()?;
-        if graph.memories.contains_key(from_id) && graph.memories.contains_key(to_id) {
-            graph.link_memories(from_id, to_id, weight);
-            return self.save_global_graph(&graph);
+        let mut found_global = false;
+        self.update_global_graph(|graph| {
+            if graph.memories.contains_key(from_id) && graph.memories.contains_key(to_id) {
+                graph.link_memories(from_id, to_id, weight);
+                found_global = true;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })?;
+        if found_global {
+            return Ok(());
         }
 
         // Cross-store links not supported for now
