@@ -19,6 +19,17 @@
 if grep -q '"parent_id": *"[^"]' "$HOME/.jcode/sessions/$JCODE_HOOK_SESSION_ID.json" 2>/dev/null; then
   exit 0
 fi
+# Empty sessions carry nothing to consolidate: a bare open-close (or a
+# crashed-before-first-write stub) has zero user/assistant message volume,
+# so spawning a 5-min consolidate run can only NOOP. Skip the spawn, not
+# just the writes (2026-10-10: 15 zero-message + 78 one-to-two-message
+# session files on disk; user idea — don't burn the run at all).
+# Counts "role" markers with grep (no python/jq in hooks): fewer than 2
+# user/assistant turns = nothing durable to extract. A single greeting
+# exchange stays under the bar on purpose — "hi" is not a memory.
+if [ "$(grep -o '"role"[ ]*:[ ]*"\(user\|assistant\)"' "$HOME/.jcode/sessions/$JCODE_HOOK_SESSION_ID.json" 2>/dev/null | wc -l)" -lt 2 ]; then
+  exit 0
+fi
 # Timeout-bounded; empty extraction writes nothing.
 # Provider auto-detect is the default; no --model flag needed.
 # Recursion guard (JCODE_HOOKS_DISABLED=1) means the nested `jcode run`
