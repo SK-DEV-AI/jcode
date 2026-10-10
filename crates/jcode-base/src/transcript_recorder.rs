@@ -600,8 +600,7 @@ mod tests {
         let old = std::env::var_os("JCODE_HOME");
         let dir = tempfile::tempdir().expect("sandbox home");
         crate::env::set_var("JCODE_HOME", dir.path());
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(dir.path())));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(dir.path())));
         match old {
             Some(value) => crate::env::set_var("JCODE_HOME", value),
             None => crate::env::remove_var("JCODE_HOME"),
@@ -736,8 +735,7 @@ mod tests {
             );
 
             let data = std::fs::read(&path).expect("read new buffer");
-            let episodes: Vec<Episode> =
-                serde_json::from_slice(&data).expect("new buffer parses");
+            let episodes: Vec<Episode> = serde_json::from_slice(&data).expect("new buffer parses");
             assert_eq!(episodes.len(), 1, "fresh start: only the new episode");
             assert_eq!(episodes[0].session_id, "fresh-session");
         });
