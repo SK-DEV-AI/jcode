@@ -3378,3 +3378,99 @@ fn graphlock_concurrent_threads_no_row_loss() {
         );
     });
 }
+
+#[test]
+fn r10_recent_mode_hides_quarantined_rows_with_counted_omission() {
+    // A-P1-1: `recent` recall (no-query default) must apply the same
+    // `recall_visible` filter as the five ranked paths, and say how many
+    // rows it withheld. Latent today (quarantine default-off) — the pin
+    // makes enabling quarantine later safe.
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/r10-recent");
+        manager
+            .remember_project(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "recent probe user fact alpha",
+            ))
+            .expect("remember user fact");
+        let tool_marker = "recent probe tool fact zulu";
+        manager
+            .remember_project(
+                MemoryEntry::new(MemoryCategory::Fact, tool_marker)
+                    .with_provenance(Provenance::ToolIngested),
+            )
+            .expect("remember tool fact");
+
+        // Quarantine off: everything renders, no omission line.
+        let off = manager
+            .get_prompt_memories_scoped(10, MemoryScope::Project)
+            .expect("recent renders");
+        assert!(
+            off.contains(tool_marker),
+            "quarantine off shows the tool row: {off}"
+        );
+        assert!(
+            !off.contains("withheld"),
+            "no omission line when nothing withheld: {off}"
+        );
+
+        {
+            let _q = QuarantineGuard::set(true);
+            let on = manager
+                .get_prompt_memories_scoped(10, MemoryScope::Project)
+                .expect("recent renders under quarantine");
+            assert!(
+                !on.contains(tool_marker),
+                "quarantined row hidden on recent path: {on}"
+            );
+            assert!(
+                on.contains("recent probe user fact alpha"),
+                "user row still renders: {on}"
+            );
+            assert!(
+                on.contains("+1 quarantined row withheld"),
+                "counted omission line present: {on}"
+            );
+        }
+
+        // Guard dropped: tool row renders again.
+        let restored = manager
+            .get_prompt_memories_scoped(10, MemoryScope::Project)
+            .expect("recent renders after restore");
+        assert!(restored.contains(tool_marker));
+    });
+}
+
+#[test]
+fn hybrid_fuse_keeps_embedding_less_rows_via_bm25() {
+    // A-P1-5: `hybrid_fuse` must not drop embedding-less rows — they stay
+    // reachable via the BM25 half (backend-switch contract §3.2), same as
+    // `hybrid_prefilter_rank`. Dense eligibility already gates on model id
+    // inside the core, so no presence pre-filter is needed.
+    let target = MemoryEntry::new(
+        MemoryCategory::Fact,
+        "embeddingless fusion probe quark plasma conduit",
+    );
+    assert!(
+        target.embedding.is_none(),
+        "fixture must be embedding-less"
+    );
+    let target_id = target.id.clone();
+    let distractor = MemoryEntry::new(
+        MemoryCategory::Fact,
+        "unrelated note about coffee brewing temperatures",
+    )
+    .with_embedding(vec![0.0, 1.0]);
+
+    let ranked = MemoryManager::hybrid_fuse(
+        vec![target, distractor],
+        "quark plasma conduit",
+        &[1.0, 0.0],
+        2,
+    );
+    assert!(
+        ranked.iter().any(|(e, _)| e.id == target_id),
+        "embedding-less row survives fusion ranking: {:?}",
+        ranked.iter().map(|(e, s)| (e.id.as_str(), s)).collect::<Vec<_>>()
+    );
+}

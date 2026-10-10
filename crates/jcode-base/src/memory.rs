@@ -1773,19 +1773,17 @@ impl MemoryManager {
 
     /// Pull pool, rank by dense and BM25 separately, fuse with RRF.
     ///
-    /// Delegates to [`Self::hybrid_prefilter_rank`] after the legacy
-    /// embedding-presence filter, so the live `find_similar_hybrid` API and
-    /// the slot-B prefilter share ONE fusion implementation.
+    /// Delegates to [`Self::hybrid_prefilter_rank`] with the caller-supplied
+    /// set intact: embedding-less entries stay reachable via the BM25 half
+    /// (backend-switch contract, §3.2 — same shape as the slot-B prefilter).
+    /// Dense eligibility gates on model id inside the core, so no
+    /// presence pre-filter is needed here.
     fn hybrid_fuse(
         entries: Vec<MemoryEntry>,
         query_text: &str,
         query_embedding: &[f32],
         limit: usize,
     ) -> Vec<(MemoryEntry, f32)> {
-        let entries: Vec<MemoryEntry> = entries
-            .into_iter()
-            .filter(|e| e.embedding.is_some())
-            .collect();
         if entries.is_empty() {
             return Vec::new();
         }
@@ -2145,10 +2143,15 @@ impl MemoryManager {
     }
 
     pub fn get_prompt_memories_scoped(&self, limit: usize, scope: MemoryScope) -> Option<String> {
+        // A-P1-1: R10 recall filter — quarantined tool-ingested rows never
+        // render on the `recent` recall mode (default when no query). Same
+        // filter as `search_scoped`; count first so the omission is loud.
+        let collected = self.collect_memories_scoped(scope).ok()?;
+        let withheld = collected.iter().filter(|e| !recall_visible(e)).count();
         let all_entries: Vec<_> = top_k_by_ord(
-            self.collect_memories_scoped(scope)
-                .ok()?
+            collected
                 .into_iter()
+                .filter(recall_visible)
                 .map(|entry| {
                     let updated_at = entry.updated_at.timestamp_millis();
                     (entry, updated_at)
@@ -2163,7 +2166,15 @@ impl MemoryManager {
             return None;
         }
 
-        format_entries_for_prompt(&all_entries, limit)
+        let rendered = format_entries_for_prompt(&all_entries, limit)?;
+        if withheld > 0 {
+            Some(format!(
+                "{rendered}\n\n(+{withheld} quarantined row{} withheld)",
+                if withheld == 1 { "" } else { "s" }
+            ))
+        } else {
+            Some(rendered)
+        }
     }
 
     pub async fn relevant_prompt_for_messages(
