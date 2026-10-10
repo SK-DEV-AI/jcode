@@ -1980,3 +1980,158 @@ fn removed_overscroll_status_key_still_loads_config() {
     assert!(config.display.centered);
     assert_eq!(config.display.usage_display, "used");
 }
+
+/// Audit4 E-P1-1: a TOML *syntax* typo must be LOUD, not a silent reset to
+/// defaults. `load()` fails open (returns usable defaults) but records a
+/// sticky warning naming the file, and the file still does not parse.
+#[test]
+fn malformed_toml_load_is_loud_with_sticky_warning() {
+    let _guard = crate::storage::lock_test_env();
+    let prev_home = std::env::var_os("JCODE_HOME");
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    crate::env::set_var("JCODE_HOME", dir.path());
+    Config::invalidate_cache();
+    Config::clear_load_warning_for_tests();
+
+    // A good load sets no warning.
+    std::fs::write(dir.path().join("config.toml"), "[display]\ncentered = true\n").unwrap();
+    let good = Config::load();
+    assert!(good.display.centered);
+    assert!(
+        Config::load_warning().is_none(),
+        "a clean parse must stay silent"
+    );
+
+    // One bad hand-edit: unclosed quote. Fail-open (usable defaults) ...
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[display]\ncentered = \"true\n",
+    )
+    .unwrap();
+    Config::invalidate_cache();
+    let bad = Config::load();
+    assert!(
+        !bad.display.centered,
+        "fail-open: defaults (centered=false) on syntax error"
+    );
+
+    // ... but LOUD: sticky warning names the file, and the file parses bit
+    // reports broken.
+    let warning = Config::load_warning().expect("syntax error must set a sticky warning");
+    assert!(
+        warning.contains("config.toml"),
+        "warning must name the file: {warning}"
+    );
+    assert!(
+        warning.contains("TOML") || warning.contains("parses"),
+        "warning must say what failed: {warning}"
+    );
+    assert!(
+        !Config::config_file_parses(),
+        "broken file must report not-parses"
+    );
+
+    // Sticky: fixing the file does NOT clear the bit by itself (the TUI hint
+    // survives until restart); the parses bit flips back immediately.
+    std::fs::write(dir.path().join("config.toml"), "[display]\ncentered = true\n").unwrap();
+    Config::invalidate_cache();
+    let fixed = Config::load();
+    assert!(fixed.display.centered);
+    assert!(Config::config_file_parses());
+    assert!(
+        Config::load_warning().is_some(),
+        "warning is sticky: a later good load must not clear it"
+    );
+
+    Config::clear_load_warning_for_tests();
+    restore_env_var("JCODE_HOME", prev_home);
+    Config::invalidate_cache();
+}
+
+/// Audit4 E-P1-2: a TOML *type* error (`top_k = "64"`, string for an int)
+/// must default just the broken table, not nuke the whole file. The warning
+/// must name WHICH key broke.
+#[test]
+fn type_error_in_one_table_keeps_the_rest_of_the_config() {
+    let _guard = crate::storage::lock_test_env();
+    let prev_home = std::env::var_os("JCODE_HOME");
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    crate::env::set_var("JCODE_HOME", dir.path());
+    Config::invalidate_cache();
+    Config::clear_load_warning_for_tests();
+
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[display]\ncentered = true\n\n[agents]\nmemory_prefilter_top_k = \"64\"\n",
+    )
+    .unwrap();
+    // Sanity: the full struct parse really does fail on this input (serde
+    // `default` rescues MISSING fields, not wrong-TYPE ones).
+    assert!(
+        toml::from_str::<Config>(
+            "[display]\ncentered = true\n\n[agents]\nmemory_prefilter_top_k = \"64\"\n"
+        )
+        .is_err(),
+        "precondition: wrong-type field must fail a strict parse"
+    );
+
+    let config = Config::load();
+    assert!(
+        config.display.centered,
+        "the good table must survive a type error in another table"
+    );
+    assert_eq!(
+        config.agents.memory_prefilter_top_k,
+        Config::default().agents.memory_prefilter_top_k,
+        "the broken key falls back to its default"
+    );
+    let warning = Config::load_warning().expect("type error must set a sticky warning");
+    assert!(
+        warning.contains("agents"),
+        "warning must name the broken key: {warning}"
+    );
+
+    Config::clear_load_warning_for_tests();
+    restore_env_var("JCODE_HOME", prev_home);
+    Config::invalidate_cache();
+}
+
+/// Audit4 E-P1-2, in-table variant: two broken keys in DIFFERENT tables must
+/// both be named, and a third good table must still apply.
+#[test]
+fn type_errors_in_two_tables_name_both_and_keep_the_third() {
+    let _guard = crate::storage::lock_test_env();
+    let prev_home = std::env::var_os("JCODE_HOME");
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    crate::env::set_var("JCODE_HOME", dir.path());
+    Config::invalidate_cache();
+    Config::clear_load_warning_for_tests();
+
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[display]\ncentered = true\n\n[agents]\nmemory_prefilter_top_k = \"64\"\n\n[compaction]\nlookahead_turns = \"fifteen\"\n",
+    )
+    .unwrap();
+    let config = Config::load();
+    assert!(
+        config.display.centered,
+        "the good table must survive type errors elsewhere"
+    );
+    assert_eq!(
+        config.agents.memory_prefilter_top_k,
+        Config::default().agents.memory_prefilter_top_k
+    );
+    assert_eq!(
+        config.compaction.lookahead_turns,
+        Config::default().compaction.lookahead_turns
+    );
+    let warning = Config::load_warning().expect("type errors must warn");
+    assert!(
+        warning.contains("agents") && warning.contains("compaction"),
+        "warning must name BOTH broken keys: {warning}"
+    );
+
+    Config::clear_load_warning_for_tests();
+    restore_env_var("JCODE_HOME", prev_home);
+    Config::invalidate_cache();
+}

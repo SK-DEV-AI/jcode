@@ -13,6 +13,15 @@ static TRUSTED_EXTERNAL_AUTH_MEMO: std::sync::Mutex<
     Option<(TrustedExternalAuthKey, TrustedExternalAuthLists)>,
 > = std::sync::Mutex::new(None);
 
+/// Sticky in-process record of the last [`Config::load`] problem (audit4
+/// E-P1-1 surface bit). `None` means every `load()` so far parsed clean.
+/// Set-only: a later good load deliberately does NOT clear it, so a TUI
+/// status hint keeps pointing at the file the user just fixed until the
+/// process restarts clean. Tests reset it via
+/// [`Config::clear_load_warning_for_tests`].
+static CONFIG_LOAD_WARNING: std::sync::RwLock<Option<String>> =
+    std::sync::RwLock::new(None);
+
 impl Config {
     /// Get the config file path
     pub fn path() -> Option<PathBuf> {
@@ -20,10 +29,48 @@ impl Config {
     }
 
     /// Load config from file, with environment variable overrides
+    ///
+    /// Fail-open but LOUD (audit4 E-P1-1): a `config.toml` that no longer
+    /// parses used to fall back to defaults with only a log-file line, so one
+    /// bad hand-edit silently disabled every fork knob. `load()` still
+    /// returns a usable config, but it also records a sticky in-process
+    /// warning ([`Self::load_warning`]) and emits a stderr banner, so startup
+    /// and the next hot-reload surface the failure where the user looks.
     pub fn load() -> Self {
-        let mut config = Self::load_from_file().unwrap_or_default();
+        let mut config = Self::load_lossy_with_warnings_no_env();
         config.apply_env_overrides();
         config
+    }
+
+    /// The last config-load problem observed by [`Self::load`] in this
+    /// process, if any.
+    ///
+    /// Sticky (never auto-cleared on a later good load): a bad hand-edit is
+    /// usually fixed by rewriting the file, and the TUI/status surface should
+    /// keep pointing at the file until the process restarts with a clean
+    /// first load. Callers that want "currently broken" rather than "ever
+    /// broken" can pair this with [`Self::config_file_parses`].
+    pub fn load_warning() -> Option<String> {
+        CONFIG_LOAD_WARNING
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Whether the on-disk `config.toml` currently parses (absent counts as
+    /// fine: defaults are the correct answer, not a failure).
+    pub fn config_file_parses() -> bool {
+        let Some(path) = Self::path() else {
+            return true;
+        };
+        if !path.exists() {
+            return true;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            return false;
+        };
+        toml::from_str::<toml::Table>(&content).is_ok()
+            && toml::from_str::<Self>(&content).is_ok()
     }
 
     /// Load config from file, with environment variable overrides.
@@ -46,14 +93,165 @@ impl Config {
         Ok(Self::load_from_file_strict()?.unwrap_or_default())
     }
 
-    /// Load config from file only (no env overrides)
-    fn load_from_file() -> Option<Self> {
+    /// Load config from file only (no env overrides), failing open but LOUD.
+    ///
+    /// Three outcomes: a clean parse returns it silently; a TOML *syntax*
+    /// error (E-P1-1) returns defaults plus a sticky warning naming the file
+    /// and the parse error; a *type* error on individual keys (E-P1-2, e.g.
+    /// `memory_prefilter_top_k = "64"` inside `[agents]`) recovers
+    /// key-by-key — defaults just the broken keys, keeps everything else,
+    /// and warns naming each broken key. Stderr gets a banner in both
+    /// failure cases so a hand-edit in an editor (which fires no
+    /// agent-tool notice) is still seen at startup and on hot-reload.
+    fn load_lossy_with_warnings_no_env() -> Self {
         match Self::load_from_file_strict() {
-            Ok(config) => config,
+            Ok(Some(config)) => config,
+            Ok(None) => Self::default(),
             Err(e) => {
-                crate::logging::error(&format!("Failed to parse config file: {}", e));
-                None
+                let message = e.to_string();
+                let Some(path) = Self::path() else {
+                    return Self::default();
+                };
+                if !path.exists() {
+                    return Self::default();
+                }
+                let Ok(content) = std::fs::read_to_string(&path) else {
+                    Self::record_load_warning(format!(
+                        "Could not read {} ({}). Using default settings.",
+                        path.display(),
+                        message
+                    ));
+                    return Self::default();
+                };
+                // Type errors (parseable TOML, unparseable Config) recover
+                // per-field below; only true syntax errors land here.
+                if toml::from_str::<toml::Table>(&content).is_err() {
+                    Self::record_load_warning(format!(
+                        "{} no longer parses as TOML, so jcode is running on default \
+                         settings and every setting in this file is being ignored. \
+                         Fix the syntax error: {}",
+                        path.display(),
+                        message
+                    ));
+                    return Self::default();
+                }
+                Self::recover_lossy_with_warnings(&path, &content, &message)
             }
+        }
+    }
+
+    /// Record a sticky load warning: log file + stderr banner + in-process
+    /// bit for TUI/status surfaces.
+    fn record_load_warning(warning: String) {
+        crate::logging::warn(&format!("CONFIG WARNING: {warning}"));
+        eprintln!("CONFIG WARNING: {warning}");
+        if let Ok(mut guard) = CONFIG_LOAD_WARNING.write() {
+            *guard = Some(warning);
+        }
+    }
+
+    /// Per-field recovery (audit4 E-P1-2): the whole file parsed as TOML but
+    /// at least one field has the wrong type. Re-parse with each top-level
+    /// key removed in turn; keys whose removal fixes the parse are the broken
+    /// ones (kept at defaults), everything else is preserved, and every
+    /// dropped key is named in a loud warning. Never fails: this is
+    /// fail-open, so any residual surprise falls back to whole-file defaults
+    /// with a warning rather than an error.
+    fn recover_lossy_with_warnings(path: &std::path::Path, content: &str, error: &str) -> Self {
+        let table: toml::Table = match toml::from_str(content) {
+            Ok(table) => table,
+            Err(_) => {
+                Self::record_load_warning(format!(
+                    "{} no longer parses as TOML, so jcode is running on default \
+                     settings and every setting in this file is being ignored. \
+                     Fix the syntax error: {}",
+                    path.display(),
+                    error
+                ));
+                return Self::default();
+            }
+        };
+        // Probe each top-level key: drop it, re-serialize, and see whether
+        // the rest parses. With a single broken key, exactly that key's
+        // removal fixes the parse; with several, removal of any one of them
+        // still fails, so fall through key-by-key accumulation below.
+        let mut dropped: Vec<String> = Vec::new();
+        let mut kept = toml::Table::new();
+        for (key, value) in table.iter() {
+            let mut trial = table.clone();
+            trial.remove(key);
+            let trial_str = toml::to_string(&trial).unwrap_or_default();
+            if toml::from_str::<Self>(&trial_str).is_ok() {
+                dropped.push(key.clone());
+            } else {
+                kept.insert(key.clone(), value.clone());
+            }
+        }
+        // Multi-key failure: no single removal fixed the parse, so `kept`
+        // still contains broken keys. Accumulate key-by-key (a key joins the
+        // salvaged set only if the set still parses with it) — order-stable
+        // and total: every key ends either salvaged or named-dropped.
+        let mut salvaged = toml::Table::new();
+        let mut extra_dropped: Vec<String> = Vec::new();
+        if !kept.is_empty()
+            && toml::from_str::<Self>(&toml::to_string(&kept).unwrap_or_default()).is_err()
+        {
+            for (key, value) in kept.iter() {
+                let mut trial = salvaged.clone();
+                trial.insert(key.clone(), value.clone());
+                let trial_str = toml::to_string(&trial).unwrap_or_default();
+                if toml::from_str::<Self>(&trial_str).is_ok() {
+                    salvaged = trial;
+                } else {
+                    extra_dropped.push(key.clone());
+                }
+            }
+        } else {
+            salvaged = kept.clone();
+        }
+        dropped.extend(extra_dropped);
+        let mut recovered: Self = if salvaged.is_empty() {
+            Self::default()
+        } else {
+            toml::from_str::<Self>(&toml::to_string(&salvaged).unwrap_or_default())
+                .unwrap_or_default()
+        };
+        recovered.display.apply_legacy_compat();
+        if dropped.is_empty() {
+            // Parse failed but no single key isolates it (e.g. a
+            // cross-table invariant): still LOUD, whole-file defaults.
+            Self::record_load_warning(format!(
+                "{} has settings jcode could not understand ({}), so jcode is \
+                 running on default settings. Fix or remove the bad values.",
+                path.display(),
+                error
+            ));
+            return Self::default();
+        }
+        dropped.sort();
+        dropped.dedup();
+        Self::record_load_warning(format!(
+            "{} has {} setting(s) with the wrong value type ({}), so those \
+             were reset to defaults while the rest of your config still \
+             applies. Fix the value(s) to silence this warning. (Parse error: {})",
+            path.display(),
+            dropped.len(),
+            dropped.join(", "),
+            error
+        ));
+        recovered
+    }
+
+    /// Test seam: reset the sticky [`Self::load_warning`] between tests.
+    ///
+    /// `load()` deliberately never clears the bit itself (a TUI hint should
+    /// survive the fix until restart), so tests that assert on it must reset
+    /// it explicitly. Takes the same process-global env lock discipline as
+    /// other config tests (call under `storage::lock_test_env`).
+    #[cfg(test)]
+    pub fn clear_load_warning_for_tests() {
+        if let Ok(mut guard) = CONFIG_LOAD_WARNING.write() {
+            *guard = None;
         }
     }
 
