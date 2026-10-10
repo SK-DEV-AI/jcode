@@ -244,6 +244,18 @@ pub(super) async fn maybe_handle_server_state_command(
                 ),
             );
             map.insert(
+                "judge_router_routed".to_string(),
+                serde_json::json!(
+                    jcode_base::memory::MemoryManager::judge_router_routed()
+                ),
+            );
+            map.insert(
+                "judge_router_deterministic".to_string(),
+                serde_json::json!(
+                    jcode_base::memory::MemoryManager::judge_router_deterministic()
+                ),
+            );
+            map.insert(
                 "rejudge_skipped_no_runtime".to_string(),
                 serde_json::json!(rejudge_failures[0]),
             );

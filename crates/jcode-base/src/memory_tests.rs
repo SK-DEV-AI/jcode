@@ -2726,6 +2726,12 @@ fn recall_count_strengthens_on_kept_set_surfacing() {
 /// plain closure scope.
 #[test]
 fn recall_count_untouched_on_keyword_fallback() {
+    // D2 router shares the Jev selector var: hold the D2 lock FIRST (then
+    // the R4 lock) so no router-ON drive can interleave. Lock ORDER is
+    // D2-then-R4 everywhere; D2-only tests hold just the D2 lock.
+    let _router_guard = D2_ROUTER_TEST_LOCK
+        .lock()
+        .expect("d2 router test lock poisoned");
     let _selector_guard = R4_JEV_SELECTOR_TEST_LOCK
         .lock()
         .expect("r4 jev selector lock poisoned");
@@ -3472,5 +3478,333 @@ fn hybrid_fuse_keeps_embedding_less_rows_via_bm25() {
         ranked.iter().any(|(e, _)| e.id == target_id),
         "embedding-less row survives fusion ranking: {:?}",
         ranked.iter().map(|(e, s)| (e.id.as_str(), s)).collect::<Vec<_>>()
+    );
+}
+
+/// D2 router test lock: serializes tests that flip the router gate env
+/// (`JCODE_MEMORY_JUDGE_ROUTER`) and read-then-assert deltas on the
+/// process-wide routing counters. Same shape as the R4 selector lock +
+/// the prefilter shadow lock. ALSO guards the Jev provider selector var
+/// (shared with the R4 fallback test): every test touching either var
+/// holds this ONE lock, so a router-ON drive can never leak into an
+/// R4 assertion and vice versa.
+static D2_ROUTER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Drive one full `get_relevant_parallel` recall under a temp home with
+/// the given env overrides, restoring every var afterwards. Returns the
+/// served entries. Sync wrapper with an explicit current-thread runtime
+/// (same shape as `recall_count_untouched_on_keyword_fallback`).
+///
+/// Locking: takes test-env, then D2-router (same order in every holder;
+/// see `d2_drive_recall_counted_full`). The recall body runs INSIDE this
+/// hold on a private current-thread runtime (never held across an await
+/// — the runtime is blocked to completion synchronously). The temp home
+/// is inlined (not `with_temp_home`, which would re-lock the already-held
+/// non-reentrant test-env mutex and deadlock at 0% CPU).
+fn d2_drive_recall(
+    project_dir: &str,
+    session_id: &str,
+    query: &str,
+    seed: &[&str],
+    env: &[(&str, &str)],
+) -> Vec<MemoryEntry> {
+    d2_drive_recall_counted_full(project_dir, session_id, query, seed, env).0
+}
+
+/// Counted drive: before/after counter reads happen INSIDE the same
+/// test-env + D2-router hold as the recall itself, so parallel tests can
+/// neither flip the gate mid-drive nor bump a counter mid-delta. Returns
+/// (served, routed_before, det_before, routed_after, det_after,
+/// fallback_before, fallback_after).
+#[allow(clippy::type_complexity)]
+fn d2_drive_recall_counted_full(
+    project_dir: &str,
+    session_id: &str,
+    query: &str,
+    seed: &[&str],
+    env: &[(&str, &str)],
+) -> (Vec<MemoryEntry>, u64, u64, u64, u64, u64, u64) {
+    // Lock ORDER is test-env, then D2-router (same order in every holder:
+    // the R4 fallback test takes D2-router then R4-selector, never
+    // test-env inside — `with_temp_home` owns that level there). Holding
+    // the process test-env lock here serializes against every
+    // `lock_test_env` holder (config tests flipping env, prefilter tests
+    // bumping counters), so a parallel config test can neither flip the
+    // gate mid-drive nor bump a counter mid-delta. NEVER hold this across
+    // an await: the drive blocks a private current-thread runtime to
+    // completion inside the guard scope.
+    let _env_guard = crate::storage::lock_test_env();
+    let _router_guard = D2_ROUTER_TEST_LOCK
+        .lock()
+        .expect("d2 router test lock poisoned");
+    // Invalidating first is belt-and-braces: under `cfg(test)` the
+    // config cache re-reads env on every call anyway (zero check
+    // interval), so the gate flip below is visible with or without this.
+    crate::config::Config::invalidate_cache();
+    let saved: Vec<(&str, Option<String>)> = env
+        .iter()
+        .map(|(k, _)| (*k, std::env::var(k).ok()))
+        .collect();
+    // SAFETY: serialized by D2_ROUTER_TEST_LOCK; restored below.
+    for (k, v) in env {
+        unsafe { std::env::set_var(k, v) };
+    }
+    let routed_before = MemoryManager::judge_router_routed();
+    let det_before = MemoryManager::judge_router_deterministic();
+    let fallback_before = MemoryManager::keyword_fallback_served();
+    // Temp home WITHOUT `with_temp_home` (which would re-lock the
+    // process test-env mutex this function already holds — std Mutex is
+    // not reentrant, and that nesting deadlocked the suite at 0% CPU).
+    // Inline the same setup: unique dir, set JCODE_HOME, restore after.
+    // The sandbox-model symlink and all writes stay inside the temp dir
+    // (same spill discipline as `with_temp_home`).
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("time went backwards")
+        .as_nanos();
+    let temp_home = std::env::temp_dir().join(format!("jcode-test-d2-{unique}"));
+    std::fs::create_dir_all(&temp_home).expect("create d2 temp home");
+    let old_home = std::env::var("JCODE_HOME").ok();
+    // SAFETY: serialized by the test-env + D2-router hold above.
+    unsafe { crate::env::set_var("JCODE_HOME", &temp_home) };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // The router probe embeds the query with the local MiniLM model
+        // resolved under `JCODE_HOME`; the temp sandbox has no model, so
+        // seed it (symlink — read-only use, the embedder only reads).
+        d2_seed_sandbox_model(&temp_home);
+        let manager = MemoryManager::new().with_project_dir(project_dir);
+        for content in seed {
+            manager
+                .remember_project(MemoryEntry::new(MemoryCategory::Fact, *content))
+                .expect("seed project memory");
+        }
+        // NOTE: no trailing punctuation — the keyword fallback matches
+        // normalized keywords by substring and `?` is not stripped.
+        let messages = vec![Message::user(query)];
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime")
+            .block_on(manager.get_relevant_parallel(session_id, &messages, None))
+            .expect("recall never errors (judge failure falls back)")
+            .selected_entries
+    }));
+    // After-reads stay INSIDE the same hold: no parallel test can slip a
+    // bump between the recall and these reads.
+    let served = result.expect("d2 recall test body panicked");
+    let routed_after = MemoryManager::judge_router_routed();
+    let det_after = MemoryManager::judge_router_deterministic();
+    let fallback_after = MemoryManager::keyword_fallback_served();
+    // SAFETY: same serialization guard as the set above.
+    unsafe {
+        match old_home {
+            Some(value) => crate::env::set_var("JCODE_HOME", value),
+            None => crate::env::remove_var("JCODE_HOME"),
+        }
+        for (k, old) in saved {
+            match old {
+                Some(value) => std::env::set_var(k, value),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&temp_home);
+    // Config cache re-reads live env on the next call (zero interval in
+    // tests), so restoring the vars is sufficient — no stale gate leaks.
+    // Invalidate anyway so a concurrent reader never observes the
+    // mid-restore window through a cached generation.
+    crate::config::Config::invalidate_cache();
+    (
+        served,
+        routed_before,
+        det_before,
+        routed_after,
+        det_after,
+        fallback_before,
+        fallback_after,
+    )
+}
+
+/// Short counted drive for the router-OFF test (no fallback delta needed).
+fn d2_drive_recall_counted(
+    project_dir: &str,
+    session_id: &str,
+    query: &str,
+    seed: &[&str],
+    env: &[(&str, &str)],
+) -> (Vec<MemoryEntry>, u64, u64, u64, u64) {
+    let (served, routed_before, det_before, routed_after, det_after, _, _) =
+        d2_drive_recall_counted_full(project_dir, session_id, query, seed, env);
+    (served, routed_before, det_before, routed_after, det_after)
+}
+
+/// Seed the sandbox `JCODE_HOME` with the local MiniLM model dir so the
+/// router probe's query embed works under `with_temp_home`. Symlinks the
+/// real `~/.jcode/models/all-MiniLM-L6-v2` when present (read-only use —
+/// the embedder only reads); panics otherwise, because without a model
+/// the deterministic arm cannot be exercised and a green test would prove
+/// nothing (fail-open would route everything to the judge).
+fn d2_seed_sandbox_model(sandbox: &Path) {
+    let real = dirs::home_dir()
+        .expect("home dir for model seed")
+        .join(".jcode/models/all-MiniLM-L6-v2");
+    assert!(
+        real.join("model.onnx").is_file(),
+        "sandbox model seed needs the real MiniLM model at {}",
+        real.display()
+    );
+    let dest_parent = sandbox.join("models");
+    std::fs::create_dir_all(&dest_parent).expect("sandbox models dir");
+    let dest = dest_parent.join("all-MiniLM-L6-v2");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &dest).expect("symlink sandbox model");
+    #[cfg(not(unix))]
+    {
+        let _ = (real, dest);
+        panic!("sandbox model seed needs a unix symlink");
+    }
+}
+
+/// D2 gate (default posture): with the router gate unset, a confusion
+/// shaped pool flows to the judge exactly as before — the flip-bar traffic
+/// stays comparable. The bogus provider forces the judge Err arm, so the
+/// legacy keyword fallback serves the seeded row and bumps ONLY its own
+/// counter: routed/deterministic counters stay flat.
+#[test]
+fn d2_router_off_by_default_judge_path_unchanged() {
+    let (served, routed_before, det_before, routed_after, det_after) = d2_drive_recall_counted(
+        "/d2-default-off",
+        "d2-default-off-session",
+        "what do we know about quokka",
+        &["d2 default-off probe quokka"],
+        &[
+            ("JCODE_MEMORY_JEV_PROVIDER", "bogus-provider-d2"),
+            ("JCODE_MEMORY_JUDGE_ROUTER", "off"),
+        ],
+    );
+    assert!(
+        served.iter().any(|e| e.content.contains("quokka")),
+        "legacy fallback serves the seeded row: {:?}",
+        served.iter().map(|e| e.id.as_str()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        routed_after, routed_before,
+        "router OFF must not count routed-to-judge"
+    );
+    assert_eq!(
+        det_after, det_before,
+        "router OFF must not count served-deterministic"
+    );
+}
+
+/// D2 gate (low margin routes to judge): a confusable pool (near-tied
+/// fused scores, margin below the interim threshold) with the router ON
+/// reaches the judge. The bogus provider forces the judge Err arm, so the
+/// shipped keyword fallback serves the row AND is counted — while the
+/// routed-to-judge counter proves the router sent the query judge-ward.
+#[test]
+fn d2_low_margin_pool_routes_to_judge_and_fallback_counted() {
+    let (served, routed_before, det_before, routed_after, det_after, fallback_before, fallback_after) =
+        d2_drive_recall_counted_full(
+            "/d2-low-margin",
+            "d2-low-margin-session",
+            "quokka ledger reconcile",
+            &[
+                "quokka ledger reconcile alpha",
+                "quokka ledger reconcile beta",
+            ],
+            &[
+                ("JCODE_MEMORY_JEV_PROVIDER", "bogus-provider-d2"),
+                ("JCODE_MEMORY_JUDGE_ROUTER", "on"),
+            ],
+        );
+    assert!(
+        served.iter().any(|e| e.content.contains("quokka")),
+        "judge error must fall back to keyword top-5: {:?}",
+        served.iter().map(|e| e.id.as_str()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        routed_after,
+        routed_before + 1,
+        "low-margin pool must count exactly one routed-to-judge decision"
+    );
+    assert_eq!(
+        det_after, det_before,
+        "low-margin pool must not count served-deterministic"
+    );
+    assert_eq!(
+        fallback_after,
+        fallback_before + 1,
+        "judge error on the routed arm must count exactly one fallback"
+    );
+}
+
+/// D2 gate (high margin serves deterministic): a clean pool (top-1 far
+/// above the rest) with the router ON never calls the judge — the
+/// deterministic top-5 + recency serves directly. The bogus provider
+/// would force the judge Err arm, so a flat fallback counter proves the
+/// judge was never consulted: no judge call, no fallback, no clean loss.
+#[test]
+fn d2_high_margin_pool_serves_deterministic_without_judge() {
+    let (served, routed_before, det_before, routed_after, det_after, fallback_before, fallback_after) =
+        d2_drive_recall_counted_full(
+            "/d2-high-margin",
+            "d2-high-margin-session",
+            "quokka",
+            &[
+                "quokka",
+                "unrelated note about harbor tides",
+                "unrelated note about mountain trails",
+            ],
+            &[
+                ("JCODE_MEMORY_JEV_PROVIDER", "bogus-provider-d2"),
+                ("JCODE_MEMORY_JUDGE_ROUTER", "on"),
+            ],
+        );
+    assert!(
+        served.iter().any(|e| e.content == "quokka"),
+        "deterministic top-5 must serve the seeded row: {:?}",
+        served.iter().map(|e| e.id.as_str()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        det_after,
+        det_before + 1,
+        "high-margin pool must count exactly one served-deterministic decision"
+    );
+    assert_eq!(
+        routed_after, routed_before,
+        "high-margin pool must never touch the judge"
+    );
+    assert_eq!(
+        fallback_after, fallback_before,
+        "no judge call means no fallback on the deterministic arm"
+    );
+}
+
+/// D2 gate (margin math): the s1-s2 gap over a tied fused pair is below
+/// the interim threshold and the gap over a separated pair is above it.
+/// Pure-function pin on `judge_route_margin_gap` — fails without the
+/// router's margin helper, independent of embeddings or config.
+#[test]
+fn d2_margin_gap_separates_tied_from_separated_pools() {
+    let tied = MemoryManager::judge_route_margin_gap(&[3.0, 3.0, 1.0]);
+    assert!(
+        tied.is_some_and(|m| m < MemoryManager::JUDGE_ROUTE_INTERIM_MARGIN),
+        "tied top-2 must read confusable: {tied:?}"
+    );
+    let separated = MemoryManager::judge_route_margin_gap(&[3.0, 1.0, 0.5]);
+    assert!(
+        separated.is_some_and(|m| m >= MemoryManager::JUDGE_ROUTE_INTERIM_MARGIN),
+        "separated top-2 must read clean: {separated:?}"
+    );
+    assert_eq!(
+        MemoryManager::judge_route_margin_gap(&[3.0]),
+        None,
+        "single-score pool has no s1-s2 gap"
+    );
+    assert_eq!(
+        MemoryManager::judge_route_margin_gap(&[]),
+        None,
+        "empty pool has no s1-s2 gap"
     );
 }

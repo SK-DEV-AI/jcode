@@ -538,6 +538,44 @@ fn test_env_override_memory_prefilter_shadow_rate() {
 }
 
 #[test]
+fn test_env_override_memory_judge_router() {
+    // D2 margin-gated judge router: default-off (fail-open to the current
+    // always-judge behavior); only the exact strings "on"/"off" apply.
+    let _guard = crate::storage::lock_test_env();
+    let prev = std::env::var_os("JCODE_MEMORY_JUDGE_ROUTER");
+    crate::env::remove_var("JCODE_MEMORY_JUDGE_ROUTER");
+
+    let cfg = Config::default();
+    assert_eq!(cfg.agents.memory_judge_router_mode, "off");
+
+    crate::env::set_var("JCODE_MEMORY_JUDGE_ROUTER", "on");
+    let mut cfg = Config::default();
+    cfg.apply_env_overrides();
+    assert_eq!(cfg.agents.memory_judge_router_mode, "on");
+
+    // Anything else (including garbage) leaves the file value in place.
+    for bad in ["ON ", "yes", "true", "1", "hybrid", "", "judge"] {
+        crate::env::set_var("JCODE_MEMORY_JUDGE_ROUTER", bad);
+        let mut cfg = Config::default();
+        cfg.agents.memory_judge_router_mode = "off".to_string();
+        cfg.apply_env_overrides();
+        // "ON " with trailing space trims to a valid value; the rest
+        // must not apply.
+        if bad.trim().to_ascii_lowercase() == "on" {
+            assert_eq!(cfg.agents.memory_judge_router_mode, "on");
+        } else {
+            assert_eq!(
+                cfg.agents.memory_judge_router_mode, "off",
+                "env {bad} must not apply"
+            );
+        }
+    }
+
+    restore_env_var("JCODE_MEMORY_JUDGE_ROUTER", prev);
+    Config::invalidate_cache();
+}
+
+#[test]
 fn test_rrf_k_falls_back_on_nan_file_value() {
     // TOML accepts `nan`, and f32::clamp preserves NaN: the helper must
     // fall back to the default instead of poisoning every fused score.

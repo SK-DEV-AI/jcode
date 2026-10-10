@@ -584,6 +584,14 @@ swarm_stall_after_secs = 600
 # Env override: JCODE_MEMORY_PREFILTER_SHADOW_RATE.
 # memory_prefilter_shadow_rate = 0.01
 #
+# D2 margin-gated judge router: "on" routes ONLY bottom-margin pools to the
+# Jev judge and serves all other queries deterministic top-5 + recency.
+# Default OFF until the router is gated on a larger blind sample (the
+# interim margin threshold is fitted on n=17, not portable) — the flip-bar
+# traffic stays comparable while off. Only the exact string "on" engages.
+# Env override: JCODE_MEMORY_JUDGE_ROUTER (wins over file).
+# memory_judge_router_mode = "off"
+#
 # Opt-in structural repo map (repomap tool): ranked files with symbol stubs
 # (kind name:line), no bodies, truncated at this many estimated tokens.
 # 0 disables the map entirely (the tool is not registered). Default 0.

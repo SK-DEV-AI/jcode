@@ -712,6 +712,16 @@ pub struct AgentsConfig {
     /// Env override: `JCODE_MEMORY_PREFILTER_SHADOW_RATE` (wins over file).
     #[serde(default = "default_memory_prefilter_shadow_rate")]
     pub memory_prefilter_shadow_rate: f32,
+    /// D2 margin-gated judge router (`off` default; `"on"` routes ONLY
+    /// bottom-margin pools to the Jev judge and serves all other queries
+    /// deterministic top-5 + recency). Default-off until the router is
+    /// gated on a larger blind sample (power caveat: the interim margin
+    /// threshold is fitted on n=17, not portable) — the flip-bar traffic
+    /// stays comparable while off. Only the exact string `"on"` engages;
+    /// anything else (including garbage) is off.
+    /// Env override: `JCODE_MEMORY_JUDGE_ROUTER` (wins over file).
+    #[serde(default = "default_memory_judge_router_mode")]
+    pub memory_judge_router_mode: String,
     /// Legacy benchmark/debug embedding backend. Jev recall never uses it.
     /// Token budget for the opt-in structural repo map (`repomap` tool).
     /// Ranked symbol stubs without bodies, truncated at this many estimated
@@ -823,6 +833,9 @@ fn default_memory_prefilter_budget_ms() -> u64 {
 fn default_memory_prefilter_shadow_rate() -> f32 {
     0.01
 }
+fn default_memory_judge_router_mode() -> String {
+    "off".to_string()
+}
 fn default_repomap_token_budget() -> usize {
     // Default-off: the map is opt-in (see #1230). A nonzero budget (file
     // or JCODE_REPOMAP_TOKEN_BUDGET) registers the tool.
@@ -855,6 +868,7 @@ impl Default for AgentsConfig {
             memory_prefilter_min_corpus: default_memory_prefilter_min_corpus(),
             memory_prefilter_budget_ms: default_memory_prefilter_budget_ms(),
             memory_prefilter_shadow_rate: default_memory_prefilter_shadow_rate(),
+            memory_judge_router_mode: default_memory_judge_router_mode(),
             repomap_token_budget: default_repomap_token_budget(),
             memory_embedding_backend: default_memory_embedding_backend(),
             memory_embedding_model: None,

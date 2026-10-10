@@ -1409,6 +1409,93 @@ impl MemoryManager {
         KEYWORD_FALLBACK_SERVED.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// D2 router: recall turns routed TO the Jev judge (low-margin pool).
+    /// Same shape as the R1 fallback counter (process-wide `Relaxed`
+    /// atomic + reader + `note_` seam); no new telemetry infra.
+    pub fn judge_router_routed() -> u64 {
+        use std::sync::atomic::Ordering;
+        JUDGE_ROUTER_ROUTED.load(Ordering::Relaxed)
+    }
+
+    /// Bump the D2 routed-to-judge counter (router decision seam: the
+    /// query goes judge-ward regardless of what the judge then returns).
+    pub fn note_judge_router_routed() {
+        use std::sync::atomic::Ordering;
+        JUDGE_ROUTER_ROUTED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// D2 router: recall turns served deterministic top-5 + recency
+    /// WITHOUT consulting the judge (high-margin pool). Same counter
+    /// shape as above; judge-ok and fallback turns never touch it.
+    pub fn judge_router_deterministic() -> u64 {
+        use std::sync::atomic::Ordering;
+        JUDGE_ROUTER_DETERMINISTIC.load(Ordering::Relaxed)
+    }
+
+    /// Bump the D2 served-deterministic counter (router decision seam).
+    pub fn note_judge_router_deterministic() {
+        use std::sync::atomic::Ordering;
+        JUDGE_ROUTER_DETERMINISTIC.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// D2 router: whether the margin-gated judge router is engaged this
+    /// process (`memory_judge_router_mode`, default `"off"`; env
+    /// `JCODE_MEMORY_JUDGE_ROUTER` wins). Only the exact string `"on"`
+    /// engages; anything else (including garbage) is off, so the
+    /// flip-bar traffic stays comparable until the router is gated.
+    pub fn judge_router_enabled() -> bool {
+        crate::config::config()
+            .agents
+            .memory_judge_router_mode
+            .trim()
+            .to_ascii_lowercase()
+            == "on"
+    }
+
+    /// D2 router margin math: s1-s2 gap over a DESCENDING fused-score
+    /// slice. `None` on < 2 scores (no gap exists); non-finite or
+    /// negative gaps (should-not-happen from a descending rank) also
+    /// return `None` so the caller fails open to the judge. Pure, no
+    /// config, no I/O — the unit-testable half of the routing decision.
+    pub fn judge_route_margin_gap(descending_scores: &[f32]) -> Option<f32> {
+        let (first, rest) = descending_scores.split_first()?;
+        let second = *rest.first()?;
+        let gap = first - second;
+        if gap.is_finite() && gap >= 0.0 {
+            Some(gap)
+        } else {
+            None
+        }
+    }
+
+    /// D2 INTERIM margin threshold (RRF-fused score units): pools whose
+    /// s1-s2 gap reads BELOW this route to the judge; the rest serve
+    /// deterministic top-5 + recency.
+    ///
+    /// INTERIM, fitted-not-portable: the D2 experiment's bottom-tercile
+    /// boundary on n=17 blinds (0.001058) sits inside a 4-query tie
+    /// cluster, so the actionable cut between the tie (0.001058) and the
+    /// next observed margin (0.001314) is their midpoint ~0.0012. Do NOT
+    /// treat this as a production constant.
+    /// TODO(route-d2): fit the production constant with CapCal-style
+    /// calibration on a larger blind sample (C5 leg + power floors per
+    /// QUEUED.md), then re-gate on fresh blinds before default-ON.
+    pub const JUDGE_ROUTE_INTERIM_MARGIN: f32 = 0.0012;
+
+    /// D2 router decision over a ranked pool: `true` = route to the Jev
+    /// judge (confusable pool, gap below the interim threshold OR gap
+    /// uncomputable — fail-open preserves current behavior); `false` =
+    /// serve deterministic top-5 + recency (clean pool, judge stays OFF
+    /// so the -0.19 clean loss is never incurred). Pure: the live call
+    /// site computes the gap from pre-call A-det fused scores (never
+    /// judge output, never gold) and counts the decision.
+    pub fn judge_route_to_judge(margin_gap: Option<f32>) -> bool {
+        match margin_gap {
+            Some(gap) => gap < Self::JUDGE_ROUTE_INTERIM_MARGIN,
+            None => true,
+        }
+    }
+
     /// Slot-B re-judge failure counts in (no-runtime, no-client,
     /// select-error) order. Sums with `rejudged` to the total sampled
     /// tails the hook attempted.
@@ -2611,9 +2698,54 @@ impl MemoryManager {
             .take()
             .expect("prefilter stage always leaves a set");
         let _ = prefilter_dropped;
+        // D2 margin-gated judge router (default OFF: `judge_router_enabled`
+        // is false unless `memory_judge_router_mode = "on"`): with the gate
+        // off the two `judge_router_enabled()` reads below are pure no-ops
+        // and the always-judge path runs bit-for-bit as before. With the
+        // gate on, the s1-s2 fused gap over the narrowed pool decides
+        // BEFORE any judge call — computed from pre-call A-det fused
+        // scores only (never judge output, never gold). Low-margin
+        // (confusable) pools fall through to the judge and count `routed`;
+        // high-margin (clean) pools serve deterministic top-5 + recency
+        // WITHOUT consulting the judge and count `deterministic` — the
+        // judge stays OFF clean queries so the -0.19 clean loss is never
+        // incurred. Uncomputable margin (< 2 scored rows, embed or rank
+        // failure) fails open to the judge, preserving current behavior.
+        // Judge errors on the routed arm keep the shipped R1 keyword
+        // fallback (counted) as the degraded path. The empty-gold
+        // absolute-floor gate is a SEPARATE follow-up, not built here.
+        //
         // R1/B6: keep a clone for the keyword fallback — the async block
-        // below moves `entries` into the Jev select coroutine.
+        // below moves `entries` into the Jev select coroutine. The router
+        // reads this same clone (never the moved set).
         let fallback_entries = entries.clone();
+        if Self::judge_router_enabled()
+            && let Some(deterministic) =
+                Self::judge_route_deterministic(&query, &fallback_entries)
+        {
+            Self::note_judge_router_deterministic();
+            pipeline_update(|p| {
+                p.verify = StepStatus::Done;
+                p.verify_result = Some(StepResult {
+                    summary: "deterministic top-5 (judge routed off, margin gate)".to_string(),
+                    latency_ms: started.elapsed().as_millis() as u64,
+                });
+            });
+            let relevant = deterministic;
+            let verify_summary =
+                format!("deterministic top-5 (margin gate): {} relevant", relevant.len());
+            return Self::finish_relevant_parallel_tail(
+                self,
+                event_tx,
+                started,
+                relevant,
+                &verify_summary,
+            )
+            .await;
+        }
+        if Self::judge_router_enabled() {
+            Self::note_judge_router_routed();
+        }
         let result = async {
             if entries.is_empty() {
                 return Ok(Vec::new());
@@ -2665,6 +2797,72 @@ impl MemoryManager {
         // point are bit-for-bit unchanged: this is an injection-layout
         // change, not ranking. If every selected entry is profile-category,
         // the episodic prompt is `None` (nothing new to say that turn).
+        //
+        // Shared tail with the D2 deterministic arm: `verify_summary` names
+        // the serving path in the pipeline ("Jev: N relevant" on the judge
+        // arms, the deterministic label on the router arm).
+        let verify_summary = format!("Jev: {} relevant", relevant.len());
+        return Self::finish_relevant_parallel_tail(
+            self,
+            event_tx,
+            started,
+            relevant,
+            &verify_summary,
+        )
+        .await;
+    }
+
+    /// D2 router probe: rank the narrowed pool with the shipped deterministic
+    /// core and return the top-5 + recency serve list when the pool reads
+    /// clean, else `None` (route to the judge). `None` ALSO covers every
+    /// uncomputable-margin case (< 2 pool rows, query-embed failure, < 2
+    /// fused scores) — all fail open to the judge, preserving current
+    /// behavior. Sync and side-effect-free (no counters here): the caller
+    /// counts the decision. Never touches recall_count (deterministic
+    /// surfacing is not judge-verified, same as the keyword fallback).
+    ///
+    /// Sandbox note: the query embed reads the model from `JCODE_HOME`
+    /// (`models/all-MiniLM-L6-v2`), so unit tests driving this under a temp
+    /// home must seed the model dir (copy or symlink) or the probe fails
+    /// open to the judge on every query. Live daemons are unaffected (real
+    /// home holds the model).
+    fn judge_route_deterministic(query: &str, pool: &[MemoryEntry]) -> Option<Vec<MemoryEntry>> {
+        if pool.len() < 2 {
+            return None;
+        }
+        let query_embedding = crate::embedding::embed(query).ok()?;
+        let pool_vec: Vec<MemoryEntry> = pool.to_vec();
+        let fused = Self::hybrid_prefilter_rank(
+            pool_vec,
+            query,
+            &query_embedding,
+            pool.len(),
+            pool.len().saturating_mul(5).max(HYBRID_POOL_MIN),
+        );
+        if fused.len() < 2 {
+            return None;
+        }
+        let scores: Vec<f32> = fused.iter().map(|(_, score)| *score).collect();
+        let margin = Self::judge_route_margin_gap(&scores);
+        if !Self::judge_route_to_judge(margin) {
+            Some(fused.into_iter().take(5).map(|(entry, _)| entry).collect())
+        } else {
+            None
+        }
+    }
+
+    /// Shared R5-to-result tail of `get_relevant_parallel`: situational
+    /// split, pipeline/state/event updates, citation-verified prompt build.
+    /// Extracted verbatim so the D2 deterministic arm serves through the
+    /// identical injection layout (the only difference is the `verify`
+    /// pipeline label naming the serving path).
+    async fn finish_relevant_parallel_tail(
+        &self,
+        event_tx: Option<MemoryEventSink>,
+        started: Instant,
+        relevant: Vec<MemoryEntry>,
+        verify_summary: &str,
+    ) -> Result<MemoryRelevanceResult> {
         let situational: Vec<MemoryEntry> = relevant
             .iter()
             .filter(|entry| {
@@ -2679,7 +2877,7 @@ impl MemoryManager {
         pipeline_update(|p| {
             p.verify = StepStatus::Done;
             p.verify_result = Some(StepResult {
-                summary: format!("Jev: {situational_count} relevant"),
+                summary: verify_summary.to_string(),
                 latency_ms: started.elapsed().as_millis() as u64,
             });
             p.inject = if situational_count == 0 {
@@ -3278,6 +3476,19 @@ static PREFILTER_TAIL_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 /// judge-ok turns never touch it. Process-wide, `Relaxed`. Surfaced in
 /// the debug-server-state metrics JSON (same-process daemon read).
 static KEYWORD_FALLBACK_SERVED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// D2 router decision counters: how many recall turns the margin gate
+/// sent to the Jev judge (`ROUTED`) vs served deterministic top-5 +
+/// recency without consulting it (`DETERMINISTIC`). Same shape as the R1
+/// counter above (process-wide, `Relaxed`; reader + `note_` seam on the
+/// manager); the judge-error fallback keeps its existing counter, so all
+/// three routing outcomes are counted with no new telemetry infra.
+/// Surfaced beside `keyword_fallback_served` in the debug-server-state
+/// metrics JSON (same-process daemon read).
+static JUDGE_ROUTER_ROUTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static JUDGE_ROUTER_DETERMINISTIC: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 /// Slot-B tail re-judge failure counters (P-S1 second half): the three
