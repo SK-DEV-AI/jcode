@@ -1303,6 +1303,18 @@ impl Agent {
                     cache_read_input: usage_cache_read,
                     cache_creation_input: usage_cache_creation,
                 });
+                // D9 spend telemetry: one line per provider call with cached
+                // vs fresh input tokens, so trimming/cache debates read
+                // dollars from logs instead of bytes from tests.
+                crate::logging::info(&format!(
+                    "CACHE_SPEND session={} model={} input={} output={} cache_read={} cache_creation={}",
+                    self.session.id,
+                    self.provider.model(),
+                    usage_input.unwrap_or(0),
+                    usage_output.unwrap_or(0),
+                    usage_cache_read.map_or("none".to_string(), |v| v.to_string()),
+                    usage_cache_creation.map_or("none".to_string(), |v| v.to_string()),
+                ));
                 if let Some(miss) = self.finish_kv_cache_monitor_request(
                     usage_input.unwrap_or(0),
                     usage_cache_read,
