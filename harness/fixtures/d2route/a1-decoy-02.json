@@ -1,0 +1,7 @@
+{
+ "id": "a1-decoy-02",
+ "shape": "D-decoy-saturated",
+ "query": "where is the nut-free station in the cafeteria",
+ "graph": "/home/sk/session-root/work/jcode/sync-wt/harness/fixtures/d2route/graphs/a1-decoy-02-graph.json",
+ "notes": "Decoy-saturated: 1 gold + 9 same-vocabulary decoys incl. one near-tie trap. Router-leg assertion per PREREG R7."
+}

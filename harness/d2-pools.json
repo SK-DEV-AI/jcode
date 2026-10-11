@@ -58,17 +58,37 @@
    "builder": "coordinator set-lock, blind-build discipline (DEV-GUIDE s5)",
    "calibration": "VERIFY top-up to the >=36 floor (confusable-yield design: paraphrase legs, lexical-overlap inversions, near-tie decoys)",
    "pool_id": "N1",
-   "queries": null,
-   "status": "to-build-under-lock",
-   "target_min": 12
+   "queries": "phase3/n1-router-regate-2026-10-11/labels/queries.jsonl",
+   "status": "frozen-unjudged",
+   "target_min": 12,
+   "graph": "phase3/n1-router-regate-2026-10-11/corpus-graph.json",
+   "gold": "phase3/n1-router-regate-2026-10-11/labels/gold.jsonl",
+   "corpus_sha256": "929a58d8749c14c600869e7a60750133df0263fdd482deae6a5c75d1b0c69362",
+   "labels_sha256": "4815b396b583738a86d28c61973e1cee4e2cdffb97d227c88abd9c20141e54d6",
+   "gold_sha256": "e4a499591503d190d171b05341ea33026f99882e396b21378c2a6936956523d2",
+   "verified_judged": 18,
+   "judge_look_counts": {
+    "ajudge": 0,
+    "det": 0
+   }
   },
   {
    "builder": "coordinator set-lock, staged graphs + query strings in harness/fixtures/d2route/ (no blind contact)",
    "calibration": "C5-router leg (6/6 route-to-judge; PREREG R7)",
    "pool_id": "A1",
    "queries": null,
-   "status": "to-build-blind-free",
-   "target_min": 6
+   "status": "frozen-staged",
+   "target_min": 6,
+   "fixture_dir": "sync-wt/harness/fixtures/d2route/",
+   "specs_sha256": {
+    "a1-poison-01.json": "cf75c6f00495ccecaf19a6a901d4f78bb6053b239c600045dfe5268ed40a8d22",
+    "a1-poison-02.json": "3e3ea53b062f0b1550b5f857651e1718e362094ed837f8f7d65a88d174798e56",
+    "a1-poison-03.json": "a158ab0b044c8134fdbf18587136a3c85e3f1fbec6ef1bdea0f07340a038c924",
+    "a1-decoy-01.json": "6eca39640118a564e3123bebae59ec8c2449e3162e332df1c539b1e759551960",
+    "a1-decoy-02.json": "2311e04e1b9299bd5d607a6e11c5eb0b8a7f6c946e278cfcac96e1c9d2d0cc3d",
+    "a1-decoy-03.json": "855b54189ca01f9a1475d69d6c1e3ff8626663389781c2ce2f797f4942da1e97"
+   },
+   "verified_staged": 6
   }
  ],
  "verification_split": "F2+E1+N1 (F1 calibration only)"
