@@ -54,6 +54,53 @@ fn set_or_clear_env(key: &str, value: Option<std::ffi::OsString>) {
 }
 
 #[test]
+fn ollama_login_empty_key_clears_stale_saved_key_without_mirror_error() {
+    // E-P1-3 follow-up: the local-endpoint empty-key branch used to clear via
+    // the process-env mirror, which now refuses secret-shaped names at
+    // runtime. It routes through clear_named_api_key (file-only) instead.
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::TempDir::new().unwrap();
+    let prev_home = std::env::var_os("JCODE_HOME");
+    let profile = crate::provider_catalog::OLLAMA_PROFILE;
+    let prev_key = std::env::var_os(profile.api_key_env);
+    crate::env::set_var("JCODE_HOME", temp.path());
+    // Seed a stale saved key plus a live process-env shadow.
+    login_openai_compatible_flow(
+        &profile,
+        &LoginOptions {
+            openai_compatible_api_key: Some(" stale-ollama-key ".into()),
+            ..LoginOptions::default()
+        },
+    )
+    .unwrap();
+    crate::env::set_var(profile.api_key_env, "stale-ollama-key");
+
+    login_openai_compatible_flow(
+        &profile,
+        &LoginOptions {
+            openai_compatible_api_key: Some("  ".into()),
+            ..LoginOptions::default()
+        },
+    )
+    .unwrap();
+
+    assert!(
+        crate::provider_catalog::load_api_key_from_env_or_config(
+            profile.api_key_env,
+            profile.env_file,
+        )
+        .is_none(),
+        "stale file line must be gone after the empty-key clear"
+    );
+    assert!(
+        std::env::var_os(profile.api_key_env).is_none(),
+        "stale process-env shadow must be gone after the empty-key clear"
+    );
+    set_or_clear_env(profile.api_key_env, prev_key);
+    set_or_clear_env("JCODE_HOME", prev_home);
+}
+
+#[test]
 fn scriptable_resume_command_matches_input_kind() {
     assert_eq!(
         scriptable_resume_command("openai", "callback_url", None),

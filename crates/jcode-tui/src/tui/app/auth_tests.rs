@@ -162,10 +162,13 @@ fn tui_api_key_logout_clears_saved_key_and_process_env() -> anyhow::Result<()> {
 #[test]
 fn tui_jcode_subscription_logout_clears_credentials_and_preserves_api_base() -> anyhow::Result<()> {
     with_temp_jcode_home(|| {
-        crate::provider_catalog::save_env_value_to_env_file(
-            crate::subscription_catalog::JCODE_API_KEY_ENV,
+        // File-only seed: the mirror refuses secret-shaped names since the
+        // E-P1-3 guard, so the test seeds the key the same way production
+        // does (save_named_api_key).
+        crate::provider_catalog::save_named_api_key(
             crate::subscription_catalog::JCODE_ENV_FILE,
-            Some("test-jcode-key"),
+            crate::subscription_catalog::JCODE_API_KEY_ENV,
+            "test-jcode-key",
         )?;
         crate::provider_catalog::save_env_value_to_env_file(
             crate::subscription_catalog::JCODE_API_BASE_ENV,
@@ -216,6 +219,12 @@ fn tui_jcode_subscription_logout_clears_credentials_and_preserves_api_base() -> 
 #[test]
 fn tui_openai_compatible_local_key_save_allows_empty_key() -> anyhow::Result<()> {
     with_temp_jcode_home(|| {
+        // The empty-key clear is file-only and deliberately leaves the
+        // process env untouched, so drop any inherited live
+        // JCODE_OPENAI_COMPAT_LOCAL_ENABLED (a plain non-secret flag the
+        // mirror keeps in the process env) before asserting the
+        // file-backed configured state.
+        crate::env::remove_var(crate::provider_catalog::OPENAI_COMPAT_LOCAL_ENABLED_ENV);
         let resolved = save_tui_openai_compatible_key(crate::provider_catalog::OLLAMA_PROFILE, "")?;
         assert_eq!(resolved.api_base, "http://localhost:11434/v1");
         assert!(
@@ -229,6 +238,45 @@ fn tui_openai_compatible_local_key_save_allows_empty_key() -> anyhow::Result<()>
                 &resolved.env_file,
             )
             .is_none()
+        );
+        assert!(
+            std::env::var_os(&resolved.api_key_env).is_none(),
+            "clearing must remove the live process env var, not just the file line"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn tui_openai_compatible_local_empty_key_clears_stale_saved_key() -> anyhow::Result<()> {
+    // E-P1-3 follow-up: the requires_api_key=false empty-key branch used to
+    // clear via the process-env mirror, which now refuses secret-shaped names
+    // at runtime. It routes through clear_named_api_key (file-only) instead.
+    with_temp_jcode_home(|| {
+        // Same inherited-env hygiene as the empty-key test above: the clear
+        // is file-only, so a live JCODE_OPENAI_COMPAT_LOCAL_ENABLED from an
+        // earlier save in this process would shadow the file read.
+        crate::env::remove_var(crate::provider_catalog::OPENAI_COMPAT_LOCAL_ENABLED_ENV);
+        // Seed a stale key plus a live process-env shadow, as if a previous
+        // save predated the file-only switch.
+        let seeded =
+            save_tui_openai_compatible_key(crate::provider_catalog::OLLAMA_PROFILE, " stale-key ")?;
+        crate::env::set_var(&seeded.api_key_env, "stale-key");
+
+        let resolved = save_tui_openai_compatible_key(crate::provider_catalog::OLLAMA_PROFILE, "")?;
+        assert_eq!(resolved.api_key_env, seeded.api_key_env);
+        assert_eq!(resolved.env_file, seeded.env_file);
+        assert!(
+            crate::provider_catalog::load_api_key_from_env_or_config(
+                &resolved.api_key_env,
+                &resolved.env_file,
+            )
+            .is_none(),
+            "stale file line must be gone after the empty-key clear"
+        );
+        assert!(
+            std::env::var_os(&resolved.api_key_env).is_none(),
+            "stale process-env shadow must be gone after the empty-key clear"
         );
         Ok(())
     })

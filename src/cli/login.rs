@@ -968,10 +968,9 @@ fn login_openai_compatible_flow(
             Some("1"),
         )?;
         if key.trim().is_empty() {
-            crate::provider_catalog::save_env_value_to_env_file(
-                &resolved.api_key_env,
+            crate::provider_catalog::clear_named_api_key(
                 &resolved.env_file,
-                None,
+                &resolved.api_key_env,
             )?;
             eprintln!("\nSaved {} local endpoint setup.", resolved.display_name);
             "local_endpoint"

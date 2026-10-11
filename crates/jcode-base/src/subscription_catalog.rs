@@ -438,8 +438,11 @@ pub fn persist_account_credentials(
 /// configured API base is intentionally retained because it is endpoint
 /// configuration, not an authorization credential.
 pub fn clear_account_credentials() -> anyhow::Result<()> {
+    // E-P1-3 follow-up: JCODE_API_KEY is secret-shaped so the mirror
+    // refuses it at runtime; clear it file-only. The other three keys
+    // are plain metadata and stay on the mirror (file + process-env).
+    provider_catalog::clear_named_api_key(JCODE_ENV_FILE, JCODE_API_KEY_ENV)?;
     for key in [
-        JCODE_API_KEY_ENV,
         JCODE_ACCOUNT_ID_ENV,
         JCODE_ACCOUNT_EMAIL_ENV,
         JCODE_TIER_ENV,
