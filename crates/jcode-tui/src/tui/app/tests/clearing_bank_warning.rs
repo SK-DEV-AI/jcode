@@ -58,6 +58,10 @@ fn clearing_bank_warning_fires_once_above_threshold() {
     let body = &warned[0].content;
     assert!(body.contains("6,000"), "warn names the cleared volume, got: {body}");
     assert!(
+        body.contains("Largest single result: read/t1 (3,000 chars)"),
+        "warn names the top contributor (tie at 3000+3000: earliest wins), got: {body}"
+    );
+    assert!(
         body.contains("/memory") || body.contains("remember"),
         "warn tells the user what to do, got: {body}"
     );
@@ -174,11 +178,13 @@ fn clearing_bank_warning_rearms_next_turn() {
     crate::cache_invalidation::record("tool-result clearing", "read/t1 9000ch 5c -> offload");
     app.check_clearing_bank_warning(first);
     assert!(app.clearing_bank_warn_state.is_some());
-    // Next turn: fresh `since`, fresh state.
+    // Next turn: fresh `since`, fresh state. Same tool/id both turns: the
+    // card now names the top contributor, so only identical contributors
+    // produce the identical adjacent cards that coalesce with `[×N]`.
     app.clearing_bank_warn_state = None;
     crate::cache_invalidation::clear_for_tests();
     let second = std::time::Instant::now();
-    crate::cache_invalidation::record("tool-result clearing", "read/t9 9000ch 5c -> offload");
+    crate::cache_invalidation::record("tool-result clearing", "read/t1 9000ch 5c -> offload");
     app.check_clearing_bank_warning(second);
     assert!(
         app.clearing_bank_warn_state.is_some(),
@@ -234,4 +240,155 @@ fn clearing_bank_warn_threshold_is_five_thousand_chars() {
         5_000,
         "threshold is a design constant: change it deliberately, with the REPORT updated"
     );
+}
+
+/// Attribution picks the max: the card names the tool/id with the most
+/// cleared chars, not the first or the last.
+#[test]
+fn clearing_bank_warning_attribution_names_largest_contributor() {
+    let _guard = crate::storage::lock_test_env();
+    let mut app = create_test_app();
+    app.clearing_bank_warn_state = None;
+    let since = std::time::Instant::now();
+    crate::cache_invalidation::clear_for_tests();
+    crate::cache_invalidation::record("tool-result clearing", "read/t1 2000ch 1c -> offload");
+    crate::cache_invalidation::record("tool-result clearing", "bash/t2 6000ch 3c -> offload");
+    crate::cache_invalidation::record("tool-result clearing", "fetch/t3 1500ch 1c -> offload");
+    app.check_clearing_bank_warning(since);
+    assert!(app.clearing_bank_warn_state.is_some());
+    let warned: Vec<_> = app
+        .display_messages()
+        .iter()
+        .filter(|m| m.content.contains("offloaded this turn"))
+        .collect();
+    assert_eq!(warned.len(), 1);
+    let body = &warned[0].content;
+    assert!(body.contains("9,500"), "total still names the summed volume, got: {body}");
+    assert!(
+        body.contains("Largest single result: bash/t2 (6,000 chars)"),
+        "attribution names the max entry, got: {body}"
+    );
+    crate::cache_invalidation::clear_for_tests();
+}
+
+/// Ties break deterministically: the earliest journal entry wins (strict `>`
+/// on an oldest-first scan), so a fixed journal order always names the same
+/// contributor.
+#[test]
+fn clearing_bank_warning_attribution_tiebreak_is_earliest() {
+    let _guard = crate::storage::lock_test_env();
+    let mut app = create_test_app();
+    app.clearing_bank_warn_state = None;
+    let since = std::time::Instant::now();
+    crate::cache_invalidation::clear_for_tests();
+    crate::cache_invalidation::record("tool-result clearing", "read/t1 4000ch 2c -> offload");
+    crate::cache_invalidation::record("tool-result clearing", "bash/t2 4000ch 2c -> offload");
+    app.check_clearing_bank_warning(since);
+    let warned: Vec<_> = app
+        .display_messages()
+        .iter()
+        .filter(|m| m.content.contains("offloaded this turn"))
+        .collect();
+    assert_eq!(warned.len(), 1);
+    assert!(
+        warned[0]
+            .content
+            .contains("Largest single result: read/t1 (4,000 chars)"),
+        "tie must resolve to the earliest entry, got: {}",
+        warned[0].content
+    );
+    crate::cache_invalidation::clear_for_tests();
+}
+
+/// Single entry: a lone heavy clear attributes to itself.
+#[test]
+fn clearing_bank_warning_attribution_single_entry() {
+    let _guard = crate::storage::lock_test_env();
+    let mut app = create_test_app();
+    app.clearing_bank_warn_state = None;
+    let since = std::time::Instant::now();
+    crate::cache_invalidation::clear_for_tests();
+    crate::cache_invalidation::record("tool-result clearing", "read/call_old 7500ch 4c -> offload");
+    app.check_clearing_bank_warning(since);
+    let warned: Vec<_> = app
+        .display_messages()
+        .iter()
+        .filter(|m| m.content.contains("offloaded this turn"))
+        .collect();
+    assert_eq!(warned.len(), 1);
+    assert!(
+        warned[0]
+            .content
+            .contains("Largest single result: read/call_old (7,500 chars)"),
+        "single entry attributes to itself, got: {}",
+        warned[0].content
+    );
+    crate::cache_invalidation::clear_for_tests();
+}
+
+/// No-attribution-available shape stays silent-compatible: the contributor
+/// parser returns `None`, and the check still counts the figure toward the
+/// total (pre-attribution sum-over-figures behavior) while emitting the
+/// exact unattributed card text.
+#[test]
+fn clearing_bank_warning_parser_shapes_for_attribution() {
+    let _guard = crate::storage::lock_test_env();
+    let cases = [
+        (
+            "read/call_old 5000ch 3c -> offload",
+            Some(("read/call_old", 5000)),
+        ),
+        (
+            "fetch/archive-ch 5000ch 1c -> offload",
+            Some(("fetch/archive-ch", 5000)),
+        ),
+        ("read/call_old 5000ch -> stub", Some(("read/call_old", 5000))),
+        // Bare figure, no tool/id: figure parses, contributor does not.
+        ("5000ch -> offload", None),
+        // No figure at all: silent on both.
+        ("tool-result clearing took effect", None),
+        ("read/call_old chars cleared", None),
+    ];
+    for (detail, expected) in cases {
+        assert_eq!(
+            App::cleared_contributor_in_detail(detail),
+            expected,
+            "contributor parser must agree with the figure parser, got detail: {detail}"
+        );
+    }
+}
+
+/// End-to-end fallback: entries whose detail carries a figure but no
+/// tool/id still trip the warning at the same threshold, and the card is
+/// byte-identical to the pre-attribution text (no dangling sentence).
+#[test]
+fn clearing_bank_warning_attribution_absent_shape_uses_plain_card() {
+    let _guard = crate::storage::lock_test_env();
+    let mut app = create_test_app();
+    app.clearing_bank_warn_state = None;
+    let since = std::time::Instant::now();
+    crate::cache_invalidation::clear_for_tests();
+    crate::cache_invalidation::record("tool-result clearing", "7500ch -> offload");
+    app.check_clearing_bank_warning(since);
+    assert!(
+        app.clearing_bank_warn_state.is_some(),
+        "figure-only entries still count toward the threshold"
+    );
+    let warned: Vec<_> = app
+        .display_messages()
+        .iter()
+        .filter(|m| m.content.contains("offloaded this turn"))
+        .collect();
+    assert_eq!(warned.len(), 1);
+    let body = &warned[0].content;
+    assert!(
+        !body.contains("Largest single result"),
+        "no contributor available means no attribution sentence, got: {body}"
+    );
+    assert!(
+        body.contains("may be lost. Bank anything")
+            || body.contains("may be lost. Copy anything"),
+        "fallback card is the exact pre-attribution wording, got: {body}"
+    );
+    crate::cache_invalidation::clear_for_tests();
 }

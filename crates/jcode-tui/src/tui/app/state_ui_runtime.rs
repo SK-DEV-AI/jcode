@@ -508,7 +508,10 @@ impl App {
     /// count. Sets `clearing_bank_warn_state` and pushes one system card on
     /// the first trip; later calls in the same turn are no-ops (the state
     /// is `Some`). Reset the state to `None` at each turn start to re-arm.
-    /// Silent when the `clearing_bank_warning` feature is off.
+    /// Silent when the `clearing_bank_warning` feature is off. The card
+    /// names the top contributor (tool with the most cleared chars) as one
+    /// additive sentence; when no entry carries a tool/id the card is
+    /// byte-identical to the unattributed text.
     pub(crate) fn check_clearing_bank_warning(&mut self, since: std::time::Instant) {
         if self.clearing_bank_warn_state.is_some() {
             return;
@@ -516,11 +519,31 @@ impl App {
         if !crate::config::config().features.clearing_bank_warning {
             return;
         }
-        let cleared: u64 = crate::cache_invalidation::entries_since(since)
-            .iter()
-            .filter(|entry| entry.source == Self::CLEARING_JOURNAL_SOURCE)
-            .filter_map(|entry| Self::cleared_chars_in_detail(&entry.detail))
-            .sum();
+        let mut cleared: u64 = 0;
+        let mut largest: Option<(String, u64)> = None;
+        for entry in crate::cache_invalidation::entries_since(since) {
+            if entry.source != Self::CLEARING_JOURNAL_SOURCE {
+                continue;
+            }
+            let Some((tool, chars)) = Self::cleared_contributor_in_detail(&entry.detail) else {
+                // A figure without a tool/id still counts toward the total
+                // (the pre-attribution sum-over-figures behavior); it just
+                // cannot win attribution.
+                cleared += Self::cleared_chars_in_detail(&entry.detail).unwrap_or(0);
+                continue;
+            };
+            cleared += chars;
+            // Strict `>`: ties keep the earliest journal entry (`entries_since`
+            // is oldest-first), so the winner is deterministic for a fixed
+            // journal order.
+            let replace = match &largest {
+                None => true,
+                Some((_, best)) => chars > *best,
+            };
+            if replace {
+                largest = Some((tool.to_string(), chars));
+            }
+        }
         if cleared < Self::CLEARING_BANK_WARN_MIN_CHARS {
             return;
         }
@@ -530,9 +553,22 @@ impl App {
         } else {
             "Copy anything load-bearing into durable notes now — the offloaded copies below stay on disk for this session only."
         };
+        // Additive only: empty when no contributor parsed, so the card falls
+        // back to the exact pre-attribution text. Single line (no `\n`) so
+        // identical adjacent cards still coalesce with the `[×N]` suffix.
+        let attribution = largest
+            .map(|(tool, chars)| {
+                format!(
+                    " Largest single result: {} ({} chars).",
+                    tool,
+                    Self::format_char_count(chars)
+                )
+            })
+            .unwrap_or_default();
         self.push_display_message(DisplayMessage::system(format!(
-            "⚠️ {} chars of older tool output were offloaded this turn to keep context small. The full text is still on disk (see the file paths in the cleared results), but the next compaction summarizes only what is live — anything that mattered and is not visible above may be lost. {}",
+            "⚠️ {} chars of older tool output were offloaded this turn to keep context small. The full text is still on disk (see the file paths in the cleared results), but the next compaction summarizes only what is live — anything that mattered and is not visible above may be lost.{} {}",
             Self::format_char_count(cleared),
+            attribution,
             action,
         )));
         self.set_status_notice("⚠️ Tool output offloaded — bank what matters");
@@ -563,6 +599,25 @@ impl App {
             .filter_map(|token| token.strip_suffix("ch"))
             .find(|head| !head.is_empty() && head.chars().all(|c| c.is_ascii_digit()))
             .and_then(|head| head.parse().ok())
+    }
+
+    /// Extract the `(tool/id, cleared-chars)` pair from a clearing journal
+    /// detail line, for the top-contributor sentence on the warning card.
+    /// Same anchored conventions as [`Self::cleared_chars_in_detail`]: the
+    /// figure must parse through the last-all-digit-`ch`-token scan, and the
+    /// contributor is the leading token — which always carries the
+    /// `{tool}/{id}` slash in the real agent.rs shapes, so the slash is the
+    /// anchor that keeps a bare-figure line (`"5000ch -> offload"`) from
+    /// attributing to `"5000ch"`. Returns `None` on any unknown shape, so
+    /// attribution degrades to the unattributed card text rather than naming
+    /// a wrong tool.
+    pub(crate) fn cleared_contributor_in_detail(detail: &str) -> Option<(&str, u64)> {
+        let chars = Self::cleared_chars_in_detail(detail)?;
+        let tool = detail.split_whitespace().next()?;
+        if !tool.contains('/') {
+            return None;
+        }
+        Some((tool, chars))
     }
 
     /// `6000` → `"6,000"`: the card names a volume a non-programmer can
