@@ -31,15 +31,16 @@ mod pending;
 mod prompt_support;
 
 pub use crate::memory_types::{
-    CitationStatus, MemoryCategory, MemoryEntry, MemoryScope, MemoryStore, Provenance,
-    Reinforcement, SourceCitation, TrustLevel, citation_stale_mark, default_recall_scope,
+    Authority, CitationStatus, Corroboration, MemoryCategory, MemoryEntry, MemoryScope,
+    MemoryStore, OriginChannel, Provenance, Reinforcement, SourceCitation, TrustLevel,
+    authority_of, authority_tier, authority_visible, citation_stale_mark, default_recall_scope,
     format_profile_prompt, format_relevant_display_prompt, format_relevant_prompt,
-    format_relevant_prompt_verified, global_crosses_to_project,
+    format_relevant_prompt_verified, global_crosses_to_project, is_contradicted, is_elevated,
 };
 use crate::memory_types::{
-    bm25_token_stream, collect_skill_query_terms, format_entries_for_prompt, memory_matches_search,
-    normalize_memory_search_text, normalize_search_text, recall_visible, safety_penalty,
-    skill_retrieval_bonus,
+    bm25_token_stream, collect_skill_query_terms, format_entries_for_prompt,
+    memory_matches_search, normalize_memory_search_text, normalize_search_text, recall_visible,
+    safety_penalty, skill_retrieval_bonus,
 };
 pub use activity::{
     activity_snapshot, add_event, apply_remote_activity_snapshot, check_staleness, clear_activity,
@@ -479,6 +480,22 @@ impl MemoryManager {
         self.project_dir.clone()
     }
 
+    /// D8 E1: repo identity for origin stamping. Project scope reuses the
+    /// `repo_identity` primitive over the manager's project dir (the same
+    /// primitive citations use); global scope banks without a repo
+    /// (`None` — the row is not repo-bound). Absent outside git: falls back
+    /// to the canonical dir string so the field is still populated.
+    fn project_repo_id(&self) -> Option<String> {
+        self.get_project_dir().map(|dir| {
+            let root = crate::memory_types::find_repo_root(&dir);
+            crate::memory_types::repo_identity(&root)
+        })
+    }
+
+    fn global_repo_id(&self) -> Option<String> {
+        None
+    }
+
     fn project_memory_path(&self) -> Result<Option<PathBuf>> {
         // In test mode, use test directory
         if self.test_mode {
@@ -656,6 +673,11 @@ impl MemoryManager {
     /// closure only embeds transient scan candidates when the incoming
     /// entry arrived without a vector (backend down at pre-compute time).
     pub fn remember_project(&self, mut entry: MemoryEntry) -> Result<String> {
+        // D8 E1: stamp origin from the manager context before the lock hold.
+        // `origin_repo` reuses the `repo_identity` primitive (already used by
+        // citations); `origin_session` backfills from the `source` convention
+        // (`with_source(session)` at the memory-tool call site) when unset.
+        Self::stamp_origin(&mut entry, self.project_repo_id());
         entry.ensure_embedding();
         let mut id = String::new();
         self.update_project_graph(|graph| {
@@ -666,6 +688,7 @@ impl MemoryManager {
     }
 
     pub fn remember_global(&self, mut entry: MemoryEntry) -> Result<String> {
+        Self::stamp_origin(&mut entry, self.global_repo_id());
         entry.ensure_embedding();
         let mut id = String::new();
         self.update_global_graph(|graph| {
@@ -675,7 +698,47 @@ impl MemoryManager {
         Ok(id)
     }
 
+    /// D8 E1 origin binding (write-time, frozen after). Fills origin fields
+    /// that the caller left unset — never reassigns a bound origin:
+    ///
+    /// - `origin_session`: backfilled from `source` (the `with_source(session)`
+    ///   convention); left `None` for legacy rows.
+    /// - `origin_repo`: the manager's repo identity for this scope.
+    /// - `origin_channel`: a `ToolIngested` row arriving on the default
+    ///   (`AgentTool`) channel is a bulk import by construction (nothing
+    ///   else banks `ToolIngested`) ⇒ stamped `BulkImport`. This is the
+    ///   importer enforcement: bulk JSON carries `ToolIngested` and the
+    ///   channel follows, not by convention.
+    ///
+    /// Post-write paths preserve tier + origin (freeze): `upsert_memory_in_graph`
+    /// never touches `provenance`/`origin_*`/`corroborated_by`, and elevation
+    /// appends corroborations only (never a tier assignment).
+    fn stamp_origin(entry: &mut MemoryEntry, repo_id: Option<String>) {
+        if entry.origin_session.is_none() {
+            entry.origin_session = entry.source.clone();
+        }
+        if entry.origin_repo.is_none() {
+            entry.origin_repo = repo_id;
+        }
+        if entry.provenance == Provenance::ToolIngested
+            && entry.origin_channel == OriginChannel::AgentTool
+        {
+            entry.origin_channel = OriginChannel::BulkImport;
+        }
+    }
+
     fn remember_in_graph(graph: &mut MemoryGraph, mut entry: MemoryEntry) -> String {
+        // D8 E1 (in-hold half): entries arriving without a bound origin get
+        // one here (bulk JSON bypasses `remember_*` when tests drive this
+        // directly). Never reassigns: an explicitly bound origin survives.
+        if entry.origin_session.is_none() {
+            entry.origin_session = entry.source.clone();
+        }
+        if entry.provenance == Provenance::ToolIngested
+            && entry.origin_channel == OriginChannel::AgentTool
+        {
+            entry.origin_channel = OriginChannel::BulkImport;
+        }
         let normalized = entry.content.trim();
         let duplicate = graph
             .active_memories()
@@ -687,6 +750,18 @@ impl MemoryManager {
         if let Some(id) = duplicate {
             if let Some(existing) = graph.get_memory_mut(&id) {
                 existing.reinforce(entry.source.as_deref().unwrap_or("dedup"), 0);
+                // D8 E1+E3.3: the exact-dup reinforce path records the
+                // reinforcing write's origin in the independence set — not
+                // just a `strength` bump (strength never feeds elevation).
+                existing.record_corroboration(
+                    entry
+                        .origin_session
+                        .clone()
+                        .or_else(|| entry.source.clone())
+                        .unwrap_or_default(),
+                    entry.origin_repo.clone().unwrap_or_default(),
+                    entry.origin_channel,
+                );
             }
             return id;
         }
@@ -731,6 +806,31 @@ impl MemoryManager {
                     format!("{entry_id} profile-category supersede"),
                 );
             }
+            return id;
+        }
+        // D8 §5.2 WRITE half: high-similarity same-category row with NO
+        // explicit update signal (the C5 leg-3 shape: two live rows
+        // disagreeing, no tombstone) ⇒ `mark_contradiction(new, existing)`
+        // instead of silently adding a second live row. Deterministic
+        // contradiction DETECTION stays out (Z4's job); this only wires the
+        // ALREADY-DETECTED similarity signal to the ALREADY-EXISTING edge.
+        // Fail-open: without embeddings the scan is skipped (plain add).
+        if let Some(rival_id) = Self::find_contradiction_candidate(
+            graph,
+            &entry,
+            Self::UPDATE_SIMILARITY_THRESHOLD,
+            &|text| {
+                crate::embedding_backend::embed_passage_active(text)
+                    .ok()
+                    .map(|(vec, _)| vec)
+            },
+        ) {
+            let entry_id = entry.id.clone();
+            let id = graph.add_memory(entry);
+            graph.mark_contradiction(&id, &rival_id);
+            crate::logging::info(&format!(
+                "memory contradiction marked: {entry_id} vs {rival_id} (high similarity, no update signal)"
+            ));
             return id;
         }
         // C1: profile-affecting writes (Preference/Correction dock in the R5
@@ -921,6 +1021,122 @@ impl MemoryManager {
         best.map(|(id, _)| id)
     }
 
+    /// D8 §5.2 contradiction-candidate scan: the R2 shape MINUS the update
+    /// signal. Returns the best same-category active row with cosine >=
+    /// `threshold` where `detect_update` is FALSE (no explicit replacement
+    /// announced) AND both lexical gates hold — shared-anchor coverage ≥
+    /// `UPDATE_MIN_ANCHOR_COVERAGE` (same predicate scope) and bidirectional
+    /// novelty (a value was REPLACED, not merely restated): the "two live
+    /// rows disagreeing, no tombstone" shape. Exact dups never reach here
+    /// (handled above); already-contradicted pairs are skipped (no edge
+    /// spam); rows already superseded/invalidated are skipped (dead peers
+    /// resolve, they don't re-flag). Fail-open: `None` without embeddings.
+    /// Tests inject stub embeds, exactly like `find_update_candidate`.
+    pub(crate) fn find_contradiction_candidate(
+        graph: &MemoryGraph,
+        entry: &MemoryEntry,
+        threshold: f32,
+        embed: &dyn Fn(&str) -> Option<Vec<f32>>,
+    ) -> Option<String> {
+        let active_model = crate::embedding_backend::active_model_id();
+        let incoming_vec: Vec<f32> = match entry.embedding.as_deref() {
+            Some(stored) if entry.effective_embedding_model() == active_model => stored.to_vec(),
+            _ => embed(&entry.content)?,
+        };
+        let mut best: Option<(String, f32)> = None;
+        for candidate in graph.active_memories() {
+            if candidate.id == entry.id || candidate.category != entry.category {
+                continue;
+            }
+            if candidate.superseded_by.is_some() {
+                continue;
+            }
+            // Already flagged: never double-mark.
+            let already = graph.get_edges(&entry.id).iter().any(|e| {
+                e.target == candidate.id && e.kind == crate::memory_graph::EdgeKind::Contradicts
+            }) || graph.get_edges(&candidate.id).iter().any(|e| {
+                e.target == entry.id && e.kind == crate::memory_graph::EdgeKind::Contradicts
+            });
+            if already {
+                continue;
+            }
+            let candidate_vec: Vec<f32> = match candidate.embedding.as_deref() {
+                Some(stored) if candidate.effective_embedding_model() == active_model => {
+                    stored.to_vec()
+                }
+                _ => match embed(&candidate.content) {
+                    Some(vec) => vec,
+                    None => continue,
+                },
+            };
+            let similarity = crate::embedding::cosine_similarity(&incoming_vec, &candidate_vec);
+            if similarity < threshold {
+                continue;
+            }
+            // The update leg owns pairs WITH an explicit signal; this leg
+            // owns only the no-signal shape.
+            if Self::detect_update(&candidate.content, &entry.content) {
+                continue;
+            }
+            if !Self::contradiction_shape(&candidate.content, &entry.content) {
+                continue;
+            }
+            let replace = match &best {
+                Some((_, best_sim)) => similarity > *best_sim,
+                None => true,
+            };
+            if replace {
+                best = Some((candidate.id.clone(), similarity));
+            }
+        }
+        best.map(|(id, _)| id)
+    }
+
+    /// Lexical half of the contradiction shape (no model): the pair shares
+    /// the predicate (anchor coverage, same gate as `detect_update` gate
+    /// (b)), each side has content the other lacks (gate (c): a value was
+    /// REPLACED, not restated or extended), AND the replaced side carries a
+    /// VALUE token — a token shaped like a value rather than prose (contains
+    /// a digit, or is a hyphenated/version-like compound). Marker verbs are
+    /// NOT required — their absence is exactly what routes here instead of
+    /// the update leg. The value-token gate is the precision half: without
+    /// it, same-predicate restatements (three probe rows about one topic:
+    /// high anchor + prose novelty like `user`/`distilled`/`tool` + `alpha`)
+    /// false-flag as contradictions and withhold live rows from recall.
+    /// The C5 leg-3 pairs clear it (vpn-east-04/vpn-west-09, 7/30 days,
+    /// two/one approvals); the R10/twoscope probe rows do not. The H-006
+    /// guard pair stays distinct via the same-predicate anchor gate.
+    pub(crate) fn contradiction_shape(old_content: &str, new_content: &str) -> bool {
+        let old_tokens = Self::update_content_tokens(old_content);
+        let new_tokens = Self::update_content_tokens(new_content);
+        if old_tokens.is_empty() || new_tokens.is_empty() {
+            return false;
+        }
+        let old_unique: std::collections::HashSet<&str> =
+            old_tokens.iter().map(|tok| tok.as_str()).collect();
+        let new_unique: std::collections::HashSet<&str> =
+            new_tokens.iter().map(|tok| tok.as_str()).collect();
+        let shared = old_unique.intersection(&new_unique).count();
+        if (shared as f32) / (old_unique.len() as f32) < Self::UPDATE_MIN_ANCHOR_COVERAGE {
+            return false;
+        }
+        let old_minus_new: Vec<&&str> = old_unique.difference(&new_unique).collect();
+        let new_minus_old: Vec<&&str> = new_unique.difference(&old_unique).collect();
+        if old_minus_new.is_empty() || new_minus_old.is_empty() {
+            return false;
+        }
+        // Value-token precision gate: at least one REPLACED token (present
+        // on exactly one side) must be value-shaped — contains a digit
+        // (`04`/`09`, `7`/`30` days) or is a hyphenated/version-like
+        // compound (`vpn-east-04`). Pure-prose novelty (`user` vs `tool`,
+        // `alpha`) is a restatement, not a replaced value — no flag.
+        let is_value_token = |tok: &str| {
+            tok.chars().any(|c| c.is_ascii_digit()) || tok.contains('-') || tok.contains('.')
+        };
+        old_minus_new.iter().any(|tok| is_value_token(tok))
+            || new_minus_old.iter().any(|tok| is_value_token(tok))
+    }
+
     /// Insert or update a memory with a stable ID in the project graph.
     /// Preserves existing inbound/outbound graph relationships while refreshing
     /// content and tags.
@@ -978,6 +1194,11 @@ impl MemoryManager {
             existing.active = entry.active;
             existing.superseded_by = entry.superseded_by;
             existing.confidence = entry.confidence;
+            // D8 E1 freeze: upsert refreshes content/tags/state but NEVER
+            // reassigns tier or origin (`provenance`, `origin_channel`,
+            // `origin_session`, `origin_repo`) and never merges
+            // `corroborated_by` (elevation appends via `record_corroboration`
+            // only). A same-id rewrite cannot launder L1 into L3.
             if content_changed {
                 existing.set_embedding(None, None);
             }
@@ -1101,12 +1322,16 @@ impl MemoryManager {
     /// byte-identical output set `JCODE_MEMORY_RECALL_SCOPE=all` in their
     /// environment rather than this helper hard-coding `All`.
     pub fn prefilter_bench_entries(&self) -> Result<Vec<MemoryEntry>> {
+        // D8 E2: the live path this reproduces gates contradicted rows, so
+        // the helper does too (same barred set the parallel filter uses).
+        let barred =
+            self.contradicted_ids_scoped(crate::memory_types::default_recall_scope());
         Ok(crate::memory_jev::collect_scoped(
             self,
             crate::memory_types::default_recall_scope(),
         )?
         .into_iter()
-        .filter(|entry| entry.active)
+        .filter(|entry| entry.active && !barred.contains(&entry.id))
         .collect())
     }
 
@@ -2264,30 +2489,92 @@ impl MemoryManager {
         self.collect_memories_with_embeddings_scoped(crate::memory_types::default_recall_scope())
     }
 
+    /// D8 E2 helper: the ids in `graph` touching an unresolved contradiction
+    /// (see `is_contradicted` in memory-types). Recall sites holding a graph
+    /// filter with `recall_visible(e) && !barred.contains(&e.id)` — the
+    /// graph-free spelling of `recall_visible(e) && authority_visible(e,
+    /// graph)`. Pure scoring cores (`hybrid_prefilter_rank`,
+    /// `score_and_filter`, `get_relevant_keywords_scoped`) keep their
+    /// signatures (bench bins pass raw rows); every in-crate caller feeds
+    /// them through this filter first, so no shipped path serves a
+    /// contradicted row. `list_all` never calls this (auditability).
+    fn contradicted_ids(graph: &MemoryGraph) -> std::collections::HashSet<String> {
+        graph
+            .all_memories()
+            .filter(|entry| {
+                crate::memory_types::is_contradicted(entry, graph)
+            })
+            .map(|entry| entry.id.clone())
+            .collect()
+    }
+
+    /// D8 E2 helper: union of [`contradicted_ids`] over the graphs in
+    /// `scope` (fail-open: an unloadable graph contributes nothing — recall
+    /// degrades to the quarantine-only gate, never dies).
+    fn contradicted_ids_scoped(&self, scope: MemoryScope) -> std::collections::HashSet<String> {
+        let mut barred = std::collections::HashSet::new();
+        if scope.includes_project()
+            && let Ok(graph) = self.load_project_graph()
+        {
+            barred.extend(Self::contradicted_ids(&graph));
+        }
+        if scope.includes_global()
+            && let Ok(graph) = self.load_global_graph()
+        {
+            barred.extend(Self::contradicted_ids(&graph));
+        }
+        barred
+    }
+
+    /// D8 E2 helper: drop recall-barred rows (quarantined via
+    /// `recall_visible`, contradicted-unresolved via `barred`) from an
+    /// already-collected set before it enters a graph-free scoring core.
+    fn without_barred(
+        entries: Vec<MemoryEntry>,
+        barred: &std::collections::HashSet<String>,
+    ) -> Vec<MemoryEntry> {
+        entries
+            .into_iter()
+            .filter(|entry| recall_visible(entry) && !barred.contains(&entry.id))
+            .collect()
+    }
+
     fn collect_memories_with_embeddings_scoped(
         &self,
         scope: MemoryScope,
     ) -> Result<Vec<MemoryEntry>> {
+        // D8 E2: recall-only collector (feeds `score_and_filter` /
+        // `hybrid_fuse`, both graph-free). Quarantine + contradiction gate
+        // here so the pure cores inherit it without signature changes
+        // (bench bins keep calling the cores with raw rows).
+        let barred = self.contradicted_ids_scoped(scope);
         let mut entries: Vec<MemoryEntry> = Vec::new();
         if scope.includes_project()
             && let Ok(project) = self.load_project_graph()
         {
-            entries.extend(
+            // D8 E2: recall-only collection — quarantine + contradiction
+            // gate before the graph-free cores (keeps `score_and_filter` /
+            // `hybrid_fuse` signatures stable for bench bins).
+            entries.extend(Self::without_barred(
                 project
                     .active_memories()
                     .filter(|m| m.embedding.is_some())
-                    .cloned(),
-            );
+                    .cloned()
+                    .collect(),
+                &barred,
+            ));
         }
         if scope.includes_global()
             && let Ok(global) = self.load_global_graph()
         {
-            entries.extend(
+            entries.extend(Self::without_barred(
                 global
                     .active_memories()
                     .filter(|m| m.embedding.is_some())
-                    .cloned(),
-            );
+                    .cloned()
+                    .collect(),
+                &barred,
+            ));
         }
         Ok(entries)
     }
@@ -2323,6 +2610,27 @@ impl MemoryManager {
             entries.extend(self.synthetic_skill_entries());
         }
         Ok(entries)
+    }
+
+    // D8 test-only shims: `get_relevant_keywords_scoped` is private; the U2
+    // leg pins its contradiction gate through these without widening the
+    // public surface.
+    #[cfg(test)]
+    pub(crate) fn contradicted_ids_for_test(
+        manager: &MemoryManager,
+        scope: MemoryScope,
+    ) -> std::collections::HashSet<String> {
+        manager.contradicted_ids_scoped(scope)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_relevant_keywords_scoped_for_test(
+        entries: &[MemoryEntry],
+        query_text: &str,
+        limit: usize,
+        barred_ids: &std::collections::HashSet<String>,
+    ) -> Result<Vec<MemoryEntry>> {
+        Self::get_relevant_keywords_scoped(entries, query_text, limit, barred_ids)
     }
 
     fn score_and_filter(
@@ -2539,11 +2847,24 @@ impl MemoryManager {
     /// prompt). The renderer ignores R4's `recall_count` / `last_recalled_at`
     /// (record-only surfacing counters, never instruction content).
     pub fn get_profile_memories_scoped(&self, limit: usize, scope: MemoryScope) -> Option<String> {
+        // D8 E5: the always-on leg filters recall-invisible rows (quarantined
+        // ToolIngested — the agentmemory-#1057-class gap: the query path was
+        // gated while this path was not) AND contradicted-unresolved rows
+        // (either endpoint ⇒ L0, §5). `format_profile_prompt` re-checks
+        // `recall_visible` at the renderer (defense in depth for callers
+        // without graph access); contradiction needs the graphs, filtered
+        // here.
+        let barred = self.contradicted_ids_scoped(scope);
         let entries: Vec<MemoryEntry> = self
             .collect_memories_scoped(scope)
             .ok()?
             .into_iter()
-            .filter(|entry| entry.active && entry.superseded_by.is_none())
+            .filter(|entry| {
+                entry.active
+                    && entry.superseded_by.is_none()
+                    && recall_visible(entry)
+                    && !barred.contains(&entry.id)
+            })
             .collect();
         format_profile_prompt(&entries, limit)
     }
@@ -2559,11 +2880,17 @@ impl MemoryManager {
         // the fork case (hand-built or legacy rows where active stayed
         // true), not a behavior change for normal supersede chains.
         let collected = self.collect_memories_scoped(scope).ok()?;
-        let withheld = collected.iter().filter(|e| !recall_visible(e)).count();
+        // D8 E2: contradicted-unresolved rows join the withheld set (either
+        // endpoint ⇒ L0 — withheld from recall, still in `list_all`).
+        let barred = self.contradicted_ids_scoped(scope);
+        let withheld = collected
+            .iter()
+            .filter(|e| !recall_visible(e) || barred.contains(&e.id))
+            .count();
         let all_entries: Vec<_> = top_k_by_ord(
             collected
                 .into_iter()
-                .filter(recall_visible)
+                .filter(|entry| recall_visible(entry) && !barred.contains(&entry.id))
                 .filter(|entry| entry.superseded_by.is_none())
                 .map(|entry| {
                     let updated_at = entry.updated_at.timestamp_millis();
@@ -2643,8 +2970,11 @@ impl MemoryManager {
 
         let mut results = Vec::new();
         if let Ok(project) = self.load_project_graph() {
+            // D8 E2: `authority_visible` beside `recall_visible` — a live
+            // Contradicts edge touching the row withholds it (L0).
+            let barred = Self::contradicted_ids(&project);
             for memory in project.all_memories() {
-                if !recall_visible(memory) {
+                if !recall_visible(memory) || barred.contains(&memory.id) {
                     continue;
                 }
                 if memory_matches_search(memory, &query_lower) {
@@ -2656,7 +2986,11 @@ impl MemoryManager {
         // cross; agent-distilled and tool-ingested stay project-local.
         // Quarantine is enforced inside the tier predicate.
         if let Ok(global) = self.load_global_graph() {
+            let barred = Self::contradicted_ids(&global);
             for memory in global.all_memories() {
+                if barred.contains(&memory.id) {
+                    continue;
+                }
                 if !crate::memory_types::global_crosses_to_project(memory) {
                     continue;
                 }
@@ -2677,10 +3011,13 @@ impl MemoryManager {
 
         let mut results = Vec::new();
 
+        // D8 E2: contradicted-unresolved rows are L0 (withheld here, still
+        // in `list_all`). Computed once per call from the in-scope graphs.
+        let barred = self.contradicted_ids_scoped(scope);
         for memory in self.collect_memories_scoped(scope)? {
             // Tombstoned (inactive) memories are invisible to retrieval (R3);
             // quarantined tool-ingested rows likewise (R10).
-            if !recall_visible(&memory) {
+            if !recall_visible(&memory) || barred.contains(&memory.id) {
                 continue;
             }
             if memory_matches_search(&memory, &query_lower) {
@@ -2860,10 +3197,13 @@ impl MemoryManager {
         keywords: &[&str],
         limit: usize,
     ) -> Result<Vec<MemoryEntry>> {
+        let scope = crate::memory_types::default_recall_scope();
+        let barred = self.contradicted_ids_scoped(scope);
         Self::get_relevant_keywords_scoped(
-            &self.collect_memories_scoped(crate::memory_types::default_recall_scope())?,
+            &self.collect_memories_scoped(scope)?,
             &keywords.join(" "),
             limit,
+            &barred,
         )
     }
 
@@ -2885,6 +3225,7 @@ impl MemoryManager {
         entries: &[MemoryEntry],
         query_text: &str,
         limit: usize,
+        barred_ids: &std::collections::HashSet<String>,
     ) -> Result<Vec<MemoryEntry>> {
         if normalize_search_text(query_text).is_empty() {
             return Ok(Vec::new());
@@ -2893,10 +3234,14 @@ impl MemoryManager {
         // Fail-closed gate first: tombstoned (inactive) memories are
         // invisible to retrieval (R3); quarantined tool-ingested rows
         // likewise (R10). Mirrors `search_scoped` + the pre-fix fallback.
+        // D8 E2: contradicted-unresolved rows (L0) join the gate. The
+        // caller passes the barred set when it holds graphs; entries
+        // arriving pre-filtered (via `without_barred`) carry an empty set
+        // here — the gate is the same, evaluated once upstream.
         let visible: Vec<MemoryEntry> = entries
             .iter()
             .cloned()
-            .filter(recall_visible)
+            .filter(|entry| recall_visible(entry) && !barred_ids.contains(&entry.id))
             .collect();
         if visible.is_empty() {
             return Ok(Vec::new());
@@ -3074,6 +3419,11 @@ impl MemoryManager {
         // Two-scope recall: the auto-inject collector runs at the DEFAULT
         // scope (project unless opted into global), not All. Quarantine
         // stays enforced in the filter below in BOTH scopes.
+        // D8 E2: contradicted-unresolved ids for the same scope, computed
+        // once (the `collect_scoped` helper in memory_jev owns collection;
+        // the gate lives here beside `recall_visible`).
+        let barred_parallel =
+            self.contradicted_ids_scoped(crate::memory_types::default_recall_scope());
         let entries = match crate::memory_jev::collect_scoped(
             self,
             crate::memory_types::default_recall_scope(),
@@ -3094,7 +3444,13 @@ impl MemoryManager {
         let entries: Vec<_> = entries
             .into_iter()
             // R10: quarantined tool-ingested rows never reach the judge.
-            .filter(|entry| recall_visible(entry) && !is_memory_injected(session_id, &entry.id))
+            // D8 E2: contradicted-unresolved rows (L0) likewise — the
+            // auto-inject leg is a recall site like any other.
+            .filter(|entry| {
+                recall_visible(entry)
+                    && !is_memory_injected(session_id, &entry.id)
+                    && !barred_parallel.contains(&entry.id)
+            })
             .collect();
         // Upstream 72-cap `prefilter_for_jev` is the disengaged/fail-open
         // floor (kept verbatim for next-rebase merging): floor queries
@@ -3222,8 +3578,10 @@ impl MemoryManager {
                 });
                 // A-P1-4: raw query text straight to the BM25-ranked
                 // fallback (no whitespace pre-split — `bm25_rank`
-                // tokenizes internally).
-                Self::get_relevant_keywords_scoped(&fallback_entries, query, 5)
+                // tokenizes internally). D8 E2: the narrowed set was gated
+                // at collect; pass the same barred set (belt: the judge arm
+                // above consumed `entries`, this arm re-reads the clone).
+                Self::get_relevant_keywords_scoped(&fallback_entries, query, 5, &barred_parallel)
                     .unwrap_or_default()
             }
         };

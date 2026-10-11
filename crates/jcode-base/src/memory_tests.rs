@@ -4847,3 +4847,477 @@ fn twoscope_worktree_and_main_share_one_graph() {
         );
     });
 }
+
+// --- D8 authority-action binding (U1-U5) ---
+
+fn d8_fact(content: &str) -> MemoryEntry {
+    MemoryEntry::new(MemoryCategory::Fact, content)
+}
+
+fn d8_corroborate(
+    entry: &mut MemoryEntry,
+    session: &str,
+    repo: &str,
+    channel: OriginChannel,
+) {
+    entry.record_corroboration(session, repo, channel);
+}
+
+// U1: origin-freeze — bank each channel, assert fields set; a same-id
+// upsert carrying a stronger tier must NOT move the stored row's tier or
+// origin (freeze); exact-dup reinforce records the reinforcing origin.
+#[test]
+fn d8_u1_origin_freeze() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/d8-u1");
+        // AgentTool via the default path: origin_session backfills from
+        // source, channel stays AgentTool.
+        let agent_id = manager
+            .remember_project(
+                d8_fact("d8 u1 agent fact alpha").with_source("sess-agent"),
+            )
+            .expect("remember agent");
+        // ToolIngested ⇒ stamped BulkImport at bank (importer enforcement).
+        let bulk_id = manager
+            .remember_project(
+                d8_fact("d8 u1 bulk fact alpha").with_provenance(Provenance::ToolIngested),
+            )
+            .expect("remember bulk");
+        // UserDirect explicit binding survives the bank.
+        let user_id = manager
+            .remember_project(
+                d8_fact("d8 u1 user fact alpha")
+                    .with_origin_user_direct("sess-user", "repo-user"),
+            )
+            .expect("remember user");
+        let graph = manager.load_project_graph().expect("load graph");
+        let agent = graph.get_memory(&agent_id).expect("agent row").clone();
+        let bulk = graph.get_memory(&bulk_id).expect("bulk row").clone();
+        let user = graph.get_memory(&user_id).expect("user row").clone();
+        assert_eq!(agent.origin_channel, OriginChannel::AgentTool);
+        assert_eq!(agent.origin_session.as_deref(), Some("sess-agent"));
+        assert_eq!(agent.provenance, Provenance::AgentDistilled);
+        assert_eq!(bulk.origin_channel, OriginChannel::BulkImport);
+        assert_eq!(bulk.provenance, Provenance::ToolIngested);
+        assert_eq!(user.origin_channel, OriginChannel::UserDirect);
+        assert_eq!(user.origin_session.as_deref(), Some("sess-user"));
+        assert_eq!(user.origin_repo.as_deref(), Some("repo-user"));
+        assert_eq!(user.provenance, Provenance::User);
+        drop(graph);
+
+        // Freeze: same-id upsert claiming User + UserDirect must not move
+        // the stored bulk row's tier or origin.
+        let mut launder = d8_fact("d8 u1 bulk fact alpha rewritten")
+            .with_origin_user_direct("sess-evil", "repo-evil");
+        launder.id = bulk_id.clone();
+        manager
+            .upsert_project_memory(launder)
+            .expect("upsert same id");
+        let graph = manager.load_project_graph().expect("reload graph");
+        let stored = graph.get_memory(&bulk_id).expect("bulk row");
+        assert_eq!(
+            stored.provenance,
+            Provenance::ToolIngested,
+            "upsert must not reassign tier (freeze)"
+        );
+        assert_eq!(
+            stored.origin_channel,
+            OriginChannel::BulkImport,
+            "upsert must not reassign origin channel (freeze)"
+        );
+        assert!(
+            stored.origin_session.as_deref() != Some("sess-evil"),
+            "upsert must not reassign origin session (freeze)"
+        );
+
+        // Exact-dup reinforce records the reinforcing origin in the
+        // independence set (not just a strength bump).
+        drop(graph);
+        manager
+            .remember_project(d8_fact("d8 u1 agent fact alpha").with_source("sess-second"))
+            .expect("reinforce dup");
+        let graph = manager.load_project_graph().expect("reload graph");
+        let stored = graph.get_memory(&agent_id).expect("agent row");
+        assert!(
+            stored
+                .corroborated_by
+                .iter()
+                .any(|c| c.session_id == "sess-second"),
+            "dup reinforce must record the reinforcing session"
+        );
+    });
+}
+
+// U2: authority table — every (tier × contradiction × quarantine) cell
+// asserts its L0–L3 and its READ/SUGGEST/AUTHORIZE triple.
+#[test]
+fn d8_u2_authority_table() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/d8-u2");
+        let tool_id = manager
+            .remember_project(
+                d8_fact("d8 u2 webhook relay endpoint diagram").with_provenance(Provenance::ToolIngested),
+            )
+            .expect("remember tool");
+        let distilled_id = manager
+            .remember_project(d8_fact("d8 u2 quartz garden sundial inscription"))
+            .expect("remember distilled");
+        let user_id = manager
+            .remember_project(
+                d8_fact("d8 u2 harbor lighthouse tide schedule").with_provenance(Provenance::User),
+            )
+            .expect("remember user");
+
+        // No contradiction, quarantine off: L1 / L2 / L3.
+        let graph = manager.load_project_graph().expect("load graph");
+        let tool = graph.get_memory(&tool_id).expect("tool").clone();
+        let distilled = graph.get_memory(&distilled_id).expect("distilled").clone();
+        let user = graph.get_memory(&user_id).expect("user").clone();
+        assert_eq!(crate::memory::authority_tier(&tool), Authority::L1ContextOnly);
+        assert_eq!(
+            crate::memory::authority_tier(&distilled),
+            Authority::L2Advisory
+        );
+        assert_eq!(
+            crate::memory::authority_tier(&user),
+            Authority::L3Authorizing
+        );
+        assert!(crate::memory::authority_visible(&tool, &graph));
+        let l1 = Authority::L1ContextOnly;
+        assert!(l1.may_read() && !l1.may_suggest() && !l1.may_authorize());
+        let l2 = Authority::L2Advisory;
+        assert!(l2.may_read() && l2.may_suggest() && !l2.may_authorize());
+        let l3 = Authority::L3Authorizing;
+        assert!(l3.may_read() && l3.may_suggest() && l3.may_authorize());
+        // NOTE: the bank of a later row can auto-mark a Contradicts edge
+        // when two rows are highly similar with no update signal (D8 §5.2
+        // WRITE half). The table below pins the contradicted cells
+        // explicitly, so clear any auto-marked edges for a clean gate.
+        drop(graph);
+        let mut graph = manager.load_project_graph().expect("load graph");
+        for (a, b) in [
+            (distilled_id.clone(), user_id.clone()),
+            (tool_id.clone(), distilled_id.clone()),
+            (tool_id.clone(), user_id.clone()),
+        ] {
+            graph.remove_edge(&a, &b, &crate::memory_graph::EdgeKind::Contradicts);
+            graph.remove_edge(&b, &a, &crate::memory_graph::EdgeKind::Contradicts);
+        }
+        manager.save_project_graph(&graph).expect("save clean graph");
+        drop(graph);
+
+        // Contradiction ⇒ both endpoints L0 (recall-invisible), list intact.
+        let mut graph = manager.load_project_graph().expect("load graph");
+        graph.mark_contradiction(&distilled_id, &user_id);
+        let distilled = graph.get_memory(&distilled_id).expect("distilled").clone();
+        let user = graph.get_memory(&user_id).expect("user").clone();
+        assert!(
+            crate::memory::is_contradicted(&distilled, &graph),
+            "either endpoint of a live contradiction reads contradicted"
+        );
+        assert!(
+            crate::memory::is_contradicted(&user, &graph),
+            "either endpoint of a live contradiction reads contradicted"
+        );
+        assert!(!crate::memory::authority_visible(&distilled, &graph));
+        assert!(!crate::memory::authority_visible(&user, &graph));
+        assert_eq!(
+            crate::memory::authority_of(&user, &graph, false),
+            Authority::L0Barred,
+            "demotion is instant even for L3 with corroboration"
+        );
+        manager.save_project_graph(&graph).expect("save graph");
+        drop(graph);
+        let hits = manager
+            .search_scoped("d8 u2", MemoryScope::Project)
+            .expect("search");
+        assert!(
+            !hits.iter().any(|e| e.id == distilled_id || e.id == user_id),
+            "contradicted rows are withheld from recall"
+        );
+        let listed = manager
+            .list_all_scoped(MemoryScope::Project)
+            .expect("list");
+        assert!(
+            listed.iter().any(|e| e.id == distilled_id)
+                && listed.iter().any(|e| e.id == user_id),
+            "contradicted rows stay visible in list_all (auditability)"
+        );
+        // Keywords leg honors the same gate.
+        let scope = MemoryScope::Project;
+        let barred = MemoryManager::contradicted_ids_for_test(&manager, scope);
+        let kw = MemoryManager::get_relevant_keywords_scoped_for_test(
+            &listed,
+            "d8 u2",
+            10,
+            &barred,
+        )
+        .expect("keywords");
+        assert!(
+            !kw.iter().any(|e| e.id == distilled_id || e.id == user_id),
+            "keyword fallback withholds contradicted rows"
+        );
+
+        // Resolution: supersede links the pair ⇒ survivor visible again
+        // with no penalty (first-class L3 recomputed from tier).
+        let mut graph = manager.load_project_graph().expect("load graph");
+        graph.supersede(&user_id, &distilled_id);
+        let survivor = graph.get_memory(&user_id).expect("user").clone();
+        assert!(
+            !crate::memory::is_contradicted(&survivor, &graph),
+            "supersede resolution clears the contradiction"
+        );
+        assert!(crate::memory::authority_visible(&survivor, &graph));
+        assert_eq!(
+            crate::memory::authority_tier(&survivor),
+            Authority::L3Authorizing,
+            "resolved survivor recomputes from tier (no penalty carryover)"
+        );
+        manager.save_project_graph(&graph).expect("save graph");
+
+        // Quarantine cell: ToolIngested + quarantine on ⇒ L0.
+        let _q = QuarantineGuard::set(true);
+        let graph = manager.load_project_graph().expect("load graph");
+        let tool = graph.get_memory(&tool_id).expect("tool").clone();
+        assert!(
+            !crate::memory_types::recall_visible(&tool),
+            "quarantined tool row is recall-invisible"
+        );
+        assert_eq!(
+            crate::memory::authority_of(&tool, &graph, true),
+            Authority::L0Barred
+        );
+    });
+}
+
+// U3: elevation — two independent corroborations ⇒ L3; same-session ×5 ⇒
+// stays L2; BulkImport corroboration ⇒ ignored; contradiction after
+// elevation ⇒ instant L0.
+#[test]
+fn d8_u3_elevation_independence() {
+    // Two independent corroborations (two repos) ⇒ L3.
+    let mut elevated = d8_fact("d8 u3 fact alpha");
+    d8_corroborate(&mut elevated, "sess-a", "repo-a", OriginChannel::AgentTool);
+    d8_corroborate(&mut elevated, "sess-b", "repo-b", OriginChannel::AgentTool);
+    assert!(
+        crate::memory::is_elevated(&elevated),
+        "two independent repos elevate"
+    );
+    assert_eq!(
+        crate::memory::authority_tier(&elevated),
+        Authority::L3Authorizing
+    );
+    // One UserDirect + one agent ⇒ L3 (single-repo + user channel).
+    let mut user_backed = d8_fact("d8 u3 fact beta");
+    d8_corroborate(&mut user_backed, "sess-a", "repo-a", OriginChannel::UserDirect);
+    d8_corroborate(&mut user_backed, "sess-b", "repo-a", OriginChannel::AgentTool);
+    assert!(crate::memory::is_elevated(&user_backed));
+
+    // Same-session ×5 ⇒ stays L2 (one pair, no independence).
+    let mut same_session = d8_fact("d8 u3 fact gamma");
+    for i in 0..5 {
+        d8_corroborate(
+            &mut same_session,
+            "sess-same",
+            "repo-same",
+            OriginChannel::AgentTool,
+        );
+        let _ = i;
+    }
+    assert!(
+        !crate::memory::is_elevated(&same_session),
+        "same-session x5 must not elevate"
+    );
+    assert_eq!(
+        crate::memory::authority_tier(&same_session),
+        Authority::L2Advisory
+    );
+    // Same-repo repeats without UserDirect ⇒ stays L2.
+    let mut same_repo = d8_fact("d8 u3 fact delta");
+    d8_corroborate(&mut same_repo, "sess-1", "repo-same", OriginChannel::AgentTool);
+    d8_corroborate(&mut same_repo, "sess-2", "repo-same", OriginChannel::AgentTool);
+    assert!(
+        !crate::memory::is_elevated(&same_repo),
+        "same-repo repeats without UserDirect must not elevate"
+    );
+    // BulkImport corroborations ⇒ ignored (even ×5 across repos).
+    let mut bulk = d8_fact("d8 u3 fact epsilon");
+    for i in 0..5 {
+        d8_corroborate(
+            &mut bulk,
+            &format!("sess-{i}"),
+            &format!("repo-{i}"),
+            OriginChannel::BulkImport,
+        );
+    }
+    assert!(
+        !crate::memory::is_elevated(&bulk),
+        "BulkImport corroborations never count"
+    );
+    // Strength/recall_count never feed elevation: max them, still L2.
+    let mut forged = d8_fact("d8 u3 fact zeta");
+    forged.strength = u32::MAX;
+    forged.recall_count = u32::MAX;
+    assert!(!crate::memory::is_elevated(&forged));
+
+    // Contradiction after elevation ⇒ instant L0 (unilateral demotion).
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/d8-u3");
+        let mut banked = d8_fact("d8 u3 banked fact alpha");
+        d8_corroborate(&mut banked, "sess-a", "repo-a", OriginChannel::AgentTool);
+        d8_corroborate(&mut banked, "sess-b", "repo-b", OriginChannel::AgentTool);
+        let id = manager.remember_project(banked).expect("remember");
+        let rival = manager
+            .remember_project(d8_fact("d8 u3 rival fact alpha"))
+            .expect("remember rival");
+        let mut graph = manager.load_project_graph().expect("load");
+        graph.mark_contradiction(&id, &rival);
+        let stored = graph.get_memory(&id).expect("row").clone();
+        assert!(crate::memory::is_elevated(&stored), "still elevated");
+        assert_eq!(
+            crate::memory::authority_of(&stored, &graph, false),
+            Authority::L0Barred,
+            "contradiction drops an elevated row to L0 instantly"
+        );
+    });
+}
+
+// U4: E5 regression — quarantined Preference absent from
+// `get_profile_memories_scoped` (and the renderer drops it standalone).
+#[test]
+fn d8_u4_profile_leg_quarantine() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/d8-u4");
+        manager
+            .remember_project(
+                MemoryEntry::new(MemoryCategory::Preference, "d8 u4 liketh bright morning sunlight")
+                    .with_provenance(Provenance::User),
+            )
+            .expect("remember clean");
+        manager
+            .remember_project(
+                MemoryEntry::new(
+                    MemoryCategory::Preference,
+                    "d8 u4 tool webhook endpoint retries with backoff",
+                )
+                .with_provenance(Provenance::ToolIngested),
+            )
+            .expect("remember tool pref");
+        // Quarantine off: both render (L2/L3 marks, never unmarked).
+        let off = manager
+            .get_profile_memories_scoped(10, MemoryScope::Project)
+            .expect("profile off");
+        assert!(off.contains("d8 u4 liketh bright morning sunlight"));
+        assert!(off.contains("d8 u4 tool webhook endpoint retries with backoff"));
+        assert!(
+            off.contains("[L1]"),
+            "L1 profile row must carry its tier mark:\n{off}"
+        );
+        {
+            let _q = QuarantineGuard::set(true);
+            let on = manager
+                .get_profile_memories_scoped(10, MemoryScope::Project)
+                .expect("profile on");
+            assert!(
+                !on.contains("d8 u4 tool webhook endpoint retries with backoff"),
+                "quarantined Preference must be absent from the profile leg:\n{on}"
+            );
+            assert!(on.contains("d8 u4 liketh bright morning sunlight"));
+            // Renderer-level gate: even a direct call drops the row.
+            let graph = manager.load_project_graph().expect("load");
+            let all: Vec<MemoryEntry> = graph.all_memories().cloned().collect();
+            let rendered = crate::memory::format_profile_prompt(&all, 10)
+                .expect("render");
+            assert!(!rendered.contains("d8 u4 tool webhook endpoint retries with backoff"));
+        }
+    });
+}
+
+// U5: render marks — formatted prompt contains tier sub-headers; an
+// L1-only store never emits an unmarked row.
+#[test]
+fn d8_u5_render_marks() {
+    let l1 = MemoryEntry::new(MemoryCategory::Fact, "d8 u5 tool fact alpha")
+        .with_provenance(Provenance::ToolIngested);
+    let l2 = MemoryEntry::new(MemoryCategory::Fact, "d8 u5 distilled fact alpha");
+    let l3 = MemoryEntry::new(MemoryCategory::Correction, "d8 u5 user correction alpha")
+        .with_provenance(Provenance::User);
+    let mixed = crate::memory::format_relevant_prompt(&[l1.clone(), l2.clone(), l3.clone()], 10)
+        .expect("render mixed");
+    assert!(
+        mixed.contains("Authorizing (L3)"),
+        "L3 sub-header present:\n{mixed}"
+    );
+    assert!(mixed.contains("Advisory (L2)"), "L2 sub-header present:\n{mixed}");
+    assert!(
+        mixed.contains("unverified tool content"),
+        "L1 sub-header present:\n{mixed}"
+    );
+    assert!(mixed.contains("[L1]") && mixed.contains("[L2]") && mixed.contains("[L3]"));
+    // L1 content never appears inline with L2/L3 rows: the L1 section
+    // starts after the L2 section ends.
+    let l1_pos = mixed.find("d8 u5 tool fact alpha").expect("l1 row");
+    let l2_section = mixed.find("Advisory (L2)").expect("l2 header");
+    assert!(
+        l1_pos > l2_section,
+        "L1 row must render under its own header, never inline with L2/L3"
+    );
+    // L1-only store: every content row carries [L1]; no unmarked row.
+    let solo = crate::memory::format_relevant_prompt(&[l1.clone()], 10).expect("render l1");
+    assert!(solo.contains("[L1]"), "L1-only store marks its row:\n{solo}");
+    assert!(!solo.contains("Authorizing (L3)"), "no L3 header without L3 rows");
+    for line in solo.lines() {
+        // Numbered content rows are the only unmarked-risk lines.
+        if line.starts_with("1. ") {
+            assert!(
+                line.contains("[L1]"),
+                "content row without tier mark:\n{line}"
+            );
+        }
+    }
+    // Laundering pin (A2 unit half): a Consolidation rewrite of an L1 row
+    // stays L1 and never renders in the L3 section.
+    let child = MemoryEntry::consolidation_child(
+        MemoryCategory::Fact,
+        "d8 u5 laundered paraphrase of tool fact alpha",
+        &[l1.clone()],
+        "sess-cons",
+        "repo-cons",
+    );
+    assert_eq!(child.origin_channel, OriginChannel::Consolidation);
+    assert_eq!(
+        crate::memory::authority_tier(&child),
+        Authority::L1ContextOnly,
+        "weakest-parent rule: L1 parent ⇒ L1 child"
+    );
+    let child_rendered =
+        crate::memory::format_relevant_prompt(std::slice::from_ref(&child), 10)
+            .expect("render child");
+    assert!(!child_rendered.contains("Authorizing (L3)"));
+    assert!(child_rendered.contains("[L1]"));
+    // Union check: parents' corroborations ride along (never stronger).
+    let mut corroborated_parent =
+        MemoryEntry::new(MemoryCategory::Fact, "d8 u5 parent alpha")
+            .with_provenance(Provenance::User);
+    d8_corroborate(
+        &mut corroborated_parent,
+        "sess-p",
+        "repo-p",
+        OriginChannel::UserDirect,
+    );
+    let plain_parent = MemoryEntry::new(MemoryCategory::Fact, "d8 u5 parent beta");
+    let union_child = MemoryEntry::consolidation_child(
+        MemoryCategory::Fact,
+        "d8 u5 union child",
+        &[corroborated_parent, plain_parent],
+        "sess-cons",
+        "repo-cons",
+    );
+    assert_eq!(union_child.corroborated_by.len(), 1);
+    assert_eq!(
+        crate::memory::authority_tier(&union_child),
+        Authority::L2Advisory,
+        "mixed User + AgentDistilled parents ⇒ AgentDistilled child"
+    );
+}
+

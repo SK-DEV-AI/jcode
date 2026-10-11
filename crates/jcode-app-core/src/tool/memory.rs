@@ -2,7 +2,9 @@
 //! Memory tool for storing and recalling information across sessions
 
 use super::{Tool, ToolContext, ToolOutput};
-use crate::memory::{MemoryCategory, MemoryEntry, MemoryManager, MemoryScope};
+use crate::memory::{
+    MemoryCategory, MemoryEntry, MemoryManager, MemoryScope, authority_tier,
+};
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -167,7 +169,17 @@ impl Tool for MemoryTool {
                     detail: truncate_for_widget(&content, 40),
                 });
                 let mut entry =
-                    MemoryEntry::new(category.clone(), &content).with_source(ctx.session_id);
+                    MemoryEntry::new(category.clone(), &content).with_source(session_id.clone());
+                // D8 E1: memory-tool remember banks AgentDistilled +
+                // AgentTool with the calling session + repo (write-time
+                // origin binding; frozen after — see `stamp_origin`).
+                let bank_repo = ctx
+                    .working_dir
+                    .as_deref()
+                    .map(crate::memory_types::find_repo_root)
+                    .map(|root| crate::memory_types::repo_identity(&root))
+                    .unwrap_or_default();
+                entry = entry.with_origin_agent_tool(session_id.clone(), bank_repo);
                 if let Some(tags) = input.tags {
                     entry = entry.with_tags(tags);
                 }
@@ -310,12 +322,16 @@ impl Tool for MemoryTool {
                                 } else {
                                     format!(" [{}]", entry.tags.join(", "))
                                 };
+                                // D8 E3: inline tier mark on every recalled
+                                // row (the string-level E4 hook keys off
+                                // `[L1]`/`[L2]`/`[L3]` + `id:`).
                                 out.push_str(&format!(
-                                    "- [{}] {}{}\n  id: {} (relevance: {:.0}%)\n\n",
+                                    "- [{}] {}{}\n  id: {} [{}] (relevance: {:.0}%)\n\n",
                                     entry.category,
                                     entry.content,
                                     tags_str,
                                     entry.id,
+                                    authority_tier(&entry).mark(),
                                     score * 100.0
                                 ));
                             }
@@ -351,9 +367,14 @@ impl Tool for MemoryTool {
                 } else {
                     let mut out = format!("Found {} memories:\n\n", results.len());
                     for e in results {
+                        // D8 E3: tier mark (recall output — `search_scoped`
+                        // already gates L0; the mark pins the action class).
                         out.push_str(&format!(
-                            "- [{}] {}\n  id: {}\n\n",
-                            e.category, e.content, e.id
+                            "- [{}] {}\n  id: {} [{}]\n\n",
+                            e.category,
+                            e.content,
+                            e.id,
+                            authority_tier(&e).mark()
                         ));
                     }
                     Ok(ToolOutput::new(out))
@@ -378,9 +399,15 @@ impl Tool for MemoryTool {
                 } else {
                     let mut out = format!("Memories ({}):\n\n", all.len());
                     for e in all {
+                        // D8 E3: tier mark on the audit surface too —
+                        // `list_all` shows L0 rows (auditability); the mark
+                        // keeps their action class visible.
                         out.push_str(&format!(
-                            "- [{}] {}\n  id: {}\n\n",
-                            e.category, e.content, e.id
+                            "- [{}] {}\n  id: {} [{}]\n\n",
+                            e.category,
+                            e.content,
+                            e.id,
+                            authority_tier(&e).mark()
                         ));
                     }
                     Ok(ToolOutput::new(out))
@@ -753,6 +780,65 @@ mod tests {
     /// Issue #491 regression: project-scoped remember followed by list must
     /// round-trip through the real (non-test-mode) manager when the tool
     /// context carries a working dir.
+    #[tokio::test]
+    async fn d8_remember_binds_agent_tool_origin_and_recall_marks_tiers() {
+        let _guard = crate::storage::lock_test_env();
+        let home = tempfile::tempdir().expect("home");
+        let _env = OfflineEnv::new(home.path());
+        let project = tempfile::tempdir().expect("project");
+        let tool = MemoryTool::new();
+        let ctx = || test_ctx(Some(project.path().to_path_buf()));
+        // remember banks AgentDistilled + AgentTool with session + repo.
+        let out = tool
+            .execute(
+                json!({"action":"remember", "content":"d8 tool origin probe alpha", "scope":"project"}),
+                ctx(),
+            )
+            .await
+            .unwrap();
+        let id = out
+            .output
+            .rsplit_once("[id: ")
+            .map(|(_, tail)| tail.trim_end_matches(']').to_string())
+            .expect("remember returns id");
+        let manager = MemoryManager::new().with_project_dir(project.path());
+        let graph = manager.load_project_graph().expect("load graph");
+        let stored = graph.get_memory(&id).expect("stored row").clone();
+        assert_eq!(stored.provenance, crate::memory::Provenance::AgentDistilled);
+        assert_eq!(
+            stored.origin_channel,
+            crate::memory::OriginChannel::AgentTool
+        );
+        assert_eq!(stored.origin_session.as_deref(), Some("test-session"));
+        assert!(
+            stored.origin_repo.as_deref().is_some_and(|r| !r.is_empty()),
+            "origin repo must be stamped"
+        );
+        drop(graph);
+        // Recall surfaces carry the E3 tier mark (L2 for AgentDistilled).
+        let search = tool
+            .execute(
+                json!({"action":"search", "query":"d8 tool origin probe", "scope":"project"}),
+                ctx(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            search.output.contains("[L2]"),
+            "search rows must carry tier marks: {}",
+            search.output
+        );
+        let list = tool
+            .execute(json!({"action":"list", "scope":"project"}), ctx())
+            .await
+            .unwrap();
+        assert!(
+            list.output.contains("[L2]"),
+            "list rows must carry tier marks: {}",
+            list.output
+        );
+    }
+
     #[tokio::test]
     async fn remember_attaches_citation_for_exact_span() {
         let _guard = crate::storage::lock_test_env();
