@@ -123,6 +123,27 @@ struct LegacyNoteEntry {
 
 pub type MemoryEventSink = Arc<dyn Fn(crate::protocol::ServerEvent) + Send + Sync>;
 
+/// B-P1-2: re-entrancy tripwire for the graph lock. Set for the duration of
+/// an `update_graph_file` hold on THIS thread; `update_graph_file` entry
+/// `debug_assert!`s it clear so a nested locked call fails loudly in tests
+/// (zero-cost in release) instead of self-deadlocking on the blocking
+/// `LOCK_EX`. Cleared by [`GraphHoldFlagGuard`] on scope exit — including
+/// early returns, `?`, AND panics (Drop runs on unwind), so a poisoned hold
+/// can never pin the flag and wedge later unrelated writes on this thread.
+thread_local! {
+    static GRAPH_LOCK_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// RAII clearer for [`GRAPH_LOCK_HELD`]: constructed after the flag is set
+/// in `update_graph_file`, clears it when the hold scope exits by any path.
+struct GraphHoldFlagGuard;
+
+impl Drop for GraphHoldFlagGuard {
+    fn drop(&mut self) {
+        GRAPH_LOCK_HELD.with(|held| held.set(false));
+    }
+}
+
 /// Optional text-generating extraction is independent of Jev recall.
 pub fn memory_sidecar_enabled() -> bool {
     crate::config::config().agents.memory_sidecar_enabled
@@ -396,7 +417,18 @@ impl MemoryManager {
     /// scan reads the stored vector and `find_similar_hybrid` can retrieve the
     /// row later. Fail-open: without a usable backend the entry is added
     /// exactly as before (no vector, keyword-only).
-    pub fn remember_project(&self, entry: MemoryEntry) -> Result<String> {
+    ///
+    /// B-P1-1: the write-path embed runs BEFORE the lock is acquired (the
+    /// `update_*` call below is the lock hold). Model inference inside a
+    /// blocking `LOCK_EX` hold wedges every concurrent writer for the
+    /// inference duration (bounded 60s/row on the OpenAI backend, unbounded
+    /// on a hung local ONNX call), so inference must never run in the hold.
+    /// The closure body below is lock-safe: `remember_in_graph` embeds
+    /// nothing itself (it reads the pre-computed vector) and the R2 scan
+    /// closure only embeds transient scan candidates when the incoming
+    /// entry arrived without a vector (backend down at pre-compute time).
+    pub fn remember_project(&self, mut entry: MemoryEntry) -> Result<String> {
+        entry.ensure_embedding();
         let mut id = String::new();
         self.update_project_graph(|graph| {
             id = Self::remember_in_graph(graph, entry.clone());
@@ -405,7 +437,8 @@ impl MemoryManager {
         Ok(id)
     }
 
-    pub fn remember_global(&self, entry: MemoryEntry) -> Result<String> {
+    pub fn remember_global(&self, mut entry: MemoryEntry) -> Result<String> {
+        entry.ensure_embedding();
         let mut id = String::new();
         self.update_global_graph(|graph| {
             id = Self::remember_in_graph(graph, entry.clone());
@@ -429,9 +462,13 @@ impl MemoryManager {
             }
             return id;
         }
-        // Write-path embedding (restored): persist the incoming entry's vector
-        // so hybrid retrieval can see this row later. Fail-open: without a
-        // usable backend this is a no-op and the entry stays keyword-only.
+        // Write-path embedding (restored): the incoming entry's vector was
+        // pre-computed by `remember_project`/`remember_global` BEFORE the
+        // lock hold (B-P1-1: no model inference runs inside the blocking
+        // `LOCK_EX` hold). The `ensure_embedding` below is a no-op whenever
+        // pre-compute succeeded — it only fires when the entry arrived
+        // without a vector (backend down at pre-compute time), preserving
+        // the fail-open keyword-only path.
         // The R2 scan below is unchanged: candidate vectors stay transient and
         // are never persisted.
         entry.ensure_embedding();
@@ -2154,62 +2191,104 @@ impl MemoryManager {
         scored.into_iter().take(keep).collect()
     }
 
-    /// Ensure all memories have embeddings (backfill for existing memories)
+    /// Backfill missing embeddings scope by scope. B-P1-1: model inference
+    /// runs OUTSIDE the lock hold — each batch embeds its rows first (no
+    /// lock held), then takes ONE short hold to persist exactly that batch.
+    /// A hung backend therefore wedges only the backfill itself, never
+    /// concurrent writers; per-batch holds stay proportional to write I/O,
+    /// not to inference latency. Counts stay exact: every row resolves to
+    /// exactly one of generated / failed / lock-skipped, and a failed lock
+    /// acquire on a batch leaves that batch's rows for the next run.
     pub fn backfill_embeddings(&self) -> Result<(usize, usize)> {
-        let mut generated = 0;
-        let mut failed = 0;
+        // Best-effort per scope (unchanged): a project-side error must not
+        // abort the global half — swallow the scope result and keep counts
+        // already accumulated.
+        let (gen_p, fail_p) = self.backfill_scope_embeddings(true).unwrap_or((0, 0));
+        let (gen_g, fail_g) = self.backfill_scope_embeddings(false).unwrap_or((0, 0));
+        Ok((gen_p + gen_g, fail_p + fail_g))
+    }
 
-        // Process project memories
-        {
-            let mut generated_local = 0;
-            let mut failed_local = 0;
-            // Best-effort under lock: the update API locks, so `?` on a
-            // lock error must not abort the global half — swallow the
-            // lock result and keep counts already accumulated.
-            let locked = self.update_project_graph(|graph| {
+    /// Rows embedded per lock hold in [`Self::backfill_embeddings`]. Small
+    /// enough that the persist hold is write-I/O only (no inference inside),
+    /// large enough that an 1180-row corpus backfills in ~24 holds.
+    const BACKFILL_BATCH_ROWS: usize = 50;
+
+    /// Backfill one scope (`true` = project, `false` = global). Collect the
+    /// ids missing vectors under a read (no mutation, so the hold is short
+    /// and inference-free), embed them with no lock held, then persist each
+    /// batch under its own single hold.
+    fn backfill_scope_embeddings(&self, project: bool) -> Result<(usize, usize)> {
+        let load = |mgr: &Self| -> Result<MemoryGraph> {
+            if project {
+                mgr.load_project_graph()
+            } else {
+                mgr.load_global_graph()
+            }
+        };
+        let update =
+            |mgr: &Self, mutate: &mut dyn FnMut(&mut MemoryGraph) -> Result<bool>| -> Result<()> {
+                if project {
+                    mgr.update_project_graph(mutate)
+                } else {
+                    mgr.update_global_graph(mutate)
+                }
+            };
+        let mut generated = 0usize;
+        let mut failed = 0usize;
+        loop {
+            // Read-only probe: which rows still lack vectors. No mutation,
+            // so even though this takes the lock, the hold is a pure read —
+            // never inference, never a write.
+            let missing: Vec<(String, String)> = load(self)?
+                .all_memories()
+                .filter(|entry| entry.embedding.is_none())
+                .map(|entry| (entry.id.clone(), entry.content.clone()))
+                .collect();
+            if missing.is_empty() {
+                break;
+            }
+            let batch: Vec<(String, String)> = missing
+                .into_iter()
+                .take(Self::BACKFILL_BATCH_ROWS)
+                .collect();
+            // Inference with NO lock held: a hung backend stalls only this
+            // backfill loop, never concurrent historian/recall writers.
+            let mut embedded: Vec<(String, Vec<f32>, String)> = Vec::with_capacity(batch.len());
+            for (id, content) in batch {
+                match crate::embedding_backend::embed_passage_active(&content) {
+                    Ok((vec, model)) => embedded.push((id, vec, model)),
+                    Err(err) => {
+                        crate::logging::info(&format!("Failed to generate embedding: {err}"));
+                        failed += 1;
+                    }
+                }
+            }
+            // Single persist hold for exactly this batch: re-read fresh
+            // under the hold (concurrent writers' rows survive) and apply
+            // only rows still missing vectors (a concurrent remember may
+            // have embedded one first — first writer wins, no clobber).
+            let batch_ids: Vec<String> = embedded.iter().map(|(id, _, _)| id.clone()).collect();
+            let wrote = update(self, &mut |graph| {
                 let mut changed = false;
-                for entry in graph.memories.values_mut() {
-                    if entry.embedding.is_none() {
-                        if entry.ensure_embedding() {
-                            generated_local += 1;
-                            changed = true;
-                        } else {
-                            failed_local += 1;
-                        }
+                for (id, vec, model) in &embedded {
+                    if let Some(stored) = graph.memories.get_mut(id)
+                        && stored.embedding.is_none()
+                    {
+                        stored.set_embedding(Some(vec.clone()), Some(model.clone()));
+                        generated += 1;
+                        changed = true;
                     }
                 }
                 Ok(changed)
             });
-            if locked.is_ok() {
-                generated += generated_local;
-                failed += failed_local;
+            if wrote.is_err() {
+                // Lock acquire failed: the embedded batch is dropped (rows
+                // stay vector-less) and resolves as failed, keeping the
+                // (generated, failed) counts exact for this run. A retry
+                // resumes — `embedding.is_none()` still matches these rows.
+                failed += batch_ids.len();
             }
         }
-
-        // Process global memories
-        {
-            let mut generated_local = 0;
-            let mut failed_local = 0;
-            let locked = self.update_global_graph(|graph| {
-                let mut changed = false;
-                for entry in graph.memories.values_mut() {
-                    if entry.embedding.is_none() {
-                        if entry.ensure_embedding() {
-                            generated_local += 1;
-                            changed = true;
-                        } else {
-                            failed_local += 1;
-                        }
-                    }
-                }
-                Ok(changed)
-            });
-            if locked.is_ok() {
-                generated += generated_local;
-                failed += failed_local;
-            }
-        }
-
         Ok((generated, failed))
     }
 
@@ -2233,12 +2312,19 @@ impl MemoryManager {
         // A-P1-1: R10 recall filter — quarantined tool-ingested rows never
         // render on the `recent` recall mode (default when no query). Same
         // filter as `search_scoped`; count first so the omission is loud.
+        // A-P1-2: superseded rows (`superseded_by.is_some()`) are excluded
+        // too — a forked chain's stale fork must not render raw next to its
+        // replacement. Superseded rows are inactive by construction
+        // (`graph.supersede` sets `active=false`), so this is defense for
+        // the fork case (hand-built or legacy rows where active stayed
+        // true), not a behavior change for normal supersede chains.
         let collected = self.collect_memories_scoped(scope).ok()?;
         let withheld = collected.iter().filter(|e| !recall_visible(e)).count();
         let all_entries: Vec<_> = top_k_by_ord(
             collected
                 .into_iter()
                 .filter(recall_visible)
+                .filter(|entry| entry.superseded_by.is_none())
                 .map(|entry| {
                     let updated_at = entry.updated_at.timestamp_millis();
                     (entry, updated_at)
@@ -2464,6 +2550,10 @@ impl MemoryManager {
     }
 
     /// Local keyword lookup, available without a remote decision provider.
+    /// Takes the RAW query text (A-P1-4: `bm25_rank` tokenizes internally;
+    /// pre-split keywords would re-impose the whitespace boundary). The
+    /// `keywords` slice is joined, so both single- and multi-word callers
+    /// flow through the same ranked path as the Jev-down fallback.
     pub fn get_relevant_keywords(
         &self,
         keywords: &[&str],
@@ -2471,55 +2561,53 @@ impl MemoryManager {
     ) -> Result<Vec<MemoryEntry>> {
         Self::get_relevant_keywords_scoped(
             &self.collect_memories_scoped(MemoryScope::All)?,
-            keywords,
+            &keywords.join(" "),
             limit,
         )
     }
 
     /// Keyword fallback over an already-collected set (R1/B6: the no-brain
     /// path for Jev failure — ranks the narrowed prefilter set, never
-    /// re-collects). Same matching + recency order as the store-wide path.
+    /// re-collects). A-P1-4: candidates are scored with the shipped
+    /// `bm25_rank` (same tokenizer + tag boost + bigram as the dense-leg
+    /// companion) instead of unranked `any()`-substring + recency order.
+    /// The quarantine/tombstone gate stays FIRST (fail-closed before
+    /// scoring). Contract otherwise UNCHANGED: queries with no lexical
+    /// overlap serve empty (match-or-empty, exactly as before — the old
+    /// substring filter also excluded zero-overlap rows). Callers pass the
+    /// RAW query text (not pre-split keywords): `bm25_rank` tokenizes
+    /// internally, and pre-splitting would re-impose the whitespace
+    /// boundary this fix removes. The P-fb1 forced-fallback bench arm
+    /// (still QUEUED) measures this path before any claim about its
+    /// quality on never-measured queries (CJK, compounds).
     fn get_relevant_keywords_scoped(
         entries: &[MemoryEntry],
-        keywords: &[&str],
+        query_text: &str,
         limit: usize,
     ) -> Result<Vec<MemoryEntry>> {
-        let normalized_keywords: Vec<String> = keywords
-            .iter()
-            .map(|keyword| normalize_search_text(keyword))
-            .filter(|keyword| !keyword.is_empty())
-            .collect();
-        if normalized_keywords.is_empty() {
+        if normalize_search_text(query_text).is_empty() {
             return Ok(Vec::new());
         }
 
-        let matches: Vec<_> = top_k_by_ord(
-            entries
-                .iter()
-                .cloned()
-                // Tombstoned (inactive) memories are invisible to retrieval
-                // (R3); quarantined tool-ingested rows likewise (R10).
-                .filter(|entry| recall_visible(entry))
-                .filter(|entry| {
-                    // C7-1: match the same searchable text as the main rank
-                    // (content + tags), not content-only — a tag-dense row
-                    // must survive the no-brain path too.
-                    let haystack = entry.searchable_text();
-                    normalized_keywords
-                        .iter()
-                        .any(|kw| haystack.contains(kw.as_str()))
-                })
-                .map(|entry| {
-                    let updated_at = entry.updated_at.timestamp_millis();
-                    (entry, updated_at)
-                }),
-            limit,
-        )
-        .into_iter()
-        .map(|(entry, _)| entry)
-        .collect();
+        // Fail-closed gate first: tombstoned (inactive) memories are
+        // invisible to retrieval (R3); quarantined tool-ingested rows
+        // likewise (R10). Mirrors `search_scoped` + the pre-fix fallback.
+        let visible: Vec<MemoryEntry> = entries
+            .iter()
+            .cloned()
+            .filter(recall_visible)
+            .collect();
+        if visible.is_empty() {
+            return Ok(Vec::new());
+        }
 
-        Ok(matches)
+        // Ranked arm: BM25 over the visible set (content + tags, the same
+        // `searchable_text` basis the C7-1 gate pins). Zero overlap serves
+        // empty — the pre-fix match-or-empty contract, unchanged.
+        Ok(bm25_rank(&visible, query_text, limit)
+            .into_iter()
+            .map(|(idx, _)| visible[idx].clone())
+            .collect())
     }
 
     /// R4 recall-count reinforcement: strengthen the judge-verified
@@ -2528,6 +2616,16 @@ impl MemoryManager {
     /// bench paths. Record-only: no ranking consumer reads these fields
     /// yet. Fail-open: persistence errors are swallowed (recall degrades
     /// to unrecorded, never dies).
+    ///
+    /// A-P1-6: probe-then-write SINGLE scope. Ids live in exactly one scope
+    /// (project XOR global — `remember_*` writes one graph), so the old
+    /// shape's two locked holds per turn always paid one wasted full
+    /// re-read + rewrite (write amplification 2x on the hot path, plus
+    /// mtime churn on the untouched scope). The probe below reads both
+    /// graphs with NO lock (`load_*_graph`: cache consult, else a plain
+    /// unlocked file read — the flock lives only in `update_graph_file`),
+    /// partitions the kept ids by resident scope, and takes ONE mutate
+    /// hold per scope that actually contains kept ids.
     fn strengthen_kept_set(&self, kept: &mut [MemoryEntry]) {
         if kept.is_empty() {
             return;
@@ -2536,29 +2634,61 @@ impl MemoryManager {
             entry.mark_recalled();
         }
         let ids: Vec<String> = kept.iter().map(|entry| entry.id.clone()).collect();
-        // Project graph write-back (best-effort, locked: the fresh re-read
-        // under the hold means a concurrent writer's rows survive).
-        let _ = self.update_project_graph(|graph| {
-            let mut touched = false;
-            for id in &ids {
-                if let Some(stored) = graph.memories.get_mut(id) {
-                    stored.mark_recalled();
-                    touched = true;
+        // Probe (unlocked reads): which kept ids live in which scope.
+        // A miss in both scopes (forgotten between select and strengthen)
+        // is dropped silently — same as the old per-scope miss, minus the
+        // wasted hold.
+        let project_contains = |id: &str| {
+            self.load_project_graph()
+                .map(|graph| graph.memories.contains_key(id))
+                .unwrap_or(false)
+        };
+        let global_contains = |id: &str| {
+            self.load_global_graph()
+                .map(|graph| graph.memories.contains_key(id))
+                .unwrap_or(false)
+        };
+        let project_ids: Vec<&String> = ids
+            .iter()
+            .filter(|id| project_contains(id.as_str()))
+            .collect();
+        let global_ids: Vec<&String> = if project_ids.len() == ids.len() {
+            // All kept ids resolved to project: skip the global probe
+            // reads entirely (common case — project-scoped recall).
+            Vec::new()
+        } else {
+            ids.iter()
+                .filter(|id| global_contains(id.as_str()))
+                .collect()
+        };
+        // Single write hold per resident scope (best-effort, locked: the
+        // fresh re-read under the hold means a concurrent writer's rows
+        // survive). Scopes with no kept ids take NO hold and NO write —
+        // the untouched scope's mtime never churns.
+        if !project_ids.is_empty() {
+            let _ = self.update_project_graph(|graph| {
+                let mut touched = false;
+                for id in &project_ids {
+                    if let Some(stored) = graph.memories.get_mut(id.as_str()) {
+                        stored.mark_recalled();
+                        touched = true;
+                    }
                 }
-            }
-            Ok(touched)
-        });
-        // Global graph write-back (best-effort; ids live in one scope).
-        let _ = self.update_global_graph(|graph| {
-            let mut touched = false;
-            for id in &ids {
-                if let Some(stored) = graph.memories.get_mut(id) {
-                    stored.mark_recalled();
-                    touched = true;
+                Ok(touched)
+            });
+        }
+        if !global_ids.is_empty() {
+            let _ = self.update_global_graph(|graph| {
+                let mut touched = false;
+                for id in &global_ids {
+                    if let Some(stored) = graph.memories.get_mut(id.as_str()) {
+                        stored.mark_recalled();
+                        touched = true;
+                    }
                 }
-            }
-            Ok(touched)
-        });
+                Ok(touched)
+            });
+        }
     }
 
     // === Async Memory Checking ===
@@ -2783,8 +2913,10 @@ impl MemoryManager {
                         latency_ms: started.elapsed().as_millis() as u64,
                     });
                 });
-                let keywords: Vec<&str> = query.split_whitespace().collect();
-                Self::get_relevant_keywords_scoped(&fallback_entries, &keywords, 5)
+                // A-P1-4: raw query text straight to the BM25-ranked
+                // fallback (no whitespace pre-split — `bm25_rank`
+                // tokenizes internally).
+                Self::get_relevant_keywords_scoped(&fallback_entries, query, 5)
                     .unwrap_or_default()
             }
         };
@@ -2934,13 +3066,31 @@ impl MemoryManager {
     /// Never nest: `mutate` must not call back into `update_*_graph` (a
     /// second fd would self-deadlock on the blocking LOCK_EX). No current
     /// caller does — mutation closures only touch the in-memory graph plus
-    /// memory/log side channels, never the graph file.
+    /// memory/log side channels, never the graph file. Enforced by the
+    /// thread-local [`GRAPH_LOCK_HELD`] flag: `update_graph_file` sets it
+    /// for the hold and `debug_assert!`s it clear on entry, so a future
+    /// refactor routing an inner save through the locked API fails LOUDLY
+    /// in tests instead of wedging the thread silently in production.
+    /// Thread-local (not global): project and global holds on different
+    /// threads are independent, and nesting project-inside-global on one
+    /// thread is equally a self-deadlock.
     fn update_graph_file(
         &self,
         path: &std::path::Path,
         load_uncached: fn(&Self, &std::path::Path) -> Result<MemoryGraph>,
         mutate: impl FnOnce(&mut MemoryGraph) -> Result<bool>,
     ) -> Result<()> {
+        GRAPH_LOCK_HELD.with(|held| {
+            debug_assert!(
+                !held.get(),
+                "B-P1-2: nested update_graph_file call — a mutate closure \
+                 called back into update_*_graph, which would self-deadlock \
+                 on the blocking LOCK_EX. Route inner writes through the \
+                 plain (unlocked) save path or restructure to a single hold."
+            );
+            held.set(true);
+        });
+        let _hold_flag = GraphHoldFlagGuard;
         // RAII exclusive flock on the sibling lock file. A function-local
         // item (`impl` blocks cannot hold struct definitions), and the
         // sole flock site. Blocking: a contender waits rather than
@@ -3016,6 +3166,13 @@ impl MemoryManager {
 
         let lock_path = GraphFileLock::lock_path_for(path);
         let _guard = GraphFileLock::acquire(&lock_path)?;
+        // B-P1-1 stuck-holder warning: inference must never run inside this
+        // hold, but a hung backend (or a future mutate closure doing I/O)
+        // would wedge every concurrent writer silently — the contention log
+        // above fires once per ACQUISITION, never for a stuck HOLDER. Warn
+        // loudly when the hold itself exceeds the bound so the wedge is
+        // attributable instead of silent.
+        let hold_started = std::time::Instant::now();
         let mut graph = load_uncached(self, path)?;
         if mutate(&mut graph)? {
             storage::write_json(path, &graph)?;
@@ -3023,8 +3180,23 @@ impl MemoryManager {
                 cache_graph(path.to_path_buf(), &graph);
             }
         }
+        let held = hold_started.elapsed();
+        if held >= std::time::Duration::from_secs(Self::GRAPH_LOCK_STUCK_HOLD_WARN_SECS) {
+            crate::logging::warn(&format!(
+                "graph lock hold on {} lasted {}ms (>{}s): a mutate closure \
+                 may be running inference or I/O inside the hold",
+                path.display(),
+                held.as_millis(),
+                Self::GRAPH_LOCK_STUCK_HOLD_WARN_SECS,
+            ));
+        }
         Ok(())
     }
+
+    /// Hold-duration bound for the stuck-holder warning above: OpenAI embeds
+    /// time out at 60s/row, so any hold past 30s is anomalous even on the
+    /// bounded path and always anomalous on the local path.
+    const GRAPH_LOCK_STUCK_HOLD_WARN_SECS: u64 = 30;
 
     /// Load-modify-write-save on the project graph under ONE flock hold.
     ///
@@ -3201,9 +3373,25 @@ impl MemoryManager {
         }
     }
 
-    /// Save project memories as a MemoryGraph
+    /// Save project memories as a MemoryGraph.
+    ///
+    /// B-P1-3: UNLOCKED whole-graph overwrite — no flock, last-writer-wins
+    /// against concurrent locked writers. Safe call sites (all construction,
+    /// not convention):
+    /// - the migration/legacy-import paths inside `load_*_uncached` (run
+    ///   under the caller's hold; the B-P1-2 tripwire permits them because
+    ///   they never re-acquire the lock);
+    /// - sandboxed fixtures and bench seeding (`#[cfg(test)]` homes and the
+    ///   three bench mains redirect `JCODE_HOME` to pid-namespaced tmpdirs
+    ///   before calling — enforced by `debug_assert_unlocked_save_home`
+    ///   below in debug builds).
+    ///
+    /// ALL other graph writes go through `update_project_graph` /
+    /// `update_global_graph`. Do NOT call this on live homes outside the
+    /// two shapes above.
     pub fn save_project_graph(&self, graph: &MemoryGraph) -> Result<()> {
         if let Some(path) = self.project_memory_path()? {
+            Self::debug_assert_unlocked_save_home(&path);
             storage::write_json(&path, graph)?;
             if !self.test_mode {
                 cache_graph(path, graph);
@@ -3212,14 +3400,45 @@ impl MemoryManager {
         Ok(())
     }
 
-    /// Save global memories as a MemoryGraph
+    /// Save global memories as a MemoryGraph. Same B-P1-3 unlocked-overwrite
+    /// contract as [`Self::save_project_graph`]: migration path + sandboxed
+    /// fixtures/bench seeding only; every other write uses the locked API.
     pub fn save_global_graph(&self, graph: &MemoryGraph) -> Result<()> {
         let path = self.global_memory_path()?;
+        Self::debug_assert_unlocked_save_home(&path);
         storage::write_json(&path, graph)?;
         if !self.test_mode {
             cache_graph(path, graph);
         }
         Ok(())
+    }
+
+    /// B-P1-3 enforcement for the unlocked saves above: in debug builds
+    /// (all tests + debug bins), a STANDALONE call (no hold on this thread)
+    /// MUST target a sandbox — either the process runs with a redirected
+    /// `JCODE_HOME` (`storage::running_with_sandboxed_home`) or the path
+    /// itself sits under the OS temp dir (belt-and-braces for hand-built
+    /// tmp homes). Zero-cost in release; loud in tests. A future bench edit
+    /// dropping its `JCODE_HOME` sandbox line trips this assert instead of
+    /// silently overwriting the live home graph.
+    ///
+    /// Calls from INSIDE a hold (the migration/legacy-import saves in
+    /// `load_*_uncached`, reached via `update_graph_file`) are exempt: they
+    /// run under the caller's flock on the same file the hold will rewrite,
+    /// so the sandbox question does not apply — the B-P1-2 tripwire already
+    /// governs that shape (no lock re-acquire).
+    fn debug_assert_unlocked_save_home(path: &std::path::Path) {
+        let in_hold = GRAPH_LOCK_HELD.with(|held| held.get());
+        debug_assert!(
+            in_hold
+                || crate::storage::running_with_sandboxed_home()
+                || path.starts_with(std::env::temp_dir()),
+            "B-P1-3: unlocked save_project_graph/save_global_graph to a \
+             non-sandboxed path ({}). Route live writes through \
+             update_project_graph/update_global_graph, or sandbox JCODE_HOME \
+             to a tmpdir first.",
+            path.display(),
+        );
     }
 
     /// Add a tag to a memory

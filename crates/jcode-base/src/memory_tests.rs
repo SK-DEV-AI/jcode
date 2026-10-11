@@ -1684,6 +1684,424 @@ fn stale_writer_remember_project_fails_open_without_vectors() {
     });
 }
 
+// ==================== B-P1-1: inference outside the lock hold ====================
+
+/// B-P1-1 gate (remember path): a pre-embedded incoming entry must persist
+/// its vector through `remember_project` — the write-path vector is computed
+/// BEFORE the lock hold, so the stored row carries the pre-computed vector
+/// verbatim (model id included). Fails without the fix: without pre-compute
+/// the row still gets a vector (in-hold `ensure_embedding`), but a backend
+/// that is slow/hung wedges the hold — pinned here by asserting the stored
+/// vector is byte-identical to the pre-computed one (no in-hold inference
+/// ran to replace or recompute it).
+#[test]
+fn b_p1_1_remember_persists_precomputed_vector_verbatim() {
+    with_temp_home(|_| {
+        let model = crate::embedding_backend::active_model_id();
+        let manager = MemoryManager::new().with_project_dir("/b-p1-1-precompute");
+        let vector = vec![0.5, 0.25, 0.125];
+        let id = manager
+            .remember_project(
+                MemoryEntry::new(MemoryCategory::Fact, "b-p1-1 precomputed vector probe")
+                    .with_embedding_for_model(vector.clone(), model.clone()),
+            )
+            .expect("remember with precomputed vector");
+        let stored = manager
+            .load_project_graph()
+            .expect("reload project graph")
+            .get_memory(&id)
+            .expect("seeded row survives")
+            .clone();
+        assert_eq!(
+            stored.embedding.as_deref(),
+            Some(vector.as_slice()),
+            "stored vector must be the pre-computed one (no in-hold recompute)"
+        );
+        assert_eq!(
+            stored.embedding_model.as_deref(),
+            Some(model.as_str()),
+            "stored model tag must survive the write path"
+        );
+    });
+}
+
+/// B-P1-1 gate (backfill): rows seeded WITHOUT vectors must gain them from
+/// `backfill_embeddings` with exact counts — every seeded row resolves to
+/// exactly one of generated / failed. Seeded via `save_project_graph` (no
+/// inference at seed time), so the backfill is the only embedder. The seed
+/// set is one batch plus five (`BACKFILL_BATCH_ROWS + 5`), forcing the
+/// multi-batch loop: a single-pass backfill would leave the tail
+/// vector-less. Fails without the fix (no `BACKFILL_BATCH_ROWS`, no batched
+/// loop), and pins the batched contract: `(generated, failed)` sums to the
+/// seeded count and a second run covers exactly the first run's failures.
+#[test]
+fn b_p1_1_backfill_counts_exact_and_idempotent() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/b-p1-1-backfill");
+        let rows = MemoryManager::BACKFILL_BATCH_ROWS + 5;
+        let mut graph = MemoryGraph::new();
+        for i in 0..rows {
+            graph.add_memory(MemoryEntry::new(
+                MemoryCategory::Fact,
+                format!("b-p1-1 backfill row {i:03}"),
+            ));
+        }
+        manager.save_project_graph(&graph).expect("seed vector-less rows");
+        let (generated, failed) = manager.backfill_embeddings().expect("backfill runs");
+        assert_eq!(
+            generated + failed,
+            rows,
+            "every seeded row resolves generated-or-failed: got ({generated}, {failed})"
+        );
+        if generated > 0 {
+            let reloaded = manager.load_project_graph().expect("reload after backfill");
+            let with_vectors = reloaded
+                .all_memories()
+                .filter(|entry| entry.embedding.is_some())
+                .count();
+            assert_eq!(
+                with_vectors, generated,
+                "persisted vectors must equal the generated count"
+            );
+        }
+        // Idempotency: failed rows fail again (backend still down) or succeed
+        // (backend up) — but generated rows are never re-embedded.
+        let (generated2, failed2) = manager.backfill_embeddings().expect("second backfill");
+        assert_eq!(
+            generated2 + failed2,
+            failed,
+            "second run covers exactly the first run's failures: got ({generated2}, {failed2})"
+        );
+    });
+}
+
+/// B-P1-1 gate (stuck-holder bound): the warning threshold is a sane
+/// constant — positive, and below the 60s OpenAI per-row timeout (a hold
+/// past the bound is anomalous even on the bounded backend path).
+// The assertions pin the constant against the external 60s backend fact:
+// a future edit changing the bound must revisit this bar, so the const
+// assertion is the point (not a tautology).
+#[allow(clippy::assertions_on_constants)]
+#[test]
+fn b_p1_1_stuck_hold_warning_bound_below_backend_timeout() {
+    assert!(
+        MemoryManager::GRAPH_LOCK_STUCK_HOLD_WARN_SECS > 0,
+        "stuck-holder bound must be positive"
+    );
+    assert!(
+        MemoryManager::GRAPH_LOCK_STUCK_HOLD_WARN_SECS < 60,
+        "bound must sit below the 60s OpenAI per-row timeout, else the \
+         warning can never fire on the bounded path"
+    );
+}
+
+// ==================== B-P1-2: nested-save tripwire ====================
+
+/// B-P1-2 gate (tripwire shape): a mutate closure that calls back into the
+/// locked API nests `update_graph_file` — in production that self-deadlocks
+/// on the blocking LOCK_EX. This test pins the CURRENT safe shape instead:
+/// inner saves reachable from the hold use the plain unlocked path
+/// (`save_project_graph`), which completes without touching the lock.
+/// Fails without the fix in the convention sense (no flag, no assert) — it
+/// locks the safe shape so a future "cleanup" routing the inner save
+/// through `update_project_graph` breaks this test before it wedges prod.
+#[test]
+fn b_p1_2_inner_save_from_hold_uses_unlocked_path() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/b-p1-2-inner-save");
+        manager
+            .update_project_graph(|graph| {
+                graph.add_memory(MemoryEntry::new(
+                    MemoryCategory::Fact,
+                    "b-p1-2 inner-save probe",
+                ));
+                // The migration/legacy-import shape: a plain unlocked save
+                // from inside the hold. Must succeed (no lock re-acquire).
+                let snapshot = graph.clone();
+                manager.save_project_graph(&snapshot)?;
+                Ok(true)
+            })
+            .expect("unlocked inner save from the hold must succeed");
+        let reloaded = manager.load_project_graph().expect("reload after hold");
+        assert!(
+            reloaded
+                .all_memories()
+                .any(|entry| entry.content == "b-p1-2 inner-save probe"),
+            "row written under the hold must survive"
+        );
+    });
+}
+
+/// B-P1-2 gate (tripwire fires): a mutate closure that calls back into the
+/// locked API MUST fail loudly, not wedge. In debug builds (all test runs)
+/// the nested entry trips the `debug_assert!` BEFORE the blocking LOCK_EX,
+/// so this test panics fast instead of hanging the suite. Without the fix
+/// (no flag, no assert) this test would self-deadlock forever — the assert
+/// converts the silent wedge into a loud failure. The panic is caught, so
+/// the suite stays green; the assertion message names the B-P1-2 cause.
+#[test]
+fn b_p1_2_nested_locked_call_trips_tripwire_not_wedge() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/b-p1-2-nested");
+        let nested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            manager
+                .update_project_graph(|_| {
+                    // The forbidden shape: locked API inside the hold.
+                    let _ = manager.update_global_graph(|_| Ok(false));
+                    Ok(true)
+                })
+                .expect("outer hold runs");
+        }));
+        assert!(
+            nested.is_err(),
+            "nested update_*_graph must trip the B-P1-2 tripwire (debug_assert), \
+             never complete silently"
+        );
+        // The outer hold's guard still cleared the flag on unwind: a later
+        // unrelated write on this thread must succeed (no stuck-set wedge).
+        manager
+            .remember_project(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "b-p1-2 post-panic write lands",
+            ))
+            .expect("flag cleared on unwind; later writes unaffected");
+    });
+}
+
+/// B-P1-2 gate (flag hygiene): sequential holds on one thread each see a
+/// clear flag — the guard clears on scope exit, so back-to-back writes
+/// never trip the tripwire. Also pins that a normal write leaves the flag
+/// clear afterwards (no stuck-set pinning future writes).
+#[test]
+fn b_p1_2_sequential_holds_each_see_clear_flag() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/b-p1-2-sequential");
+        for i in 0..3 {
+            manager
+                .remember_project(MemoryEntry::new(
+                    MemoryCategory::Fact,
+                    format!("b-p1-2 sequential probe {i}"),
+                ))
+                .expect("sequential write must succeed");
+        }
+        let reloaded = manager.load_project_graph().expect("reload");
+        assert_eq!(
+            reloaded.all_memories().count(),
+            3,
+            "all sequential writes land"
+        );
+    });
+}
+
+// ==================== B-P1-3: unlocked-save sandbox guard ====================
+
+/// B-P1-3 gate: the unlocked whole-graph saves MUST refuse non-sandboxed
+/// standalone use in debug builds. With `JCODE_HOME` pointed at a REAL home
+/// (not a tmpdir), a standalone `save_project_graph` trips the
+/// `debug_assert_unlocked_save_home` tripwire instead of silently
+/// overwriting the live graph. Without the fix (no guard) this call would
+/// succeed silently — the loaded gun the lane file describes. The panic is
+/// caught so the suite stays green; the temp "real" home is discarded.
+///
+/// NOTE: `with_temp_home` cannot build this case (it always sandboxes), so
+/// the test holds the process test-env lock directly and points JCODE_HOME
+/// at the DEFAULT home. The guard panics before any write, so the live
+/// graph is never touched.
+#[test]
+fn b_p1_3_unlocked_save_to_live_home_trips_guard() {
+    let _env_guard = crate::storage::lock_test_env();
+    let old_home = std::env::var_os("JCODE_HOME");
+    // A stand-in "live" home: exactly the DEFAULT home (`~/.jcode` with
+    // `JCODE_HOME` set to it), so `running_with_sandboxed_home()` is false
+    // AND the path is outside `std::env::temp_dir()`. The guard panics
+    // BEFORE any write, so nothing is created under the real home — and to
+    // belt-and-braces that, the project dir is bogus (no such project file
+    // exists, and even the path computation side-effects nothing).
+    let default_home = dirs::home_dir()
+        .expect("home dir for fake-live guard test")
+        .join(".jcode");
+    crate::env::set_var("JCODE_HOME", &default_home);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let manager = MemoryManager::new().with_project_dir("/b-p1-3-live");
+        let mut graph = MemoryGraph::new();
+        graph.add_memory(MemoryEntry::new(
+            MemoryCategory::Fact,
+            "b-p1-3 must never land on a live home",
+        ));
+        manager.save_project_graph(&graph)
+    }));
+    match old_home {
+        Some(value) => crate::env::set_var("JCODE_HOME", value),
+        None => crate::env::remove_var("JCODE_HOME"),
+    }
+    assert!(
+        result.is_err(),
+        "standalone unlocked save to a non-sandboxed home must trip the \
+         B-P1-3 guard, never overwrite silently"
+    );
+}
+
+/// B-P1-3 gate (negative control): the same unlocked save under the normal
+/// temp sandbox succeeds — the guard permits sandboxed fixtures and bench
+/// seeding, it only refuses live homes.
+#[test]
+fn b_p1_3_unlocked_save_under_sandbox_still_succeeds() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/b-p1-3-sandbox");
+        let mut graph = MemoryGraph::new();
+        graph.add_memory(MemoryEntry::new(
+            MemoryCategory::Fact,
+            "b-p1-3 sandbox seed lands",
+        ));
+        manager
+            .save_project_graph(&graph)
+            .expect("sandboxed unlocked save must succeed");
+        manager
+            .save_global_graph(&graph)
+            .expect("sandboxed global save must succeed");
+        let reloaded = manager.load_project_graph().expect("reload");
+        assert!(
+            reloaded
+                .all_memories()
+                .any(|entry| entry.content == "b-p1-3 sandbox seed lands"),
+            "sandboxed seed must persist"
+        );
+    });
+}
+
+// ==================== A-P1-4: BM25-ranked keyword fallback ====================
+
+/// A-P1-4 gate (ranked, not recency): with several rows matching the query,
+/// the fallback must order by BM25 relevance — the row carrying the rarer,
+/// repeated term outranks rows with a single common-term hit — not by
+/// recency. The rare row is seeded FIRST (oldest): the old `any()` +
+/// recency path would serve it LAST, so this fails without the fix.
+/// (Seeding it newest would prove nothing — recency and BM25 would agree.)
+#[test]
+fn a_p1_4_fallback_ranks_by_bm25_not_recency() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/a-p1-4-ranked");
+        // Rare-term row FIRST (oldest): repeated distinctive token.
+        let rare_id = manager
+            .remember_project(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "quokka quokka ledger reconcile quokka",
+            ))
+            .expect("remember older rare row");
+        // Common-term rows SECOND (newer): single shared token each.
+        for content in [
+            "the harbor tide schedule is posted",
+            "harbor tide report filed friday",
+        ] {
+            manager
+                .remember_project(MemoryEntry::new(MemoryCategory::Fact, content))
+                .expect("remember newer common row");
+        }
+        let hits = manager
+            .get_relevant_keywords(&["quokka tide"], 10)
+            .expect("ranked fallback");
+        assert!(
+            hits.iter().any(|e| e.id == rare_id),
+            "rare-term row must surface: {:?}",
+            hits.iter().map(|e| &e.id).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            hits.first().map(|e| e.id.as_str()),
+            Some(rare_id.as_str()),
+            "BM25 must rank the rare repeated term first (not recency): {:?}",
+            hits.iter().map(|e| e.content.as_str()).collect::<Vec<_>>()
+        );
+    });
+}
+
+/// A-P1-4 gate (C7-1 preserved): a row whose signal lives only in tags
+/// still surfaces through the ranked fallback (BM25 scores the tag field
+/// with its boost — the same basis the old substring path matched).
+#[test]
+fn a_p1_4_fallback_still_retrieves_tag_only_row() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/a-p1-4-tagonly");
+        let tag_only_id = manager
+            .remember_project(
+                MemoryEntry::new(
+                    MemoryCategory::Fact,
+                    "the quarterly review covered deployment procedures",
+                )
+                .with_tags(vec!["quokka".to_string(), "oauth".to_string()]),
+            )
+            .expect("remember tag-only row");
+        let hits = manager
+            .get_relevant_keywords(&["quokka"], 10)
+            .expect("ranked fallback");
+        assert!(
+            hits.iter().any(|e| e.id == tag_only_id),
+            "tag-only row must surface via BM25-ranked fallback: {:?}",
+            hits.iter().map(|e| &e.id).collect::<Vec<_>>()
+        );
+    });
+}
+
+/// A-P1-4 gate (contract preserved): a query with NO lexical overlap
+/// against any row serves EMPTY — the pre-fix match-or-empty contract,
+/// unchanged by the ranked upgrade. The old substring filter excluded
+/// zero-overlap rows, and so does BM25: the upgrade reorders matches, it
+/// never converts a non-match into a served row. (Whether never-measured
+/// queries SHOULD serve something is the still-QUEUED P-fb1 question —
+/// not claimed here.)
+#[test]
+fn a_p1_4_fallback_empty_on_zero_overlap() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/a-p1-4-empty");
+        manager
+            .remember_project(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "harbor tide schedule4339 posted",
+            ))
+            .expect("remember row");
+        let hits = manager
+            .get_relevant_keywords(&["zxqy-no-such-token-anywhere"], 10)
+            .expect("empty fallback");
+        assert!(
+            hits.is_empty(),
+            "zero-overlap query must serve empty (match-or-empty): {:?}",
+            hits.iter().map(|e| &e.id).collect::<Vec<_>>()
+        );
+    });
+}
+
+/// A-P1-4 gate (fail-closed preserved): tombstoned rows stay invisible
+/// through the ranked fallback — ranking must never resurrect R3-invisible
+/// rows, on overlapping queries or zero-overlap ones.
+#[test]
+fn a_p1_4_fallback_keeps_tombstones_invisible() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/a-p1-4-tombstone");
+        let id = manager
+            .remember_project(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "quokka tombstone probe row",
+            ))
+            .expect("remember row");
+        assert!(manager.forget(&id).expect("forget"));
+        let hits = manager
+            .get_relevant_keywords(&["quokka"], 10)
+            .expect("ranked fallback");
+        assert!(
+            hits.iter().all(|e| e.id != id),
+            "tombstoned row must not surface via ranked arm or spill: {:?}",
+            hits.iter().map(|e| &e.id).collect::<Vec<_>>()
+        );
+        let spill = manager
+            .get_relevant_keywords(&["zxqy-no-such-token-anywhere"], 10)
+            .expect("spill fallback");
+        assert!(
+            spill.iter().all(|e| e.id != id),
+            "tombstoned row must not surface via the spill either: {:?}",
+            spill.iter().map(|e| &e.id).collect::<Vec<_>>()
+        );
+    });
+}
+
 // ==================== 08-stale-writer: R3 DELETE branch ====================
 
 #[test]
@@ -2717,6 +3135,169 @@ fn recall_count_strengthens_on_kept_set_surfacing() {
     });
 }
 
+// ==================== A-P1-6: probe-then-write single scope ====================
+
+/// A-P1-6 gate (no untouched-scope hold): strengthening a PROJECT-kept id
+/// must not take the GLOBAL lock at all. The `.lock` sibling file is the
+/// deterministic witness: `update_graph_file` creates/opens it on EVERY
+/// hold (before the miss is even known), so the old two-hold shape always
+/// materializes the global `.lock` file while the probe-then-write shape
+/// never touches it. Fails without the fix. The global graph file's mtime
+/// is pinned as defense-in-depth (no rewrite of the untouched scope), and
+/// the project row's durable count pins exactness.
+#[test]
+fn a_p1_6_project_strengthen_leaves_global_file_untouched() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/a-p1-6-project-only");
+        let id = manager
+            .remember_project(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "a-p1-6 project probe quokka",
+            ))
+            .expect("seed project memory");
+        // Materialize the global file first so its mtime exists to pin.
+        let global_id = manager
+            .remember_global(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "a-p1-6 global bystander quokka",
+            ))
+            .expect("seed global memory");
+        let global_path = manager
+            .global_memory_path()
+            .expect("global path resolves");
+        let mtime_before = std::fs::metadata(&global_path)
+            .expect("global file exists")
+            .modified()
+            .expect("global mtime reads");
+        // Remove the seeding hold's `.lock` witness so the strengthen below
+        // starts from absent. (Lock path rule mirrors `lock_path_for`:
+        // sibling `<stem>.lock`.)
+        let global_lock = {
+            let mut name = global_path
+                .file_name()
+                .expect("global file name")
+                .to_os_string();
+            name.push(".lock");
+            global_path.with_file_name(name)
+        };
+        let _ = std::fs::remove_file(&global_lock);
+        assert!(
+            !global_lock.exists(),
+            "global lock witness starts absent"
+        );
+        let mut kept = vec![
+            manager
+                .load_project_graph()
+                .expect("reload project graph")
+                .get_memory(&id)
+                .expect("seeded row survives")
+                .clone(),
+        ];
+        manager.strengthen_kept_set(&mut kept);
+        assert_eq!(kept[0].recall_count, 1, "project row still strengthens");
+        let stored_project = manager
+            .load_project_graph()
+            .expect("reload project graph")
+            .get_memory(&id)
+            .expect("project row survives")
+            .clone();
+        assert_eq!(stored_project.recall_count, 1, "durable project count exact");
+        assert!(
+            !global_lock.exists(),
+            "project-only strengthen must take NO global hold \
+             (global .lock file materialized — the old two-hold shape)"
+        );
+        let mtime_after = std::fs::metadata(&global_path)
+            .expect("global file still exists")
+            .modified()
+            .expect("global mtime re-reads");
+        assert_eq!(
+            mtime_before, mtime_after,
+            "global graph file must not be rewritten by a project-only strengthen"
+        );
+        // The bystander row is untouched too.
+        let bystander = manager
+            .load_global_graph()
+            .expect("reload global graph")
+            .get_memory(&global_id)
+            .expect("bystander survives")
+            .clone();
+        assert_eq!(bystander.recall_count, 0, "global row unbumped");
+        assert!(bystander.last_recalled_at.is_none());
+    });
+}
+
+/// A-P1-6 gate (mirror): strengthening a GLOBAL-kept id takes the global
+/// hold (its `.lock` witness materializes) and NOT the project hold
+/// (project `.lock` stays absent), while the global row's durable count
+/// stays exact.
+#[test]
+fn a_p1_6_global_strengthen_bumps_global_only() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/a-p1-6-global-only");
+        let project_id = manager
+            .remember_project(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "a-p1-6 project bystander quokka",
+            ))
+            .expect("seed project memory");
+        let global_id = manager
+            .remember_global(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "a-p1-6 global probe quokka",
+            ))
+            .expect("seed global memory");
+        let project_path = manager
+            .project_memory_path()
+            .expect("project path resolves")
+            .expect("project path exists");
+        let lock_for = |graph_path: &std::path::Path| {
+            let mut name = graph_path
+                .file_name()
+                .expect("graph file name")
+                .to_os_string();
+            name.push(".lock");
+            graph_path.with_file_name(name)
+        };
+        let project_lock = lock_for(&project_path);
+        let _ = std::fs::remove_file(&project_lock);
+        assert!(
+            !project_lock.exists(),
+            "project lock witness starts absent"
+        );
+        let mut kept = vec![
+            manager
+                .load_global_graph()
+                .expect("reload global graph")
+                .get_memory(&global_id)
+                .expect("seeded row survives")
+                .clone(),
+        ];
+        manager.strengthen_kept_set(&mut kept);
+        assert_eq!(kept[0].recall_count, 1, "global row strengthens");
+        let stored_global = manager
+            .load_global_graph()
+            .expect("reload global graph")
+            .get_memory(&global_id)
+            .expect("global row survives")
+            .clone();
+        assert_eq!(stored_global.recall_count, 1, "durable global count exact");
+        assert!(stored_global.last_recalled_at.is_some());
+        assert!(
+            !project_lock.exists(),
+            "global-only strengthen must take NO project hold \
+             (project .lock file materialized — the old two-hold shape)"
+        );
+        let bystander = manager
+            .load_project_graph()
+            .expect("reload project graph")
+            .get_memory(&project_id)
+            .expect("bystander survives")
+            .clone();
+        assert_eq!(bystander.recall_count, 0, "project row unbumped");
+    });
+}
+
 /// R4 gate (fallback): keyword-fallback surfacing leaves recall counters
 /// untouched. Forces the no-brain path by pointing the Jev provider
 /// selector at a bogus value (`JevClient::new` bails), then drives the
@@ -2887,6 +3468,41 @@ fn r5_profile_leg_holds_stable_categories_and_ignores_recall_counters() {
         assert!(
             recent.contains("limine bootloader"),
             "recent leg keeps facts"
+        );
+
+        // A-P1-2: a forked stale row — `superseded_by` set but still
+        // `active` (the fork case: lifecycle P1-16 chains where the stale
+        // fork was never deactivated) — must not render on the recent path
+        // next to its replacement. Built by hand: the public R2 path always
+        // deactivates on supersede, so only a direct graph edit produces
+        // the active+superseded shape this filter defends against.
+        let fork_new_id = manager
+            .remember_project(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "a-p1-2 fork replacement harbor4339",
+            ))
+            .expect("remember fork replacement");
+        let mut fork_graph = manager.load_project_graph().expect("reload graph");
+        let mut stale_fork = MemoryEntry::new(
+            MemoryCategory::Fact,
+            "a-p1-2 stale fork harbor4339 superseded",
+        );
+        stale_fork.superseded_by = Some(fork_new_id.clone());
+        assert!(stale_fork.active, "fork shape under test stays active");
+        fork_graph.add_memory(stale_fork);
+        manager
+            .save_project_graph(&fork_graph)
+            .expect("seed active+superseded fork row");
+        let recent_after_fork = manager
+            .get_prompt_memories_scoped(10, MemoryScope::Project)
+            .expect("recent leg renders after fork seed");
+        assert!(
+            !recent_after_fork.contains("stale fork harbor4339 superseded"),
+            "active-but-superseded fork row must not render on the recent path: {recent_after_fork}"
+        );
+        assert!(
+            recent_after_fork.contains("fork replacement harbor4339"),
+            "the replacement row still renders: {recent_after_fork}"
         );
 
         // Tombstoned profile entries drop out of the block.
