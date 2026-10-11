@@ -1,0 +1,1 @@
+{"dup_bar": "0.5", "fixture_set_sha256": "f02dd756ac49ef982f95a8ec0ddb59dba5f39760c1cde7331d0cb53ecfaaf11d", "scorer": "d1-l1-score.py:deterministic-v4", "seed": 42, "support_min_anchors": "2"}
