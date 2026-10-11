@@ -483,3 +483,99 @@ impl App {
         }
     }
 }
+
+impl App {
+    /// T-N1 clearing-coupled bank warning: total cleared chars this turn
+    /// that trips one loud, actionable card (design constant, REPORT.md).
+    ///
+    /// Why 5000: the O1 per-result floor is 200 chars (small clears are
+    /// routine and must never nag); the offload chunk size is 2000, so 5000
+    /// is ~2.5 chunks — one genuinely large result or 2-3 medium ones. A
+    /// hobbyist loses real work only past this scale; below it the card
+    /// would train them to ignore warnings.
+    pub(crate) const CLEARING_BANK_WARN_MIN_CHARS: u64 = 5_000;
+
+    /// Journal source the clearing path records per offloaded/stubbed result
+    /// (agent.rs `apply_tool_result_clearing`). Only this source counts:
+    /// config reloads, hook rewrites, and compaction share the journal but
+    /// clear nothing.
+    const CLEARING_JOURNAL_SOURCE: &'static str = "tool-result clearing";
+
+    /// Check the clearing journal for offloads since the turn started and
+    /// warn once when they total at least the threshold.
+    ///
+    /// Call with the turn-start `Instant`: journal entries at or after it
+    /// count. Sets `clearing_bank_warn_state` and pushes one system card on
+    /// the first trip; later calls in the same turn are no-ops (the state
+    /// is `Some`). Reset the state to `None` at each turn start to re-arm.
+    /// Silent when the `clearing_bank_warning` feature is off.
+    pub(crate) fn check_clearing_bank_warning(&mut self, since: std::time::Instant) {
+        if self.clearing_bank_warn_state.is_some() {
+            return;
+        }
+        if !crate::config::config().features.clearing_bank_warning {
+            return;
+        }
+        let cleared: u64 = crate::cache_invalidation::entries_since(since)
+            .iter()
+            .filter(|entry| entry.source == Self::CLEARING_JOURNAL_SOURCE)
+            .filter_map(|entry| Self::cleared_chars_in_detail(&entry.detail))
+            .sum();
+        if cleared < Self::CLEARING_BANK_WARN_MIN_CHARS {
+            return;
+        }
+        self.clearing_bank_warn_state = Some(cleared);
+        let action = if self.memory_enabled {
+            "Bank anything load-bearing with /memory (remember) now — say \"remember <fact>\" and I will store it."
+        } else {
+            "Copy anything load-bearing into durable notes now — the offloaded copies below stay on disk for this session only."
+        };
+        self.push_display_message(DisplayMessage::system(format!(
+            "⚠️ {} chars of older tool output were offloaded this turn to keep context small. The full text is still on disk (see the file paths in the cleared results), but the next compaction summarizes only what is live — anything that mattered and is not visible above may be lost. {}",
+            Self::format_char_count(cleared),
+            action,
+        )));
+        self.set_status_notice("⚠️ Tool output offloaded — bank what matters");
+        crate::logging::info(&format!(
+            "CLEARING_BANK_WARNING cleared_chars={cleared} memory_enabled={}",
+            self.memory_enabled,
+        ));
+    }
+
+    /// Extract the cleared-char figure from a clearing journal detail line.
+    /// Real shapes (agent.rs `apply_tool_result_clearing`):
+    /// `"{tool}/{id} {was}ch {n}c -> offload"`,
+    /// `"{tool}/{id} {was}ch {n}c -> kept-original (floor)"`,
+    /// `"{tool}/{id} {was}ch -> stub"`.
+    /// The scan is anchored: the LAST whitespace-separated token ending in
+    /// exactly `ch` whose prefix is all digits. A tool or id containing
+    /// `ch` (e.g. `fetch`, `archive`) cannot match — only a token whose
+    /// whole head is digits counts. Returns `None` when no such token
+    /// exists, so a future format change fails silent (no warning) rather
+    /// than warn-wild. Floor-kept entries count too: the threshold (5000)
+    /// sits 25x above the 200-char floor, so floor noise alone can never
+    /// trip it, and counting every journaled clear keeps the parser coupled
+    /// to exactly one format rule instead of three branch suffixes.
+    pub(crate) fn cleared_chars_in_detail(detail: &str) -> Option<u64> {
+        detail
+            .split_whitespace()
+            .rev()
+            .filter_map(|token| token.strip_suffix("ch"))
+            .find(|head| !head.is_empty() && head.chars().all(|c| c.is_ascii_digit()))
+            .and_then(|head| head.parse().ok())
+    }
+
+    /// `6000` → `"6,000"`: the card names a volume a non-programmer can
+    /// picture; raw digits blur past four figures.
+    fn format_char_count(chars: u64) -> String {
+        let raw = chars.to_string();
+        let mut grouped = String::with_capacity(raw.len() + raw.len() / 3);
+        for (i, c) in raw.chars().rev().enumerate() {
+            if i > 0 && i % 3 == 0 {
+                grouped.push(',');
+            }
+            grouped.push(c);
+        }
+        grouped.chars().rev().collect()
+    }
+}

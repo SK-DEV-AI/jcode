@@ -75,6 +75,7 @@ impl Config {
 - Message timestamps: {}
 - Persist memory injections: {}
 - KV cache miss notices: {}
+- Clearing bank warning: {}
 - Update channel: {}
 
 **Tools:**
@@ -234,6 +235,7 @@ impl Config {
             self.features.message_timestamps,
             self.features.persist_memory_injections,
             self.features.kv_cache_miss_notices,
+            self.features.clearing_bank_warning,
             self.features.update_channel,
             if self.tools.profile.trim().is_empty() {
                 "full"

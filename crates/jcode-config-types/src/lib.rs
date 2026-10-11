@@ -1416,6 +1416,12 @@ pub struct FeatureConfig {
     /// that something in the harness silently invalidated the prefix cache
     /// (default: true).
     pub kv_cache_miss_notices: bool,
+    /// Warn once per turn when tool-result clearing offloads significant
+    /// context mid-session: an in-chat system card telling the user what
+    /// was offloaded and what to do (T-N1 clearing-coupled bank warning;
+    /// default: true). Set `JCODE_CLEARING_BANK_WARNING=0` or
+    /// `clearing_bank_warning = false` to silence it.
+    pub clearing_bank_warning: bool,
     /// Update channel: "stable" (releases only) or "main" (latest commits)
     pub update_channel: UpdateChannel,
 }
@@ -1431,6 +1437,7 @@ impl Default for FeatureConfig {
             message_timestamps: true,
             persist_memory_injections: false,
             kv_cache_miss_notices: true,
+            clearing_bank_warning: true,
             update_channel: UpdateChannel::default(),
         }
     }

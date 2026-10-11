@@ -90,6 +90,15 @@ impl App {
         let mut redraw_interval = super::run_shell::redraw_timer(redraw_period);
         let mut status_spinner_interval = super::run_shell::status_spinner_interval();
         let mut status_spinner_renderer = super::run_shell::StatusSpinnerRenderer::default();
+        // T-N1: arm the clearing-coupled bank warning once per user turn,
+        // BEFORE any send-view build: `messages_for_provider` is where
+        // clearing journals its entries, so `since` must predate every build
+        // in this turn or the first heavy-clear turn is silently missed. The
+        // loop below re-checks (never re-arms) after each build and each
+        // tool-result batch; `check_clearing_bank_warning` itself guards
+        // one-card-per-turn via `clearing_bank_warn_state`.
+        self.clearing_bank_warn_state = None;
+        let clearing_bank_warn_since = std::time::Instant::now();
 
         'turn_loop: loop {
             // Mark the turn as in-flight work: from here until the turn ends,
@@ -130,6 +139,12 @@ impl App {
             if let Some(event) = compaction_event {
                 self.handle_compaction_event(event);
             }
+            // T-N1: the send-view build above is where clearing journals.
+            // Check now so a no-tool-call turn (question answered straight
+            // from offloaded context) still warns on what was cleared to
+            // build its prompt. (Armed once at function entry; never
+            // re-armed here, so multi-iteration turns keep one card.)
+            self.check_clearing_bank_warning(clearing_bank_warn_since);
 
             let tools = self.registry.definitions(None).await;
             // Non-blocking memory: uses pending result from last turn, spawns check for next turn
@@ -1388,6 +1403,8 @@ impl App {
                     self.observe_tool_result(&tc, &sdk_content, sdk_is_error, None);
                     self.note_tool_completed(&tc, sdk_is_error);
                     self.note_todo_gate_result(&tc, &sdk_content, sdk_is_error);
+                    // T-N1: same re-check as the local-execution path below.
+                    self.check_clearing_bank_warning(clearing_bank_warn_since);
 
                     self.add_provider_message(Message {
                         role: Role::User,
@@ -1644,6 +1661,11 @@ impl App {
                 self.observe_tool_result(&tc, &output, is_error, tool_title.as_deref());
                 self.note_tool_completed(&tc, is_error);
                 self.note_todo_gate_result(&tc, &output, is_error);
+                // T-N1: tool results just landed, so the next send-view build
+                // may clear older ones. Journal entries from the last build
+                // are still in range of the turn-start `since`: surface the
+                // bank warning now if this turn crossed the threshold.
+                self.check_clearing_bank_warning(clearing_bank_warn_since);
                 let _ = self.session.save();
             }
 

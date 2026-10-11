@@ -956,6 +956,11 @@ pub struct App {
     // Context limit tracking (for compaction warning)
     context_limit: u64,
     context_warning_shown: bool,
+    // T-N1 clearing-coupled bank warning: cleared-char total already warned
+    // about this turn (`Some`), or no warning owed yet (`None`). Reset to
+    // `None` at each turn start; set when the warning card is pushed so a
+    // turn that keeps clearing warns once, never per result.
+    pub(crate) clearing_bank_warn_state: Option<u64>,
     // Context info (what's loaded in system prompt)
     context_info: crate::prompt::ContextInfo,
     // Monotonic revision for prompt/context-affecting state. Info widgets use this to avoid stale

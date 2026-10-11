@@ -309,6 +309,10 @@ persist_memory_injections = false
 # (avoidable) reason: system prompt, tool set, or message prefix changed. These
 # should essentially never happen and indicate a prefix-cache bug.
 kv_cache_miss_notices = true
+# Warn once per turn when tool-result clearing offloads significant context
+# (T-N1 clearing-coupled bank warning): an in-chat card naming what was
+# offloaded and what to do. Normal small clears stay silent.
+clearing_bank_warning = true
 # Update channel: "stable" (releases only) or "main" (latest commits on push)
 # Set to "main" for bleeding edge updates every time code is pushed
 update_channel = "stable"

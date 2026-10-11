@@ -395,6 +395,11 @@ impl Config {
                 self.features.kv_cache_miss_notices = parsed;
             }
         }
+        if let Ok(v) = std::env::var("JCODE_CLEARING_BANK_WARNING") {
+            if let Some(parsed) = parse_env_bool(&v) {
+                self.features.clearing_bank_warning = parsed;
+            }
+        }
         if let Ok(v) = std::env::var("JCODE_UPDATE_CHANNEL")
             && let Some(channel) = UpdateChannel::parse(&v)
         {
