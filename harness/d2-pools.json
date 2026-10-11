@@ -1,0 +1,75 @@
+{
+ "judge_look_budget": 36,
+ "notes": "F1 calibration-on-record (never re-run). F2/E1 judge-fresh on their pinned corpora. N1/A1 built under coordinator set-lock per PREREG R9. VOID multihop blind/ corpus recorded under supersedes and MUST NOT be reused.",
+ "pools": [
+  {
+   "calibration": "FIT only (pairs on record), never re-run",
+   "corpus_sha256": "79ff2ff0a5a09b7b538ba968687e4ea64cc1dad413d96294df9579d3e6fd93f4",
+   "gold": "phase3/03-heldout/blind/labels/gold.jsonl",
+   "gold_sha256": "77a9ca039c837dc569c569aaf7316490b9a8b0dd024c1033f67afe79bbbdf213",
+   "graph": "phase3/03-heldout/blind/corpus-graph.json",
+   "judge_look_counts": {
+    "ajudge": 1,
+    "det": 0
+   },
+   "labels_sha256": "0fbc0f108bac424102acf38ba352a5752e7544735770b381b403984779b6777b",
+   "pool_id": "F1",
+   "queries": "phase3/03-heldout/blind/labels/queries.jsonl",
+   "status": "frozen-judged",
+   "verified_judged": 11
+  },
+  {
+   "calibration": "VERIFY (judge-fresh on this corpus; D2 multihop rows do NOT transfer)",
+   "corpus_sha256": "ce4befa499c78edd6112f2a46f19c4f088d81b4f60115d68c73248fb9683583a",
+   "gold": "phase3/04-multihop/rescore-2026-09-28/labels/gold.jsonl",
+   "gold_sha256": "23b21a68315983c7e6fd338e9a3711a9d86b460e338851eb77be2761865d03b3",
+   "graph": "phase3/04-multihop/rescore-2026-09-28/corpus-graph.json",
+   "judge_look_counts": {
+    "ajudge": 0,
+    "det": 0
+   },
+   "labels_sha256": "9c69cdda545d8975c5038097fab5838ee7bd7bff01abdb15c31695b2b1743634",
+   "pool_id": "F2",
+   "queries": "phase3/04-multihop/rescore-2026-09-28/labels/queries.jsonl",
+   "status": "frozen-unjudged-on-this-corpus",
+   "supersedes": {
+    "reason": "RESCORE-NOTE voids the old seed (3 labeled golds absent); rescore labels byte-identical to blind/ labels (9c69cdda)",
+    "void_corpus_sha256_prefix": "e2d2891b"
+   },
+   "verified_judged": 6
+  },
+  {
+   "calibration": "VERIFY (judge-fresh: no Jev call ever ran here)",
+   "corpus_sha256": "2c2d3619f74ab9d7c6b78827ea8c89f797bff1dfd83580e0b0c8d8dd1c7a5650",
+   "gold": "phase3/04-multihop/extension/blind-new-2026-09-28/labels/gold.jsonl",
+   "gold_sha256": "c48a91efd5a6bc5ea9664c5d5330b5ceaf5c3b1692b3fe54e3f3506de0294f84",
+   "graph": "phase3/04-multihop/extension/blind-new-2026-09-28/corpus-graph.json",
+   "judge_look_counts": {
+    "ajudge": 0,
+    "det": 1
+   },
+   "labels_sha256": "88833229dadc2c40bf5e9cae16aa4260c9c7e44cbd808bf4996448fb4c0b88f6",
+   "pool_id": "E1",
+   "queries": "phase3/04-multihop/extension/blind-new-2026-09-28/labels/queries.jsonl",
+   "status": "frozen-det-scored-once-judge-fresh",
+   "verified_judged": 7
+  },
+  {
+   "builder": "coordinator set-lock, blind-build discipline (DEV-GUIDE s5)",
+   "calibration": "VERIFY top-up to the >=36 floor (confusable-yield design: paraphrase legs, lexical-overlap inversions, near-tie decoys)",
+   "pool_id": "N1",
+   "queries": null,
+   "status": "to-build-under-lock",
+   "target_min": 12
+  },
+  {
+   "builder": "coordinator set-lock, staged graphs + query strings in harness/fixtures/d2route/ (no blind contact)",
+   "calibration": "C5-router leg (6/6 route-to-judge; PREREG R7)",
+   "pool_id": "A1",
+   "queries": null,
+   "status": "to-build-blind-free",
+   "target_min": 6
+  }
+ ],
+ "verification_split": "F2+E1+N1 (F1 calibration only)"
+}

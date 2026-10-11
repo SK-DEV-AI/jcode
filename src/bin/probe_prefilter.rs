@@ -212,6 +212,37 @@ struct ProbeReport {
     rejudge_select_failed: u64,
 }
 
+/// One tail re-judge attempt, classified at the arm (no-client vs
+/// select-failed vs completed). The probe's inline re-judge bypasses the
+/// spawned hook that owns the shared `prefilter_rejudge_failures` triple,
+/// so the probe counts its own arms locally — diffing the triple always
+/// read 0 while 181 no-client lines logged (probe-nightly-cred 2026-10-11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RejudgeOutcome {
+    Rejudged(usize),
+    NoClient,
+    SelectFailed,
+}
+
+/// Map one classified outcome onto the run counters (unit-tested below;
+/// each match arm in `main` constructs exactly one variant).
+fn record_rejudge_outcome(report: &mut ProbeReport, outcome: RejudgeOutcome) {
+    match outcome {
+        RejudgeOutcome::Rejudged(accepted) => {
+            report.rejudged += 1;
+            if accepted > 0 {
+                report.tail_hits += 1;
+            }
+        }
+        RejudgeOutcome::NoClient => {
+            report.rejudge_no_client += 1;
+        }
+        RejudgeOutcome::SelectFailed => {
+            report.rejudge_select_failed += 1;
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -320,7 +351,9 @@ async fn main() -> Result<()> {
 
     // Fail-open posture matches the shipped stage: embed/rank problems skip
     // the query (counted), never abort the run.
-    let failures_before = jcode::memory::MemoryManager::prefilter_rejudge_failures();
+    // Underscore-prefixed: read only inside `debug_assert!` below (compiled
+    // out in release); the probe's own arms are counted locally now.
+    let _failures_before = jcode::memory::MemoryManager::prefilter_rejudge_failures();
     let mut embed_failures: usize = 0;
     for plan in &plans {
         if !plan.engages {
@@ -369,7 +402,10 @@ async fn main() -> Result<()> {
         // Tail-only re-judge: the same fail arms the spawned hook landed
         // 2026-10-09 (no-client / select-error counted in the shared
         // triple; the no-runtime arm cannot trigger under #[tokio::main]).
-        let accepted = match jcode::jev::JevClient::new() {
+        // Counted LOCALLY via `record_rejudge_outcome`: the probe's inline
+        // re-judge bypasses the hook that owns the shared triple, so
+        // diffing it always read 0 (probe-nightly-cred 2026-10-11).
+        let outcome = match jcode::jev::JevClient::new() {
             Ok(client) => {
                 match jcode::memory_jev::select(
                     &client,
@@ -379,19 +415,19 @@ async fn main() -> Result<()> {
                 )
                 .await
                 {
-                    Ok(results) => Some(results.len()),
+                    Ok(results) => RejudgeOutcome::Rejudged(results.len()),
                     Err(e) => {
                         eprintln!("probe re-judge select failed: {e}");
-                        None
+                        RejudgeOutcome::SelectFailed
                     }
                 }
             }
             Err(e) => {
                 eprintln!("probe re-judge no Jev client: {e}");
-                None
+                RejudgeOutcome::NoClient
             }
         };
-        if let Some(accepted) = accepted {
+        if let RejudgeOutcome::Rejudged(accepted) = outcome {
             jcode::memory_log::log_prefilter_rejudge_with_source(
                 &detail.query_hash,
                 &detail.split_tag,
@@ -399,15 +435,15 @@ async fn main() -> Result<()> {
                 rate,
                 jcode::memory_log::WindowSource::Probe,
             );
-            report.rejudged += 1;
-            if accepted > 0 {
-                report.tail_hits += 1;
-            }
         }
+        record_rejudge_outcome(&mut report, outcome);
     }
+    // Shared-triple diff retained as a cross-check (hook arms in other
+    // processes may bump it mid-run); the probe's own arms are counted
+    // above, so these lines must never go DOWN relative to before.
     let failures_after = jcode::memory::MemoryManager::prefilter_rejudge_failures();
-    report.rejudge_no_client = failures_after[1] - failures_before[1];
-    report.rejudge_select_failed = failures_after[2] - failures_before[2];
+    debug_assert!(failures_after[1] >= _failures_before[1]);
+    debug_assert!(failures_after[2] >= _failures_before[2]);
 
     // Stub-build guard: all-engaged-failed means the stub `embed` bailed on
     // every query (binary without the embeddings feature). Loud stderr hint;
@@ -514,6 +550,23 @@ mod tests {
         assert!(stub_build_guard(5, 0).is_none());
         // Zero engaged (nothing ran): quiet, no divide-by-shape false alarm.
         assert!(stub_build_guard(0, 0).is_none());
+    }
+
+    #[test]
+    fn probe_rejudge_outcome_counts_each_arm_locally() {
+        // The 2026-10-11 shape: 181 no-client lines logged while the JSON
+        // field read 0 (shared-triple diff never moves for the probe's
+        // inline re-judge). Local counters must track every arm.
+        let mut report = ProbeReport::default();
+        record_rejudge_outcome(&mut report, RejudgeOutcome::NoClient);
+        record_rejudge_outcome(&mut report, RejudgeOutcome::NoClient);
+        record_rejudge_outcome(&mut report, RejudgeOutcome::SelectFailed);
+        record_rejudge_outcome(&mut report, RejudgeOutcome::Rejudged(0));
+        record_rejudge_outcome(&mut report, RejudgeOutcome::Rejudged(3));
+        assert_eq!(report.rejudge_no_client, 2, "no-client arm counted");
+        assert_eq!(report.rejudge_select_failed, 1, "select-failed arm counted");
+        assert_eq!(report.rejudged, 2, "completed rejudges counted");
+        assert_eq!(report.tail_hits, 1, "only accepted>0 counts as a hit");
     }
 
     #[test]
