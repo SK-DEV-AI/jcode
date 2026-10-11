@@ -178,6 +178,27 @@ fn plan_probes(queries: &[String], candidates: usize, min_corpus: usize, top_k: 
         .collect()
 }
 
+/// Stub-build guard: when EVERY engaged query fails to embed, the binary
+/// was built without the embeddings feature (the stub `embed` bails on
+/// every call, so the run skips all queries and logs nothing). Returns the
+/// loud stderr message for exactly that shape; `None` otherwise
+/// (partial failures stay quiet per-query, as before).
+fn stub_build_guard(engaged: usize, embed_failures: usize) -> Option<String> {
+    if engaged > 0 && embed_failures == engaged {
+        Some(format!(
+            "probe_prefilter: ALL {engaged} engaged queries failed to embed - \
+             this is the stub-build shape (binary built without the embeddings \
+             feature, so every query skips with \"Embeddings feature not \
+             compiled in this build\" and the run logs nothing). Rebuild with \
+             embeddings: cargo build --profile selfdev --features \
+             dev-bins,embeddings (release: cargo build --release --features \
+             dev-bins,embeddings)"
+        ))
+    } else {
+        None
+    }
+}
+
 /// Outcome counters for one run (printed as the report footer).
 #[derive(Debug, Default)]
 struct ProbeReport {
@@ -300,6 +321,7 @@ async fn main() -> Result<()> {
     // Fail-open posture matches the shipped stage: embed/rank problems skip
     // the query (counted), never abort the run.
     let failures_before = jcode::memory::MemoryManager::prefilter_rejudge_failures();
+    let mut embed_failures: usize = 0;
     for plan in &plans {
         if !plan.engages {
             report.skipped_small_pool += 1;
@@ -310,6 +332,7 @@ async fn main() -> Result<()> {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("probe embed failed, skipping query: {e}");
+                embed_failures += 1;
                 continue;
             }
         };
@@ -385,6 +408,13 @@ async fn main() -> Result<()> {
     let failures_after = jcode::memory::MemoryManager::prefilter_rejudge_failures();
     report.rejudge_no_client = failures_after[1] - failures_before[1];
     report.rejudge_select_failed = failures_after[2] - failures_before[2];
+
+    // Stub-build guard: all-engaged-failed means the stub `embed` bailed on
+    // every query (binary without the embeddings feature). Loud stderr hint;
+    // per-query skips above stay byte-identical.
+    if let Some(msg) = stub_build_guard(report.engaged, embed_failures) {
+        eprintln!("{msg}");
+    }
 
     println!(
         "{}",
@@ -469,6 +499,21 @@ mod tests {
         // Narrow top_k still gates: pool must exceed it too.
         let plans = plan_probes(&queries, 100, 64, 200);
         assert!(!plans[0].engages);
+    }
+
+    #[test]
+    fn probe_stub_guard_fires_only_on_all_failed() {
+        // All-failed (the stub-build shape): guard returns the loud message
+        // naming the exact rebuild.
+        let msg = stub_build_guard(5, 5).expect("all-fail must trigger the guard");
+        assert!(msg.contains("cargo build --profile selfdev --features dev-bins,embeddings"), "must name the selfdev rebuild: {msg}");
+        assert!(msg.contains("cargo build --release --features dev-bins,embeddings"), "must name the release rebuild: {msg}");
+        // Partial-fail stays quiet (per-query skips as today).
+        assert!(stub_build_guard(5, 4).is_none(), "partial-fail must stay quiet");
+        // No failures: quiet.
+        assert!(stub_build_guard(5, 0).is_none());
+        // Zero engaged (nothing ran): quiet, no divide-by-shape false alarm.
+        assert!(stub_build_guard(0, 0).is_none());
     }
 
     #[test]
