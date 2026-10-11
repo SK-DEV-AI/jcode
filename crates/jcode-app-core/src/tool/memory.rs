@@ -225,7 +225,9 @@ impl Tool for MemoryTool {
             }
             "recall" => {
                 let limit = input.limit.unwrap_or(10);
-                let scope = Self::parse_scope(input.scope.as_deref(), MemoryScope::All)?;
+                // Two-scope recall: the tool recall default is project.
+                // Pass scope=all explicitly to opt into cross-project recall.
+                let scope = Self::parse_scope(input.scope.as_deref(), MemoryScope::Project)?;
                 let mode = input.mode.as_deref().unwrap_or_else(|| {
                     if input.query.is_some() {
                         "jev"
@@ -330,7 +332,7 @@ impl Tool for MemoryTool {
                 let query = input
                     .query
                     .ok_or_else(|| anyhow::anyhow!("query required"))?;
-                let scope = Self::parse_scope(input.scope.as_deref(), MemoryScope::All)?;
+                let scope = Self::parse_scope(input.scope.as_deref(), MemoryScope::Project)?;
                 memory::set_state(MemoryState::ToolAction {
                     action: "search".into(),
                     detail: truncate_for_widget(&query, 40),
@@ -358,6 +360,8 @@ impl Tool for MemoryTool {
                 }
             }
             "list" => {
+                // Collection, not recall: list keeps the All default so
+                // audit paths never hide rows users rely on seeing.
                 let scope = Self::parse_scope(input.scope.as_deref(), MemoryScope::All)?;
                 memory::set_state(MemoryState::ToolAction {
                     action: "list".into(),
@@ -563,6 +567,10 @@ mod tests {
                 "TYPESAFE_API_KEY",
                 "AIMLAPI_API_KEY",
                 "JCODE_MEMORY_JEV_PROVIDER",
+                // Two-scope recall: the default-scope resolver reads this.
+                // Pin it hermetic so an ambient export cannot widen these
+                // public-interface tests into cross-scope reads.
+                "JCODE_MEMORY_RECALL_SCOPE",
             ];
             let previous = keys
                 .into_iter()
@@ -724,8 +732,22 @@ mod tests {
             .execute(json!({"action":"list", "scope":"all"}), ctx())
             .await
             .unwrap();
-        assert_eq!(remaining.output.matches("\n  id: ").count(), 2);
-        assert!(!remaining.output.contains("global gamma"));
+        // R3 tombstone policy: forget preserves the row (active=false) for
+        // provenance, so collection still shows 3 rows. Retrieval skips the
+        // tombstone: search must not serve it.
+        assert_eq!(remaining.output.matches("\n  id: ").count(), 3);
+        let resurrected = tool
+            .execute(
+                json!({"action":"search", "query":"local-probe global gamma", "scope":"all"}),
+                ctx(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            resurrected.output.starts_with("No memories matching"),
+            "tombstoned row must stay invisible to search: {}",
+            resurrected.output
+        );
     }
 
     /// Issue #491 regression: project-scoped remember followed by list must

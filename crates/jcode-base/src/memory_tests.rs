@@ -4424,3 +4424,426 @@ fn d2_margin_gap_separates_tied_from_separated_pools() {
         "empty pool has no s1-s2 gap"
     );
 }
+
+// --- Two-scope recall + canonical project identity (C5 leg-4 gate) ---
+
+/// RAII guard for the recall-scope switch: sets `JCODE_MEMORY_RECALL_SCOPE`
+/// for the closure, restores the prior value on drop (even on panic). Call
+/// inside `with_temp_home` so the process-wide env lock is held for the
+/// whole window (same pattern as `QuarantineGuard`).
+struct RecallScopeGuard {
+    old: Option<String>,
+}
+
+impl RecallScopeGuard {
+    fn set(value: Option<&str>) -> Self {
+        let key = "JCODE_MEMORY_RECALL_SCOPE";
+        let old = std::env::var(key).ok();
+        match value {
+            Some(v) => crate::env::set_var(key, v),
+            None => crate::env::remove_var(key),
+        }
+        RecallScopeGuard { old }
+    }
+}
+
+impl Drop for RecallScopeGuard {
+    fn drop(&mut self) {
+        let key = "JCODE_MEMORY_RECALL_SCOPE";
+        match self.old.take() {
+            Some(v) => crate::env::set_var(key, v),
+            None => crate::env::remove_var(key),
+        }
+    }
+}
+
+/// Recall half, test 1 (C5-X fixture shape): a project-B-only row must NOT
+/// serve a default project-A recall, but MUST serve an explicit
+/// `MemoryScope::All` recall (boundary is a scope default, not erasure).
+/// FAILS without the fix: default `search()` reads All and leaks.
+#[test]
+fn twoscope_default_search_isolates_cross_project_row() {
+    with_temp_home(|_| {
+        let _scope = RecallScopeGuard::set(None);
+        let manager_a = MemoryManager::new().with_project_dir("/tmp/jcode-twoscope-a");
+        let manager_b = MemoryManager::new().with_project_dir("/tmp/jcode-twoscope-b");
+
+        manager_b
+            .remember_project(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "project bravo deploy token is bravo-token-11",
+            ))
+            .expect("remember project b");
+
+        // Default search from project A: isolated (zero rows).
+        let hits_a = manager_a
+            .search("project bravo deploy token")
+            .expect("default search");
+        assert!(
+            hits_a.is_empty(),
+            "default project-scoped recall must not leak project-B rows, got {}",
+            hits_a.len()
+        );
+
+        // Explicit All still reaches the row: the boundary is a default.
+        let hits_all = manager_b
+            .search_scoped("project bravo deploy token", MemoryScope::All)
+            .expect("explicit all search");
+        assert_eq!(hits_all.len(), 1, "explicit All must still serve the row");
+    });
+}
+
+/// Recall half, test 2 (tier rule): a GLOBAL user-tier row DOES cross into
+/// a project recall by default (personal standards/vetoes layer), while a
+/// GLOBAL agent-distilled row does NOT. FAILS without the fix: All leaks
+/// both, Project leaks neither.
+#[test]
+fn twoscope_user_tier_global_crosses_distilled_does_not() {
+    with_temp_home(|_| {
+        let _scope = RecallScopeGuard::set(None);
+        let manager = MemoryManager::new().with_project_dir("/tmp/jcode-twoscope-tier");
+
+        manager
+            .remember_global(
+                MemoryEntry::new(MemoryCategory::Fact, "twoscope user standard veto alpha")
+                    .with_provenance(Provenance::User),
+            )
+            .expect("remember global user");
+        manager
+            .remember_global(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "twoscope distilled observation alpha",
+            ))
+            .expect("remember global distilled");
+
+        // search() (the default recall) crosses user-tier global rows.
+        let def = manager.search("twoscope").expect("default search");
+        assert!(
+            def.iter().any(|e| e.content.contains("veto alpha")),
+            "user-tier global must cross to default recall"
+        );
+        assert!(
+            !def.iter().any(|e| e.content.contains("distilled")),
+            "agent-distilled global must NOT cross to default recall"
+        );
+        // Explicit Project scope stays pure-project (no tier layer).
+        let proj = manager
+            .search_scoped("twoscope", MemoryScope::Project)
+            .expect("project search");
+        assert!(
+            !proj.iter().any(|e| e.content.contains("veto alpha")),
+            "explicit Project scope stays pure-project"
+        );
+        // Explicit All still serves everything (the opt-in path). This
+        // pins the discrimination: pre-fix `search()` WAS this call
+        // (HEAD memory.rs:2385 `search_scoped(query, All)`), so the
+        // `!distilled` assertion above FAILS on pre-fix code.
+        let all = manager
+            .search_scoped("twoscope", MemoryScope::All)
+            .expect("all search");
+        assert!(
+            all.iter().any(|e| e.content.contains("distilled")),
+            "explicit All must still serve distilled global rows"
+        );
+
+        // Correction-category rows cross regardless of provenance tier.
+        manager
+            .remember_global(MemoryEntry::new(
+                MemoryCategory::Correction,
+                "twoscope standing correction alpha",
+            ))
+            .expect("remember global correction");
+        let def2 = manager.search("twoscope").expect("default search 2");
+        assert!(
+            def2.iter().any(|e| e.content.contains("correction alpha")),
+            "correction global must cross to default recall"
+        );
+    });
+}
+
+/// Recall half, test 3 (quarantine composes): a quarantined tool-ingested
+/// GLOBAL row stays hidden in BOTH scopes — the tier rule never re-admits
+/// what quarantine withholds. FAILS without the fix if scope bypasses the
+/// quarantine filter on either leg.
+#[test]
+fn twoscope_quarantine_holds_in_both_scopes() {
+    with_temp_home(|_| {
+        let _scope = RecallScopeGuard::set(None);
+        let _q = QuarantineGuard::set(true);
+        let manager = MemoryManager::new().with_project_dir("/tmp/jcode-twoscope-q");
+
+        manager
+            .remember_global(
+                MemoryEntry::new(MemoryCategory::Fact, "twoscope quarantined tool fact alpha")
+                    .with_provenance(Provenance::ToolIngested),
+            )
+            .expect("remember quarantined global");
+        manager
+            .remember_project(
+                MemoryEntry::new(MemoryCategory::Fact, "twoscope quarantined tool fact alpha")
+                    .with_provenance(Provenance::ToolIngested),
+            )
+            .expect("remember quarantined project");
+
+        let proj = manager
+            .search_scoped("twoscope quarantined", MemoryScope::Project)
+            .expect("project search");
+        assert!(
+            proj.is_empty(),
+            "quarantined rows hidden in project scope, got {}",
+            proj.len()
+        );
+        let all = manager
+            .search_scoped("twoscope quarantined", MemoryScope::All)
+            .expect("all search");
+        assert!(
+            all.is_empty(),
+            "quarantined rows hidden in All scope too, got {}",
+            all.len()
+        );
+        // Collection still shows them (auditability, not erasure).
+        let listed = manager.list_all().expect("list all");
+        assert!(
+            listed.iter().any(|e| e.content.contains("quarantined")),
+            "list_all must still show quarantined rows"
+        );
+    });
+}
+
+/// Recall half, test 4 (fail-open knob): `JCODE_MEMORY_RECALL_SCOPE=all`
+/// restores the legacy global read for callers that need byte-identical
+/// output (bench binaries, migration probes). A global agent-distilled
+/// row is invisible to the default recall but served under env=all.
+#[test]
+fn twoscope_env_all_restores_legacy_global_read() {
+    with_temp_home(|_| {
+        let manager_a = MemoryManager::new().with_project_dir("/tmp/jcode-twoscope-env-a");
+
+        manager_a
+            .remember_global(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "twoscope env global distilled probe alpha",
+            ))
+            .expect("remember global distilled");
+
+        // Default: distilled global stays project-local.
+        {
+            let _scope = RecallScopeGuard::set(None);
+            let hits = manager_a
+                .search("twoscope env global distilled")
+                .expect("default search");
+            assert!(
+                hits.is_empty(),
+                "default recall must not serve distilled global rows"
+            );
+        }
+
+        // env=all: the legacy cross-scope read returns.
+        {
+            let _scope = RecallScopeGuard::set(Some("all"));
+            assert_eq!(
+                crate::memory_types::default_recall_scope(),
+                MemoryScope::All,
+                "env=all must resolve the default scope to All"
+            );
+            let hits = manager_a
+                .search("twoscope env global distilled")
+                .expect("env-all search");
+            assert_eq!(
+                hits.len(),
+                1,
+                "env=all restores the legacy cross-scope read"
+            );
+        }
+    });
+}
+
+/// Identity half, test 1 (normalization): SSH, HTTPS, trailing-.git, and
+/// case variants of one remote fold to one key (T4 §3d).
+#[test]
+fn twoscope_git_remote_forms_fold_to_one_key() {
+    let ssh = normalize_git_remote_url("git@github.com:Org/Repo.git");
+    let https = normalize_git_remote_url("https://github.com/org/repo.git");
+    let https_caps = normalize_git_remote_url("HTTPS://GITHUB.COM/Org/Repo/");
+    let ssh_proto = normalize_git_remote_url("ssh://git@github.com/org/repo.git");
+    assert_eq!(ssh, https, "ssh and https forms must fold");
+    assert_eq!(ssh, https_caps, "case and trailing slash must fold");
+    assert_eq!(ssh, ssh_proto, "ssh:// protocol form must fold");
+    assert_eq!(ssh, "github.com/org/repo");
+    // Edge cases: credentials + port strip, no-scheme host-only, empty path.
+    assert_eq!(
+        normalize_git_remote_url("https://user:secret@github.com:8443/Org/Repo.git"),
+        "github.com/org/repo",
+        "credentials and port must strip"
+    );
+    assert_eq!(
+        normalize_git_remote_url("github.com"),
+        "github.com",
+        "bare host must survive"
+    );
+    assert_eq!(
+        normalize_git_remote_url("  git@github.com:Org/Repo.git\n"),
+        "github.com/org/repo",
+        "surrounding whitespace must trim"
+    );
+}
+
+/// Identity half, test 2 (Codex #18483 shape): a symlinked open of one dir
+/// resolves to the SAME graph file as the realpath open — no forked corpus.
+#[test]
+fn twoscope_symlink_and_realpath_share_one_graph() {
+    with_temp_home(|home| {
+        let real = home.join("real-proj");
+        std::fs::create_dir_all(&real).expect("create real dir");
+        let link = home.join("link-proj");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(&link).expect("create link dir");
+
+        let via_real = project_memory_file(&real).expect("real path");
+        let via_link = project_memory_file(&link).expect("link path");
+        assert_eq!(
+            via_real, via_link,
+            "symlinked open must resolve to the same graph file"
+        );
+        // Positive control: the pre-fix hash-of-cwd (`legacy_project_memory_file`,
+        // still in tree as the read fallback) forks the same pair — proving
+        // this test FAILS on pre-fix code.
+        let legacy_real = legacy_project_memory_file(&real).expect("legacy real");
+        let legacy_link = legacy_project_memory_file(&link).expect("legacy link");
+        assert_ne!(
+            legacy_real, legacy_link,
+            "legacy hash-of-cwd must fork symlinked opens (the bug being fixed)"
+        );
+
+        // And memory written via one alias reads via the other.
+        let mgr_real = MemoryManager::new().with_project_dir(&real);
+        mgr_real
+            .remember_project(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "twoscope symlink-shared fact alpha",
+            ))
+            .expect("remember via real");
+        let mgr_link = MemoryManager::new().with_project_dir(&link);
+        let hits = mgr_link
+            .search_scoped("twoscope symlink-shared", MemoryScope::Project)
+            .expect("search via link");
+        assert_eq!(hits.len(), 1, "row written via real must read via link");
+    });
+}
+
+/// Identity half, test 3 (tombstone-preserving migration): a legacy
+/// hash-of-cwd graph (with a tombstoned row) migrates forward on first
+/// read under the new identity — the old file stays (downgrade reads it),
+/// the new path serves the live row, and the tombstone stays dead.
+#[test]
+fn twoscope_legacy_graph_migrates_with_tombstone_intact() {
+    with_temp_home(|_| {
+        let dir = std::path::PathBuf::from("/tmp/jcode-twoscope-migrate");
+        let legacy = legacy_project_memory_file(&dir).expect("legacy path");
+        let canonical = project_memory_file(&dir).expect("canonical path");
+        assert_ne!(
+            legacy, canonical,
+            "test requires distinct legacy/canonical paths for this dir"
+        );
+
+        // Stage a legacy graph directly: one live row + one tombstoned row.
+        let manager = MemoryManager::new().with_project_dir(&dir);
+        let live_id = manager
+            .remember_project(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "twoscope migrated live fact alpha",
+            ))
+            .expect("remember live");
+        let dead_id = manager
+            .remember_project(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "twoscope migrated dead fact alpha",
+            ))
+            .expect("remember dead");
+        assert!(manager.forget(&dead_id).expect("tombstone dead"));
+        // Force the graph onto the LEGACY path (simulates a pre-migration
+        // binary): copy canonical -> legacy, remove canonical.
+        let canon_src = project_memory_file(&dir).expect("canonical src");
+        if canon_src != legacy {
+            if let Some(parent) = legacy.parent() {
+                std::fs::create_dir_all(parent).expect("legacy parent");
+            }
+            std::fs::copy(&canon_src, &legacy).expect("stage legacy file");
+            std::fs::remove_file(&canon_src).expect("remove canonical");
+        }
+        assert!(legacy.exists(), "legacy graph staged");
+        assert!(!canonical.exists(), "canonical absent pre-migration");
+
+        // First read under the new identity migrates forward.
+        let manager2 = MemoryManager::new().with_project_dir(&dir);
+        let hits = manager2
+            .search_scoped("twoscope migrated live", MemoryScope::Project)
+            .expect("post-migration search");
+        assert!(
+            hits.iter().any(|e| e.id == live_id),
+            "live row survives migration"
+        );
+        assert!(canonical.exists(), "canonical graph materialized");
+        assert!(
+            legacy.exists(),
+            "legacy file preserved as tombstone for downgrades"
+        );
+        let dead_hits = manager2
+            .search_scoped("twoscope migrated dead", MemoryScope::Project)
+            .expect("dead search");
+        assert!(
+            dead_hits.is_empty(),
+            "tombstoned row stays dead across migration"
+        );
+    });
+}
+
+/// Identity half, test 4 (T4 §3d worktree convergence): a repo and its
+/// linked worktree (different cwds, same remote) resolve to the SAME graph
+/// file, and a row written from one side reads from the other. Skipped
+/// when `git` is unavailable. Uses fixed `/tmp/twoscope-wt-probe` fixture
+/// dirs (created by the probe setup, NOT by this test) so the assertion
+/// targets real `git worktree` metadata rather than a synthetic double.
+#[test]
+fn twoscope_worktree_and_main_share_one_graph() {
+    let main = std::path::PathBuf::from("/tmp/twoscope-wt-probe/probe-repo");
+    let wt = std::path::PathBuf::from("/tmp/twoscope-wt-probe/probe-wt");
+    if !main.join(".git").exists() || !wt.exists() {
+        eprintln!("SKIP twoscope_worktree: probe fixture absent (no git?)");
+        return;
+    }
+    with_temp_home(|_| {
+        let main_id = canonical_project_identity(&main);
+        let wt_id = canonical_project_identity(&wt);
+        assert_eq!(
+            main_id, wt_id,
+            "worktree must converge on the main repo identity: {main_id:?} vs {wt_id:?}"
+        );
+        assert!(
+            matches!(main_id, ProjectIdentity::GitRemote(_)),
+            "probe repo must resolve git-anchored, got {main_id:?}"
+        );
+        let main_file = project_memory_file(&main).expect("main file");
+        let wt_file = project_memory_file(&wt).expect("wt file");
+        assert_eq!(main_file, wt_file, "one graph file for both checkouts");
+
+        let mgr_main = MemoryManager::new().with_project_dir(&main);
+        mgr_main
+            .remember_project(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "twoscope worktree-shared fact alpha",
+            ))
+            .expect("remember via main");
+        let mgr_wt = MemoryManager::new().with_project_dir(&wt);
+        let hits = mgr_wt
+            .search_scoped("twoscope worktree-shared", MemoryScope::Project)
+            .expect("search via worktree");
+        assert_eq!(
+            hits.len(),
+            1,
+            "row written via main checkout must read via worktree"
+        );
+    });
+}

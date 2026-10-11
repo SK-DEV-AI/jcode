@@ -1562,6 +1562,7 @@ pub enum MemorySubcommand {
     Search {
         query: String,
         semantic: bool,
+        scope: String,
     },
     Export {
         output: String,
@@ -1644,11 +1645,36 @@ async fn run_memory_command_for_dir(
             }
         }
 
-        MemorySubcommand::Search { query, semantic } => {
-            if semantic {
-                match crate::memory_jev::recall(&manager, &query, 20, memory::MemoryScope::All)
-                    .await
+        MemorySubcommand::Search {
+            query,
+            semantic,
+            scope,
+        } => {
+            // Two-scope recall: the CLI search scope flag resolves against
+            // the process env. An explicit --scope all/global opts into
+            // cross-project recall; the default "project" resolves via the
+            // env knob so JCODE_MEMORY_RECALL_SCOPE=all restores the legacy
+            // global read without touching the flag.
+            let recall_scope = match scope.trim().to_ascii_lowercase().as_str() {
+                "all" => memory::MemoryScope::All,
+                "global" => memory::MemoryScope::Global,
+                "project" => match std::env::var("JCODE_MEMORY_RECALL_SCOPE")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str()
                 {
+                    "all" => memory::MemoryScope::All,
+                    "global" => memory::MemoryScope::Global,
+                    _ => memory::MemoryScope::Project,
+                },
+                other => {
+                    eprintln!("Unknown scope '{other}'; expected project, global, or all.");
+                    return Ok(());
+                }
+            };
+            if semantic {
+                match crate::memory_jev::recall(&manager, &query, 20, recall_scope).await {
                     Ok(results) => {
                         if results.is_empty() {
                             println!("No memories found matching '{}'", query);
@@ -1683,7 +1709,7 @@ async fn run_memory_command_for_dir(
                     }
                 }
             } else {
-                match manager.search(&query) {
+                match manager.search_scoped(&query, recall_scope) {
                     Ok(results) => {
                         if results.is_empty() {
                             println!("No memories found matching '{}'", query);

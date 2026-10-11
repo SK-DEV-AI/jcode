@@ -776,9 +776,15 @@ fn resolve_resume_id(resume_id: &str) -> Result<String> {
 fn map_memory_subcommand(subcmd: MemoryCommand) -> commands::MemorySubcommand {
     match subcmd {
         MemoryCommand::List { scope, tag } => commands::MemorySubcommand::List { scope, tag },
-        MemoryCommand::Search { query, semantic } => {
-            commands::MemorySubcommand::Search { query, semantic }
-        }
+        MemoryCommand::Search {
+            query,
+            semantic,
+            scope,
+        } => commands::MemorySubcommand::Search {
+            query,
+            semantic,
+            scope,
+        },
         MemoryCommand::Export { output, scope } => {
             commands::MemorySubcommand::Export { output, scope }
         }

@@ -1232,6 +1232,13 @@ pub(crate) enum MemoryCommand {
         /// Use Jev relevance decisions instead of local keyword search (requires Jev access)
         #[arg(short, long)]
         semantic: bool,
+
+        /// Recall scope (project, global, all). Default is project-scoped
+        /// recall; pass --scope all to opt into explicit cross-project
+        /// recall (two-scope recall). Env JCODE_MEMORY_RECALL_SCOPE=all
+        /// opts the whole process in when the flag is left at default.
+        #[arg(long, default_value = "project")]
+        scope: String,
     },
 
     /// Export memories to a JSON file

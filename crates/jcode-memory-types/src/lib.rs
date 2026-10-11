@@ -263,8 +263,61 @@ pub fn tool_ingested_quarantine_on() -> bool {
 /// Apply at recall points ONLY — never collection: `list_all` must still
 /// show quarantined rows (auditability), and quarantine is a recall filter,
 /// not erasure.
+///
+/// Quarantine composes with scope (two-scope recall): a quarantined row
+/// stays hidden in BOTH project and global recall. Scope never re-admits
+/// what quarantine withholds.
 pub fn recall_visible(entry: &MemoryEntry) -> bool {
     entry.active && !(tool_ingested_quarantine_on() && entry.provenance == Provenance::ToolIngested)
+}
+
+/// Default recall scope (two-scope recall, T4 §3c).
+///
+/// Conservative default: project-scoped recall. Global becomes an explicit
+/// opt-in per query class. Exact-match env `JCODE_MEMORY_RECALL_SCOPE`:
+/// `"all"` or `"global"` opts the process into cross-project recall;
+/// anything else (including unset and garbage) resolves to project.
+/// Fail-open toward the OLD behavior lives one layer up: callers that must
+/// preserve byte-identical legacy output pass `MemoryScope::All` explicitly
+/// (bench binaries, migration probes) rather than flipping this default.
+pub fn default_recall_scope() -> MemoryScope {
+    match std::env::var("JCODE_MEMORY_RECALL_SCOPE")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "all" => MemoryScope::All,
+        "global" => MemoryScope::Global,
+        _ => MemoryScope::Project,
+    }
+}
+
+/// Cross-scope tier rule: which GLOBAL rows may surface in a project-scoped
+/// recall (T4 §3c: "All only for user-tier + corrections profile?").
+///
+/// Cross by default: user-stated rows (personal standards, vetoes — the
+/// kodelyth global-layer case) and the R5 stable-profile categories
+/// (Preference + Correction: standing instructions and behavioral
+/// constraints). Agent-distilled Facts and Entities stay project-local
+/// unless the caller passes `MemoryScope::All` explicitly. Quarantine
+/// still applies first: a quarantined tool-ingested row never crosses
+/// even when its tier would allow it (see [`recall_visible`]).
+///
+/// Conservative posture: global Preferences are exactly the rows existing
+/// callers rely on surfacing (the always-on profile leg), so hiding them
+/// by default would break the migration contract. The rows that stop
+/// crossing are low-tier Facts/Entities (distilled or tool-ingested) —
+/// the MINJA/MemoryGraft surface.
+pub fn global_crosses_to_project(entry: &MemoryEntry) -> bool {
+    if !recall_visible(entry) {
+        return false;
+    }
+    matches!(entry.provenance, Provenance::User)
+        || matches!(
+            entry.category,
+            MemoryCategory::Preference | MemoryCategory::Correction
+        )
 }
 
 /// Secret-bearing detector (R11 privacy pass).

@@ -167,7 +167,10 @@ impl Agent {
                 .unwrap_or_default();
             if let Some(profile) = manager.get_profile_memories_scoped(
                 crate::memory::MEMORY_PROFILE_MAX_ENTRIES,
-                crate::memory::MemoryScope::All,
+                // Two-scope recall: the always-on profile leg is repo-local
+                // standing instructions. Cross-project standards cross only
+                // via the tier rule when the caller passes an explicit scope.
+                crate::memory::default_recall_scope(),
             ) {
                 split.static_part.push_str("\n\n");
                 split.static_part.push_str(&profile);

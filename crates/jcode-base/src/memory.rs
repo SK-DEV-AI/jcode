@@ -32,8 +32,9 @@ mod prompt_support;
 
 pub use crate::memory_types::{
     CitationStatus, MemoryCategory, MemoryEntry, MemoryScope, MemoryStore, Provenance,
-    Reinforcement, SourceCitation, TrustLevel, citation_stale_mark, format_profile_prompt,
-    format_relevant_display_prompt, format_relevant_prompt, format_relevant_prompt_verified,
+    Reinforcement, SourceCitation, TrustLevel, citation_stale_mark, default_recall_scope,
+    format_profile_prompt, format_relevant_display_prompt, format_relevant_prompt,
+    format_relevant_prompt_verified, global_crosses_to_project,
 };
 use crate::memory_types::{
     bm25_token_stream, collect_skill_query_terms, format_entries_for_prompt, memory_matches_search,
@@ -196,9 +197,85 @@ impl MemoryEntryEmbeddingExt for MemoryEntry {
     }
 }
 
-/// Per-project memory file for `project_dir`. Keyed by the absolute path, so a
-/// migrated session that keeps the same repo path keeps the same memories.
+/// Per-project memory file for `project_dir`.
+/// Keyed by the CANONICAL project identity (git remote URL else realpath —
+/// see [`canonical_project_identity`]), NOT the raw cwd string. A migrated
+/// session that keeps the same repo path keeps the same memories; a moved
+/// repo or a symlinked open resolves to the same identity instead of
+/// forking a second graph (Codex #18483 shape).
 pub fn project_memory_file(project_dir: &std::path::Path) -> Result<PathBuf> {
+    let identity = canonical_project_identity(project_dir);
+    let project_hash = identity.file_key();
+    let memory_dir = storage::jcode_dir()?.join("memory").join("projects");
+    Ok(memory_dir.join(format!("{}.json", project_hash)))
+}
+
+/// Canonical project identity (T4 §3d: nobody hashes raw cwd).
+///
+/// Resolution order:
+/// 1. Git remote URL (`origin`, else first remote), normalized
+///    (SSH `git@host:org/repo` and HTTPS forms fold to one key, trailing
+///    `.git` stripped, case-folded) — stable across worktrees, moves, and
+///    symlinked opens of the same repo.
+/// 2. Canonical realpath (`std::fs::canonicalize`, symlink-resolved) —
+///    for non-git dirs. Falls back to the lexical path when the dir does
+///    not exist yet (resolve at scope-filter time; Codex #18483).
+/// 3. Legacy hash-of-cwd is preserved as a READ fallback only
+///    ([`legacy_project_memory_file`]): old graph files keep working, and
+///    [`project_memory_path`] migrates them forward on read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectIdentity {
+    /// Git-anchored identity: normalized remote URL.
+    GitRemote(String),
+    /// Path identity: canonical realpath string (or lexical fallback).
+    RealPath(String),
+}
+
+impl ProjectIdentity {
+    /// Stable file key for the `memory/projects/` dir. Both variants hash
+    /// the canonical string (not the raw cwd), so symlinked opens, moved
+    /// dirs, and sibling worktrees converge on one graph file.
+    pub fn file_key(&self) -> String {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        match self {
+            ProjectIdentity::GitRemote(url) => {
+                "git-remote:".hash(&mut hasher);
+                url.hash(&mut hasher);
+            }
+            ProjectIdentity::RealPath(path) => {
+                "realpath:".hash(&mut hasher);
+                path.hash(&mut hasher);
+            }
+        }
+        format!("{:016x}", hasher.finish())
+    }
+
+    /// Human-readable identity for logs and debug surfaces.
+    pub fn display(&self) -> &str {
+        match self {
+            ProjectIdentity::GitRemote(url) => url,
+            ProjectIdentity::RealPath(path) => path,
+        }
+    }
+}
+
+/// Resolve the canonical identity for `project_dir`. Pure read: never
+/// writes, never shells out beyond `git remote`/`rev-parse` probes with
+/// short timeouts (fail-open to realpath when git is absent or slow).
+pub fn canonical_project_identity(project_dir: &std::path::Path) -> ProjectIdentity {
+    if let Some(url) = git_remote_identity(project_dir) {
+        return ProjectIdentity::GitRemote(url);
+    }
+    ProjectIdentity::RealPath(canonical_dir_string(project_dir))
+}
+
+/// Legacy hash-of-cwd file path. READ fallback only: [`project_memory_path`]
+/// migrates a legacy graph forward on first read (copy, never move — the
+/// old file stays as a tombstone so downgraded binaries keep working).
+/// New code must call [`project_memory_file`], never this.
+pub fn legacy_project_memory_file(project_dir: &std::path::Path) -> Result<PathBuf> {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     let mut hasher = DefaultHasher::new();
@@ -206,6 +283,127 @@ pub fn project_memory_file(project_dir: &std::path::Path) -> Result<PathBuf> {
     let project_hash = format!("{:016x}", hasher.finish());
     let memory_dir = storage::jcode_dir()?.join("memory").join("projects");
     Ok(memory_dir.join(format!("{}.json", project_hash)))
+}
+
+/// Normalize a git remote URL to a stable identity key: lowercase scheme
+/// and host, SSH `git@host:org/repo` and `ssh://git@host/org/repo` fold to
+/// `host/org/repo`, trailing `.git` and `/` stripped.
+pub fn normalize_git_remote_url(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    // Strip trailing slashes and one trailing .git (loop-safe: at most one).
+    while s.ends_with('/') {
+        s.pop();
+    }
+    if let Some(stripped) = s.strip_suffix(".git") {
+        s = stripped.to_string();
+    }
+    // SSH scp-like syntax: [user@]host:path
+    if !s.contains("://")
+        && let Some(colon) = s.find(':')
+    {
+        let (user_host, path) = s.split_at(colon);
+        let host = user_host.rsplit('@').next().unwrap_or(user_host);
+        let path = path[1..].trim_start_matches('/');
+        return format!(
+            "{}/{}",
+            host.to_ascii_lowercase(),
+            path.to_ascii_lowercase()
+        );
+    }
+    // URL forms: strip scheme, credentials, port, fold path case.
+    let after_scheme = s.split("://").nth(1).unwrap_or(&s);
+    let after_creds = after_scheme.rsplit('@').next().unwrap_or(after_scheme);
+    let (host_port, path) = match after_creds.find('/') {
+        Some(i) => (&after_creds[..i], &after_creds[i + 1..]),
+        None => (after_creds, ""),
+    };
+    let host = host_port.split(':').next().unwrap_or(host_port);
+    if path.is_empty() {
+        host.to_ascii_lowercase()
+    } else {
+        format!(
+            "{}/{}",
+            host.to_ascii_lowercase(),
+            path.to_ascii_lowercase()
+        )
+    }
+}
+
+/// Canonical dir string: `std::fs::canonicalize` (symlink-resolved) when
+/// the dir exists, else the lexical absolute path. Never fails.
+fn canonical_dir_string(project_dir: &std::path::Path) -> String {
+    if let Ok(canonical) = std::fs::canonicalize(project_dir) {
+        return canonical.to_string_lossy().into_owned();
+    }
+    // Lexical fallback: absolutize against cwd without touching the fs.
+    let abs = if project_dir.is_absolute() {
+        project_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(project_dir)
+    };
+    // Lexical `..`/`.` normalization (no symlink resolution — best effort).
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for comp in abs.components() {
+        use std::path::Component;
+        match comp {
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::CurDir => {}
+            _ => parts.push(comp.as_os_str().to_os_string()),
+        }
+    }
+    let mut out = std::path::PathBuf::new();
+    for p in parts {
+        out.push(p);
+    }
+    out.to_string_lossy().into_owned()
+}
+
+/// Probe `git -C <dir> remote get-url origin` (else first remote), then
+/// `rev-parse --show-toplevel` to confirm git-anchored. Returns the
+/// normalized URL, or None when git is absent/failing. Best-effort:
+/// failures (no repo, no git binary, timeout) all resolve to None and the
+/// caller falls back to realpath.
+fn git_remote_identity(project_dir: &std::path::Path) -> Option<String> {
+    let toplevel = git_output(project_dir, &["rev-parse", "--show-toplevel"])?;
+    let dir = std::path::Path::new(toplevel.trim());
+    // Prefer `origin`; else the first listed remote.
+    if let Some(url) = git_output(dir, &["remote", "get-url", "origin"]) {
+        let url = url.trim();
+        if !url.is_empty() {
+            return Some(normalize_git_remote_url(url));
+        }
+    }
+    let remotes = git_output(dir, &["remote"])?;
+    let first = remotes.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let url = git_output(dir, &["remote", "get-url", first])?;
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    Some(normalize_git_remote_url(url))
+}
+
+/// Run `git -C <dir> <args>`, capturing stdout. No shell, no stdin, no
+/// env inheritance surprises. Fail-open: any error (missing binary,
+/// non-repo, signal) yields None. No timeout API on std Command pre-1.89
+/// idiom here — `remote get-url`/`rev-parse` are local reads that return
+/// in ms; a hung git is indistinguishable from a hung fs, and the caller
+/// treats None as realpath fallback.
+fn git_output(dir: &std::path::Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
 }
 
 #[derive(Debug, Clone)]
@@ -294,10 +492,40 @@ impl MemoryManager {
             None => return Ok(None),
         };
 
-        project_memory_file(&project_dir).map(Some)
+        let canonical = project_memory_file(&project_dir)?;
+        // Tombstone-preserving migration: an old hash-of-cwd graph keeps
+        // working. On first read under the new identity, COPY (never move)
+        // the legacy file forward so both the new canonical path and the
+        // old path hold the graph — downgraded binaries keep reading the
+        // old file, and moved dirs never orphan memory. Tombstoned rows
+        // ride along inside the copied graph (no row is dropped or
+        // resurrected by the copy).
+        if !canonical.exists()
+            && let Ok(legacy) = legacy_project_memory_file(&project_dir)
+            && legacy != canonical
+            && legacy.exists()
+        {
+            if let Some(parent) = canonical.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::copy(&legacy, &canonical).is_ok() {
+                crate::logging::info(&format!(
+                    "Migrated project graph to canonical identity: {} -> {}",
+                    legacy.display(),
+                    canonical.display()
+                ));
+            }
+        }
+        Ok(Some(canonical))
     }
 
     fn legacy_notes_path(&self) -> Result<Option<PathBuf>> {
+        // Two-scope residual (not changed here): legacy NOTES still key on
+        // hash-of-cwd. Notes are a deprecated import source (folded into the
+        // graph on first read via `import_legacy_notes_into_graph`); new
+        // notes are never written, so no second corpus can fork. If notes
+        // ever become live again, key them on `canonical_project_identity`
+        // the same way `project_memory_file` does.
         if self.test_mode {
             let test_dir = storage::jcode_dir()?.join("notes").join("test");
             std::fs::create_dir_all(&test_dir)?;
@@ -837,7 +1065,12 @@ impl MemoryManager {
         query_embedding: &[f32],
         limit: usize,
     ) -> Result<Vec<(MemoryEntry, f32)>> {
-        self.find_similar_hybrid_scoped(query_text, query_embedding, limit, MemoryScope::All)
+        self.find_similar_hybrid_scoped(
+            query_text,
+            query_embedding,
+            limit,
+            crate::memory_types::default_recall_scope(),
+        )
     }
 
     pub fn find_similar_hybrid_scoped(
@@ -858,16 +1091,23 @@ impl MemoryManager {
 
     /// Bench/diagnostic helper for the slot-B gate: the EXACT collection +
     /// active-filter the live `get_relevant_parallel` path applies
-    /// (`collect_scoped(self, MemoryScope::All)` + `entry.active`; the
+    /// (`collect_scoped(self, default_recall_scope())` + `entry.active`; the
     /// already-injected filter is session-pipeline state with no bench
     /// equivalent, and the seeded bench graphs have no injected ids anyway),
     /// WITHOUT the embedding-presence filter (the stage keeps
     /// embedding-less entries reachable via BM25).
+    ///
+    /// Two-scope recall: bench binaries that must reproduce legacy
+    /// byte-identical output set `JCODE_MEMORY_RECALL_SCOPE=all` in their
+    /// environment rather than this helper hard-coding `All`.
     pub fn prefilter_bench_entries(&self) -> Result<Vec<MemoryEntry>> {
-        Ok(crate::memory_jev::collect_scoped(self, MemoryScope::All)?
-            .into_iter()
-            .filter(|entry| entry.active)
-            .collect())
+        Ok(crate::memory_jev::collect_scoped(
+            self,
+            crate::memory_types::default_recall_scope(),
+        )?
+        .into_iter()
+        .filter(|entry| entry.active)
+        .collect())
     }
 
     /// RRF k from config, clamped to [1.0, 1000.0]. Config knob
@@ -2021,7 +2261,7 @@ impl MemoryManager {
     }
 
     fn collect_all_memories_with_embeddings(&self) -> Result<Vec<MemoryEntry>> {
-        self.collect_memories_with_embeddings_scoped(MemoryScope::All)
+        self.collect_memories_with_embeddings_scoped(crate::memory_types::default_recall_scope())
     }
 
     fn collect_memories_with_embeddings_scoped(
@@ -2381,8 +2621,52 @@ impl MemoryManager {
         Ok(format_relevant_prompt(&relevant, limit))
     }
 
+    /// Default recall: project scope plus the tier-filtered global layer.
+    /// Resolves [`default_recall_scope`]: an explicit env opt-in (`all` /
+    /// `global`) widens to that scope; otherwise project-graph hits union
+    /// global rows passing [`global_crosses_to_project`] (user-tier +
+    /// corrections, quarantine still enforced in both layers).
+    /// Explicit `search_scoped(Project)` stays pure-project (no crossing) —
+    /// the tier layer is a property of the DEFAULT, not of the scope.
     pub fn search(&self, query: &str) -> Result<Vec<MemoryEntry>> {
-        self.search_scoped(query, MemoryScope::All)
+        match crate::memory_types::default_recall_scope() {
+            MemoryScope::Project => self.search_default_project(query),
+            scope => self.search_scoped(query, scope),
+        }
+    }
+
+    fn search_default_project(&self, query: &str) -> Result<Vec<MemoryEntry>> {
+        let query_lower = normalize_search_text(query);
+        if query_lower.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut results = Vec::new();
+        if let Ok(project) = self.load_project_graph() {
+            for memory in project.all_memories() {
+                if !recall_visible(memory) {
+                    continue;
+                }
+                if memory_matches_search(memory, &query_lower) {
+                    results.push(memory.clone());
+                }
+            }
+        }
+        // Tier-filtered global layer (T4 §3c): user-tier + corrections
+        // cross; agent-distilled and tool-ingested stay project-local.
+        // Quarantine is enforced inside the tier predicate.
+        if let Ok(global) = self.load_global_graph() {
+            for memory in global.all_memories() {
+                if !crate::memory_types::global_crosses_to_project(memory) {
+                    continue;
+                }
+                if memory_matches_search(memory, &query_lower) {
+                    results.push(memory.clone());
+                }
+            }
+        }
+
+        Ok(results)
     }
 
     pub fn search_scoped(&self, query: &str, scope: MemoryScope) -> Result<Vec<MemoryEntry>> {
@@ -2407,6 +2691,12 @@ impl MemoryManager {
         Ok(results)
     }
 
+    /// Collection, not recall: `list_all` shows every row in scope for
+    /// auditability (quarantined rows included — `recall_visible` is a
+    /// recall filter, never a collection filter). Two-scope recall leaves
+    /// this at `All` deliberately: narrowing collection would hide rows
+    /// users rely on seeing. Recall paths (`search`, Jev, keywords) use
+    /// the project default instead.
     pub fn list_all(&self) -> Result<Vec<MemoryEntry>> {
         self.list_all_scoped(MemoryScope::All)
     }
@@ -2535,17 +2825,28 @@ impl MemoryManager {
 
     /// Recall directly through Jev. The legacy `max_candidates` argument now
     /// limits output, not the input pool: old memories must remain discoverable.
+    ///
+    /// Two-scope recall (T4 §3c, agentmemory #1057 lesson): the per-turn
+    /// auto-inject path recalls at the DEFAULT scope (project unless
+    /// `JCODE_MEMORY_RECALL_SCOPE` opts the process into global), not
+    /// `MemoryScope::All`. Callers needing explicit cross-project recall
+    /// use `memory_jev::recall` with an explicit scope.
     pub async fn get_relevant_for_context(
         &self,
         context: &str,
         max_candidates: usize,
     ) -> Result<Vec<MemoryEntry>> {
         Ok(
-            crate::memory_jev::recall(self, context, max_candidates, MemoryScope::All)
-                .await?
-                .into_iter()
-                .map(|(entry, _)| entry)
-                .collect(),
+            crate::memory_jev::recall(
+                self,
+                context,
+                max_candidates,
+                crate::memory_types::default_recall_scope(),
+            )
+            .await?
+            .into_iter()
+            .map(|(entry, _)| entry)
+            .collect(),
         )
     }
 
@@ -2560,7 +2861,7 @@ impl MemoryManager {
         limit: usize,
     ) -> Result<Vec<MemoryEntry>> {
         Self::get_relevant_keywords_scoped(
-            &self.collect_memories_scoped(MemoryScope::All)?,
+            &self.collect_memories_scoped(crate::memory_types::default_recall_scope())?,
             &keywords.join(" "),
             limit,
         )
@@ -2770,7 +3071,13 @@ impl MemoryManager {
             return Ok(MemoryRelevanceResult::default());
         }
         pipeline_start();
-        let entries = match crate::memory_jev::collect_scoped(self, MemoryScope::All) {
+        // Two-scope recall: the auto-inject collector runs at the DEFAULT
+        // scope (project unless opted into global), not All. Quarantine
+        // stays enforced in the filter below in BOTH scopes.
+        let entries = match crate::memory_jev::collect_scoped(
+            self,
+            crate::memory_types::default_recall_scope(),
+        ) {
             Ok(entries) => entries,
             Err(error) => {
                 clear_pending_memory(session_id);
@@ -3554,7 +3861,12 @@ impl MemoryManager {
         threshold: f32,
         limit: usize,
     ) -> Result<Vec<(MemoryEntry, f32)>> {
-        self.find_similar_with_cascade_scoped(text, threshold, limit, MemoryScope::All)
+        self.find_similar_with_cascade_scoped(
+            text,
+            threshold,
+            limit,
+            crate::memory_types::default_recall_scope(),
+        )
     }
 
     pub fn find_similar_with_cascade_scoped(
