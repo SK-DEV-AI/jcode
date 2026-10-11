@@ -84,6 +84,59 @@ async fn connected_session_snapshot(
     (connected_agents, members)
 }
 
+fn memory_judge_payload() -> serde_json::Value {
+    // Attribution of no-LLM memory-mode conversions: how often a surfacing
+    // turn ran the LLM judge vs converted (intended opt-out/cadence vs the
+    // degradations we drive to zero). See `memory_judge_metrics`.
+    // Plus the R1 keyword-fallback count (P-J1: recall turns served
+    // without any judge) and the re-judge failure arms (P-S1: sampled
+    // tails that never reached a log line).
+    let rejudge_failures = jcode_base::memory::MemoryManager::prefilter_rejudge_failures();
+    // Flat merge: the existing snapshot fields stay top-level (past
+    // consumers read them flat); the new counters join beside
+    // them. Nested would break every existing reader.
+    let mut payload = serde_json::to_value(jcode_base::memory_judge_metrics::snapshot())
+        .unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(map) = payload.as_object_mut() {
+        map.insert(
+            "keyword_fallback_served".to_string(),
+            serde_json::json!(jcode_base::memory::MemoryManager::keyword_fallback_served()),
+        );
+        map.insert(
+            "judge_router_routed".to_string(),
+            serde_json::json!(jcode_base::memory::MemoryManager::judge_router_routed()),
+        );
+        map.insert(
+            "judge_router_deterministic".to_string(),
+            serde_json::json!(jcode_base::memory::MemoryManager::judge_router_deterministic()),
+        );
+        map.insert(
+            "rejudge_skipped_no_runtime".to_string(),
+            serde_json::json!(rejudge_failures[0]),
+        );
+        map.insert(
+            "rejudge_failed_no_client".to_string(),
+            serde_json::json!(rejudge_failures[1]),
+        );
+        map.insert(
+            "rejudge_failed_select".to_string(),
+            serde_json::json!(rejudge_failures[2]),
+        );
+        map.insert(
+            "pressure_notice_fired".to_string(),
+            serde_json::json!(crate::agent::pressure_notice_fired_count()),
+        );
+        // C-P1-1: `pre_tool` gate timeouts (slow-but-legit hook killed,
+        // verdict discarded as Allow). Same flat pattern as the counters
+        // above.
+        map.insert(
+            "pre_tool_timeouts".to_string(),
+            serde_json::json!(jcode_base::hooks::pre_tool_timeouts()),
+        );
+    }
+    payload
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "server-state debug command inspects many shared server structures in one snapshot"
@@ -224,54 +277,7 @@ pub(super) async fn maybe_handle_server_state_command(
     }
 
     if cmd == "memory-judge" || cmd == "memory:judge" || cmd == "server:memory-judge" {
-        // Attribution of no-LLM memory-mode conversions: how often a surfacing
-        // turn ran the LLM judge vs converted (intended opt-out/cadence vs the
-        // degradations we drive to zero). See `memory_judge_metrics`.
-        // Plus the R1 keyword-fallback count (P-J1: recall turns served
-        // without any judge) and the re-judge failure arms (P-S1: sampled
-        // tails that never reached a log line).
-        let rejudge_failures = jcode_base::memory::MemoryManager::prefilter_rejudge_failures();
-        // Flat merge: the existing snapshot fields stay top-level (past
-        // consumers read them flat); the four new counters join beside
-        // them. Nested would break every existing reader.
-        let mut payload = serde_json::to_value(jcode_base::memory_judge_metrics::snapshot())
-            .unwrap_or_else(|_| serde_json::json!({}));
-        if let Some(map) = payload.as_object_mut() {
-            map.insert(
-                "keyword_fallback_served".to_string(),
-                serde_json::json!(
-                    jcode_base::memory::MemoryManager::keyword_fallback_served()
-                ),
-            );
-            map.insert(
-                "judge_router_routed".to_string(),
-                serde_json::json!(
-                    jcode_base::memory::MemoryManager::judge_router_routed()
-                ),
-            );
-            map.insert(
-                "judge_router_deterministic".to_string(),
-                serde_json::json!(
-                    jcode_base::memory::MemoryManager::judge_router_deterministic()
-                ),
-            );
-            map.insert(
-                "rejudge_skipped_no_runtime".to_string(),
-                serde_json::json!(rejudge_failures[0]),
-            );
-            map.insert(
-                "rejudge_failed_no_client".to_string(),
-                serde_json::json!(rejudge_failures[1]),
-            );
-            map.insert(
-                "rejudge_failed_select".to_string(),
-                serde_json::json!(rejudge_failures[2]),
-            );
-            map.insert(
-                "pressure_notice_fired".to_string(),
-                serde_json::json!(crate::agent::pressure_notice_fired_count()),
-            );
-        }
+        let payload = memory_judge_payload();
         return Ok(Some(
             serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()),
         ));
@@ -1309,5 +1315,19 @@ mod tests {
 
         assert_eq!(decision.severity, "healthy");
         assert_eq!(decision.primary_cause, "within_normal_operating_range");
+    }
+
+    #[test]
+    fn memory_judge_payload_surfaces_pre_tool_timeouts() {
+        let before = memory_judge_payload()
+            .get("pre_tool_timeouts")
+            .and_then(|value| value.as_u64())
+            .expect("pre_tool_timeouts key present in judge payload");
+        jcode_base::hooks::note_pre_tool_timeout();
+        let after = memory_judge_payload()
+            .get("pre_tool_timeouts")
+            .and_then(|value| value.as_u64())
+            .expect("pre_tool_timeouts key present in judge payload");
+        assert_eq!(after, before + 1, "payload reflects the timeout counter");
     }
 }
