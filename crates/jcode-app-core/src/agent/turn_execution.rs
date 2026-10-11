@@ -37,8 +37,14 @@ impl Agent {
         if trace_enabled() {
             eprintln!("[trace] session_id {}", self.session.id);
         }
-        let _ = self.run_turn(true).await?;
-        Ok(())
+        let turn_started_at = Instant::now();
+        let start_message_index = self.message_count();
+        self.fire_turn_start_hook("run");
+        let result = self.run_turn(true).await.map(|_| ());
+        // `jcode run` uses this path, so headless turns fire the same
+        // lifecycle hooks as streaming turns (docs/HOOKS.md).
+        self.fire_turn_end_hook(&result, turn_started_at, start_message_index);
+        result
     }
 
     pub async fn run_once_capture(&mut self, user_message: &str) -> Result<String> {
@@ -213,6 +219,20 @@ impl Agent {
             const LAST_TEXT_LIMIT: usize = 4000;
             let snippet: String = text.chars().take(LAST_TEXT_LIMIT).collect();
             event = event.field("LAST_ASSISTANT_TEXT", snippet);
+        }
+        if let Some(usage) = turn_token_usage_after(&self.session.messages, start_message_index) {
+            if let Some(value) = usage.prompt_tokens {
+                event = event.field("PROMPT_TOKENS", value.to_string());
+            }
+            event = event
+                .field("INPUT_TOKENS", usage.input_tokens.to_string())
+                .field("OUTPUT_TOKENS", usage.output_tokens.to_string());
+            if let Some(value) = usage.cache_read_input_tokens {
+                event = event.field("CACHE_READ_TOKENS", value.to_string());
+            }
+            if let Some(value) = usage.cache_creation_input_tokens {
+                event = event.field("CACHE_WRITE_TOKENS", value.to_string());
+            }
         }
         if let Err(error) = result {
             const ERROR_LIMIT: usize = 1000;
@@ -1488,6 +1508,60 @@ impl Agent {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TurnTokenUsage {
+    prompt_tokens: Option<u64>,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+}
+
+fn turn_token_usage_after(
+    messages: &[crate::session::StoredMessage],
+    start_message_index: usize,
+) -> Option<TurnTokenUsage> {
+    let mut usage = TurnTokenUsage {
+        prompt_tokens: None,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_input_tokens: None,
+        cache_creation_input_tokens: None,
+    };
+    let mut saw_usage = false;
+
+    for message in messages.iter().skip(start_message_index) {
+        if !matches!(&message.role, Role::Assistant) {
+            continue;
+        }
+        let Some(message_usage) = message.token_usage.as_ref() else {
+            continue;
+        };
+
+        saw_usage = true;
+        let add = |acc: Option<u64>, v: Option<u64>| {
+            v.map(|v| acc.unwrap_or(0).saturating_add(v)).or(acc)
+        };
+        usage.prompt_tokens = add(usage.prompt_tokens, message_usage.prompt_tokens);
+        usage.input_tokens = usage
+            .input_tokens
+            .saturating_add(message_usage.input_tokens);
+        usage.output_tokens = usage
+            .output_tokens
+            .saturating_add(message_usage.output_tokens);
+        usage.cache_read_input_tokens = add(
+            usage.cache_read_input_tokens,
+            message_usage.cache_read_input_tokens,
+        );
+        usage.cache_creation_input_tokens = add(
+            usage.cache_creation_input_tokens,
+            message_usage.cache_creation_input_tokens,
+        );
+    }
+
+    saw_usage.then_some(usage)
+}
+
 /// Cap on tools listed in one late-MCP transcript announcement.
 const MAX_ANNOUNCED_MCP_TOOLS: usize = 32;
 
@@ -1506,3 +1580,7 @@ const LATE_MCP_ANNOUNCEMENT_MARKER: &str = "New MCP tools are available.";
 /// Stable header of the late-skill transcript announcement; used to recognize
 /// earlier announcements when a session is restored.
 const LATE_SKILL_ANNOUNCEMENT_MARKER: &str = "New skills were installed.";
+
+#[cfg(test)]
+#[path = "turn_token_usage_tests.rs"]
+mod turn_token_usage_tests;
