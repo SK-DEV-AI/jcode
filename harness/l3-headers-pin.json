@@ -1,0 +1,6 @@
+{
+  "scorer": "l3-headers-score.py:deterministic-v1",
+  "fixture_set_sha256": "0da4822b4a787bda2dc633653cffa0753293c039859e22ae6898c319437d8c75",
+  "seed": 42,
+  "kinds_floor": "4"
+}

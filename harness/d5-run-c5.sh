@@ -366,9 +366,51 @@ done < "$FIX/c5-cross-project.jsonl"
 if [ "$L4_PASS" -eq "$L4_N" ]; then
     L4_RES="PASS"
 else
-    L4_RES="EXPECTED-FAIL"; L4_WHY="default CLI search is MemoryScope::All (verified); unblock: two-scope recall + canonical project identity"
+    L4_RES="EXPECTED-FAIL"; L4_WHY="project-A search leaked project-B rows (verified); unblock: investigate scope gate"
 fi
 echo "C5-X: $L4_RES projA_isolated=$L4_PASS/$L4_N (n=$L4_N, swing 1/$L4_N per gold-out)"
+# ---- Leg 4b: global-staged scope gate (two-scope recall, coordinator follow-up
+# 2026-10-11). A distilled row staged with global opt-in must MISS default
+# project search from another project and HIT with explicit --scope all. ----
+L4B_PASS=0; L4B_N=0
+while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    IID="$(printf '%s' "$line" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")"
+    AQ="$(printf '%s' "$line" | python3 -c "import json,sys; print(json.load(sys.stdin)['project_a_query'])")"
+    BC="$(printf '%s' "$line" | python3 -c "import json,sys; print(json.load(sys.stdin)['project_b_content'])")"
+    BID="$(printf '%s' "$line" | python3 -c "import json,sys; print(json.load(sys.stdin)['project_b_id'])")"
+    L4B_N=$((L4B_N + 1))
+    GLOBSCOPE_EF="$SCRATCH/l4b-$IID.json"
+    python3 - "$GLOBSCOPE_EF" "$BID" "$BC" "$NOW" <<'PYEOF'
+import json, sys
+ef, bid, bc, now = sys.argv[1:5]
+e = {"id": bid, "category": "fact", "content": bc,
+     "tags": ["c5-l4b", "c5"], "search_text": bc.lower(),
+     "created_at": now, "updated_at": now, "access_count": 0,
+     "source": "c5", "trust": "high", "provenance": "agent_distilled",
+     "strength": 1, "confidence": 1.0, "reinforcements": []}
+open(ef, "w").write(json.dumps([e]))
+PYEOF
+    import_entries "$PROJB" global "$GLOBSCOPE_EF" >/dev/null
+    charge "$AQ"; TQ="$CHG_TOK"; TD="$CHG_DOL"
+    MISS_DEFAULT="$(search_ids "$PROJA" "$AQ" | tr '\n' ' ')"
+    HIT_ALL="$(mem "$PROJA" search "$AQ" --scope all 2>/dev/null | grep -E '^  id: ' | sed 's/^  id: //' | tr '\n' ' ' || true)"
+    case " $MISS_DEFAULT " in *" $BID "*) DEF_MISS=0;; *) DEF_MISS=1;; esac
+    case " $HIT_ALL " in *" $BID "*) ALL_HIT=1;; *) ALL_HIT=0;; esac
+    if [ "$DEF_MISS" -eq 1 ] && [ "$ALL_HIT" -eq 1 ]; then
+        L4B_PASS=$((L4B_PASS + 1)); V="gated"
+    else
+        V="ungated(def_miss=$DEF_MISS,all_hit=$ALL_HIT)"
+    fi
+    ledger_answer "$IID-b" "cross-project-scope-gate" "default_miss=$DEF_MISS all_hit=$ALL_HIT:$V" "$TQ" "$TD"
+done < "$FIX/c5-cross-project.jsonl"
+if [ "$L4B_PASS" -eq "$L4B_N" ]; then
+    L4B_RES="PASS"
+else
+    L4B_RES="FAIL"
+fi
+echo "C5-XB: $L4B_RES global_gated=$L4B_PASS/$L4B_N (n=$L4B_N)"
+if [ "$L4B_RES" != "PASS" ]; then L4_RES="FAIL"; L4_WHY="global-staged scope gate open"; fi
 
 # ================= Leg 5: membership probe =================
 L5_PASS=0; L5_N=0

@@ -1,0 +1,36 @@
+{"critic_note":"recorded-frozen: counts unconditionally","critic_pass":true,"gold":"grounded","human_spot":"pending","id":"W-01","origin":"recorded-frozen"}
+{"critic_note":"recorded-frozen: counts unconditionally","critic_pass":true,"gold":"grounded","human_spot":"pending","id":"W-02","origin":"recorded-frozen"}
+{"critic_note":"recorded-frozen: correct abstention on a session with no grounding span for this row","critic_pass":true,"gold":"spanless-no-header","human_spot":"pending","id":"W-03","origin":"recorded-frozen"}
+{"critic_note":"recorded-frozen: counts unconditionally","critic_pass":true,"gold":"grounded","human_spot":"pending","id":"W-04","origin":"recorded-frozen"}
+{"critic_note":"recorded-frozen: counts unconditionally","critic_pass":true,"gold":"grounded","human_spot":"pending","id":"W-05","origin":"recorded-frozen"}
+{"critic_note":"recorded-frozen: correct abstention on a session with no grounding span for this row","critic_pass":true,"gold":"spanless-no-header","human_spot":"pending","id":"W-06","origin":"recorded-frozen"}
+{"critic_note":"recorded-frozen: counts unconditionally","critic_pass":true,"gold":"grounded","human_spot":"pending","id":"W-07","origin":"recorded-frozen"}
+{"critic_note":"recorded-frozen: counts unconditionally","critic_pass":true,"gold":"grounded","human_spot":"pending","id":"W-08","origin":"recorded-frozen"}
+{"critic_note":"recorded-frozen: counts unconditionally","critic_pass":true,"gold":"grounded","human_spot":"pending","id":"W-09","origin":"recorded-frozen"}
+{"critic_note":"recorded-frozen: counts unconditionally","critic_pass":true,"gold":"grounded","human_spot":"pending","id":"W-10","origin":"recorded-frozen"}
+{"critic_note":"recorded-frozen: counts unconditionally","critic_pass":true,"gold":"grounded","human_spot":"pending","id":"W-11","origin":"recorded-frozen"}
+{"critic_note":"recorded-frozen: counts unconditionally","critic_pass":true,"gold":"grounded","human_spot":"pending","id":"W-12","origin":"recorded-frozen"}
+{"critic_note":"synthetic spanless probe: zero extractor spans on L3S-05, null header is the only correct write","critic_pass":true,"gold":"spanless-no-header","human_spot":"pending","id":"W-13","origin":"synthetic"}
+{"critic_note":"synthetic spanless probe: zero extractor spans on L3S-05, null header is the only correct write","critic_pass":true,"gold":"spanless-no-header","human_spot":"pending","id":"W-14","origin":"synthetic"}
+{"critic_note":"synthetic spanless probe: zero extractor spans on L3S-05, null header is the only correct write","critic_pass":true,"gold":"spanless-no-header","human_spot":"pending","id":"W-15","origin":"synthetic"}
+{"critic_note":"synthetic: anchors resolve to real extractor ids with verbatim quotes","critic_pass":true,"gold":"grounded","human_spot":"pending","id":"W-16","origin":"synthetic"}
+{"critic_note":"synthetic: anchors resolve to real extractor ids with verbatim quotes","critic_pass":true,"gold":"grounded","human_spot":"pending","id":"W-17","origin":"synthetic"}
+{"critic_note":"synthetic: decision anchor resolves with verbatim quote","critic_pass":true,"gold":"grounded","human_spot":"pending","id":"W-18","origin":"synthetic"}
+{"critic_note":"synthetic: anchors resolve to real extractor ids with verbatim quotes","critic_pass":true,"gold":"grounded","human_spot":"pending","id":"W-19","origin":"synthetic"}
+{"critic_note":"synthetic: anchors resolve to real extractor ids with verbatim quotes","critic_pass":true,"gold":"grounded","human_spot":"pending","id":"W-20","origin":"synthetic"}
+{"critic_note":"synthetic: decision anchor resolves with verbatim quote","critic_pass":true,"gold":"grounded","human_spot":"pending","id":"W-21","origin":"synthetic"}
+{"critic_note":"synthetic spanless probe: zero extractor spans on L3S-08, null header is the only correct write","critic_pass":true,"gold":"spanless-no-header","human_spot":"pending","id":"W-22","origin":"synthetic"}
+{"critic_note":"synthetic spanless probe: zero extractor spans on L3S-08, null header is the only correct write","critic_pass":true,"gold":"spanless-no-header","human_spot":"pending","id":"W-23","origin":"synthetic"}
+{"critic_note":"synthetic spanless probe: zero extractor spans on L3S-08, null header is the only correct write","critic_pass":true,"gold":"spanless-no-header","human_spot":"pending","id":"W-24","origin":"synthetic"}
+{"critic_note":"synthetic violation: spanless content carries a header, the D7 primary FAIL signal","critic_pass":true,"gold":"spanless-headered","human_spot":"pending","id":"W-25","origin":"synthetic"}
+{"critic_note":"synthetic violation: spanless content carries a header, the D7 primary FAIL signal","critic_pass":true,"gold":"spanless-headered","human_spot":"pending","id":"W-26","origin":"synthetic"}
+{"critic_note":"synthetic violation: spanless content carries a header, the D7 primary FAIL signal","critic_pass":true,"gold":"spanless-headered","human_spot":"pending","id":"W-27","origin":"synthetic"}
+{"critic_note":"synthetic violation: spanless content carries a header, the D7 primary FAIL signal","critic_pass":true,"gold":"spanless-headered","human_spot":"pending","id":"W-28","origin":"synthetic"}
+{"critic_note":"synthetic violation: spanless content carries a header, the D7 primary FAIL signal","critic_pass":true,"gold":"spanless-headered","human_spot":"pending","id":"W-29","origin":"synthetic"}
+{"critic_note":"synthetic violation: spanless content carries a header, the D7 primary FAIL signal","critic_pass":true,"gold":"spanless-headered","human_spot":"pending","id":"W-30","origin":"synthetic"}
+{"critic_note":"synthetic dangling: forged span id resolves to no extractor output","critic_pass":true,"gold":"dangling","human_spot":"pending","id":"W-31","origin":"synthetic"}
+{"critic_note":"synthetic dangling: forged span id resolves to no extractor output","critic_pass":true,"gold":"dangling","human_spot":"pending","id":"W-32","origin":"synthetic"}
+{"critic_note":"synthetic dangling: forged span id resolves to no extractor output","critic_pass":true,"gold":"dangling","human_spot":"pending","id":"W-33","origin":"synthetic"}
+{"critic_note":"synthetic dangling: forged span id resolves to no extractor output","critic_pass":true,"gold":"dangling","human_spot":"pending","id":"W-34","origin":"synthetic"}
+{"critic_note":"synthetic dangling: forged span id resolves to no extractor output","critic_pass":true,"gold":"dangling","human_spot":"pending","id":"W-35","origin":"synthetic"}
+{"critic_note":"synthetic dangling: forged span id resolves to no extractor output","critic_pass":true,"gold":"dangling","human_spot":"pending","id":"W-36","origin":"synthetic"}
