@@ -1901,8 +1901,19 @@ async fn run_memory_command_for_dir(
     Ok(())
 }
 
+/// Surface line for the sticky config-load warning (audit5 F-P1-4).
+///
+/// Returns `Some("config: LOAD-WARNING <msg>")` when
+/// [`crate::config::Config::load_warning`] is set, else `None`. Split out
+/// so tests can pin the read without capturing `println!` output.
+pub fn config_load_warning_line() -> Option<String> {
+    crate::config::Config::load_warning()
+        .map(|warning| format!("config: LOAD-WARNING {warning}"))
+}
+
 pub fn run_memory_prefilter_stats_command(json: bool) -> Result<()> {
     let snapshot = memory::MemoryManager::prefilter_shadow_snapshot();
+    let config_warning = config_load_warning_line();
     // Persisted windows: the flip decision reads ORGANIC only, never the
     // probe scope (probe lane, 2026-10-10 — scored separately until the
     // Oct-24 interim rule decides on probe evidence). Organic is post-fix
@@ -1923,11 +1934,17 @@ pub fn run_memory_prefilter_stats_command(json: bool) -> Result<()> {
                 "persisted_window_live": window,
                 "persisted_window_probe": probe,
                 "flip_bar": verdict,
+                "config_load_warning": crate::config::Config::load_warning(),
             }))
             .unwrap_or_else(|_| "{}".to_string())
         );
     } else {
         println!("Memory Prefilter Shadow Stats:");
+        if let Some(ref line) = config_warning {
+            // Sticky bit (audit4 E-P1-1): set-only until process restart, so
+            // this line keeps pointing at the file the user just fixed.
+            println!("  {line}");
+        }
         println!("  Queries:        {}", snapshot.queries);
         println!("  Engaged:        {}", snapshot.engaged);
         println!("  Fail-open:      {}", snapshot.failopen);

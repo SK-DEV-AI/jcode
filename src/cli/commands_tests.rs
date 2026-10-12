@@ -1751,3 +1751,39 @@ fn memory_prefilter_stats_command_runs_human_and_json() {
         .expect("human prefilter stats must print");
     super::run_memory_prefilter_stats_command(true).expect("json prefilter stats must print");
 }
+
+#[test]
+fn config_load_warning_surfaces_in_prefilter_stats() {
+    // Audit5 F-P1-4: a typo'd config.toml must surface via the stats
+    // surface, and stay surfaced (sticky-until-restart) after the fix.
+    let _guard = crate::storage::lock_test_env();
+    let _saved = SavedEnv::capture(&["JCODE_HOME"]);
+    let temp = tempfile::tempdir().expect("temp dir");
+    crate::env::set_var("JCODE_HOME", temp.path().join("home"));
+
+    // Typo'd config: TOML syntax error triggers the sticky bit.
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::write(home.join("config.toml"), "[[[unclosed\n").expect("write bad config");
+    let _ = crate::config::Config::load();
+    let surfaced = super::config_load_warning_line()
+        .expect("typo'd config must surface a LOAD-WARNING line");
+    assert!(
+        surfaced.starts_with("config: LOAD-WARNING "),
+        "surface line must carry the LOAD-WARNING prefix, got: {surfaced}"
+    );
+
+    // Fix the file: the sticky bit deliberately survives (documents
+    // sticky-until-restart), so the line is still present.
+    std::fs::write(home.join("config.toml"), "[display]\ncentered = true\n")
+        .expect("write fixed config");
+    let _ = crate::config::Config::load();
+    assert!(
+        super::config_load_warning_line().is_some(),
+        "fixed file must still surface until restart (sticky bit)"
+    );
+    assert!(
+        crate::config::Config::config_file_parses(),
+        "fixed file must parse so the warning reads as stale, not live"
+    );
+}
