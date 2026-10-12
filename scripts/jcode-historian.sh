@@ -48,6 +48,16 @@ if [ "$ROLES" -lt 2 ]; then
   hlog "skip reason=thin-transcript roles=$ROLES"
   exit 0
 fi
+# Giant sessions cannot finish inside the 300s bound: the worker's own
+# transcript fills with multi-MB grep dumps (2026-10-12: this session's
+# 65MB file regressed into the context at ~10MB/turn, 6 straight 124s).
+# Route by size: under 8MB consolidate whole; at/over, extract from the
+# journal TAIL only (recent-first deltas, not the body). The boundary is
+# bytes on disk (cheap stat, no parse). MODE travels in the env so the
+# detached subshell inherits it without re-statting.
+SESS_BYTES="$(wc -c < "$HOME/.jcode/sessions/$JCODE_HOOK_SESSION_ID.json" 2>/dev/null | tr -d ' ' || echo 0)"
+HIST_MODE="full"
+if [ "${SESS_BYTES:-0}" -ge 8388608 ]; then HIST_MODE="tail"; fi
 # Timeout-bounded; empty extraction writes nothing.
 # Provider auto-detect is the default; no --model flag needed.
 # Recursion guard: JCODE_HOOKS_DISABLED=1 is EXPORTED (not just a comment)
@@ -68,19 +78,32 @@ else
   hlog "skip reason=duplicate-run"
   exit 0
 fi
-hlog "started"
+hlog "started mode=$HIST_MODE bytes=$SESS_BYTES"
 START=$(date +%s)
 # The run detaches (hook must exit 0 fast) and reports its OWN outcome:
 # the subshell inherits HIST_LOG/LOCKDIR/START, logs finished with the
 # timeout exit code (124 = hit the 300s bound, 127 = binary missing),
 # then releases the lock so a later resume-then-close may consolidate
 # again. The lock only dedups CONCURRENT runs, never future ones.
+# TAIL mode prompt: journal-tail + capped-grep discipline (never bare
+# greps into context — every read pipes through head/max-count so the
+# worker transcript stays small and turns stay fast). FULL mode prompt:
+# the original whole-transcript shape (unchanged for normal sessions).
+if [ "$HIST_MODE" = "tail" ]; then
+  HIST_PROMPT="Consolidate session $JCODE_HOOK_SESSION_ID into memory. This is a GIANT session (whole-transcript reads time out) so work TAIL-ONLY: read the append log at ~/.jcode/sessions/$JCODE_HOOK_SESSION_ID.journal.jsonl with tail (last 50 lines first; older only if the tail references them) plus AT MOST 5 capped greps on the body file ~/.jcode/sessions/$JCODE_HOOK_SESSION_ID.json — every grep MUST pipe through head -c 20000 or --max-count=20 so dumps never enter your context (bare greps regress megabytes per turn and guarantee a timeout). Extract only facts from the tail window that are not already banked: for EACH candidate (1) search memory and show query + verdict, state what it ADDS, else write nothing; (2) verify against the tail text; (3) contradiction with a live row: tombstone old, remember new, or tag-link. Time-sensitive facts MUST carry 'As of YYYY-MM-DD'. Resume-critical shape (decisions+why, discoveries, failed attempts, open gaps). Memory tool, project scope. Nothing durable: write nothing."
+else
+  HIST_PROMPT="Consolidate session $JCODE_HOOK_SESSION_ID into memory. You see its current (possibly compacted) transcript via this resume. The FULL raw history — every message before any compaction — lives on disk at ~/.jcode/sessions/$JCODE_HOOK_SESSION_ID.json (messages array; role/content blocks) plus the append log $JCODE_HOOK_SESSION_ID.journal.jsonl in the same dir. Compaction summaries can drop or distort early facts, so before concluding, pull what you need from the raw files yourself (grep/python via bash; user-role texts first, then tool results for open questions). For EACH candidate fact, in order: (1) search memory for the same predicate and show the query + verdict (skip if an existing row says the same thing — exact dupes are caught, paraphrase near-dupes are your job); state what the new fact ADDS over the closest existing row, and if nothing material, write nothing (NOOP); (2) verify survivors against the raw transcript AND any newer rows (timestamps on disk beat compaction summaries); (3) on contradiction with a live row, forget the old (tombstone, history kept) and remember the new, or tag-link them. Time-sensitive facts MUST carry 'As of YYYY-MM-DD' in content. Extract durable facts in the resume-critical shape (decisions+why, discoveries, failed attempts, open gaps). Write new facts via the memory tool, project scope. If nothing durable, write nothing."
+fi
 ( CODE=0
   JCODE_HOOKS_DISABLED=1 timeout 300 "$HOME/.jcode/builds/custom" \
-  run --parent "$JCODE_HOOK_SESSION_ID" "Consolidate session $JCODE_HOOK_SESSION_ID into memory. You see its current (possibly compacted) transcript via this resume. The FULL raw history — every message before any compaction — lives on disk at ~/.jcode/sessions/$JCODE_HOOK_SESSION_ID.json (messages array; role/content blocks) plus the append log $JCODE_HOOK_SESSION_ID.journal.jsonl in the same dir. Compaction summaries can drop or distort early facts, so before concluding, pull what you need from the raw files yourself (grep/python via bash; user-role texts first, then tool results for open questions). For EACH candidate fact, in order: (1) search memory for the same predicate and show the query + verdict (skip if an existing row says the same thing — exact dupes are caught, paraphrase near-dupes are your job); state what the new fact ADDS over the closest existing row, and if nothing material, write nothing (NOOP); (2) verify survivors against the raw transcript AND any newer rows (timestamps on disk beat compaction summaries); (3) on contradiction with a live row, forget the old (tombstone, history kept) and remember the new, or tag-link them. Time-sensitive facts MUST carry 'As of YYYY-MM-DD' in content. Extract durable facts in the resume-critical shape (decisions+why, discoveries, failed attempts, open gaps). Write new facts via the memory tool, project scope. If nothing durable, write nothing." \
+  run --parent "$JCODE_HOOK_SESSION_ID" "$HIST_PROMPT" \
   >/dev/null 2>&1 || CODE=$?
   END=$(date +%s)
-  hlog "finished exit=$CODE dur=$((END - START))s"
+  if [ "$CODE" -eq 124 ]; then
+    hlog "finished exit=124 dur=$((END - START))s timeout-bounded-incomplete mode=$HIST_MODE (not a crash: work exceeded the window, partial writes kept)"
+  else
+    hlog "finished exit=$CODE dur=$((END - START))s mode=$HIST_MODE"
+  fi
   rmdir "$LOCKDIR" 2>/dev/null || true
 ) &
 exit 0
