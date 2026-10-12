@@ -4397,6 +4397,167 @@ fn d2_high_margin_pool_serves_deterministic_without_judge() {
     );
 }
 
+/// F-P1-6 record-only parity: a high-margin deterministic serve strengthens
+/// the kept set exactly like the judge-Ok arm — every served row's in-memory
+/// `recall_count` bumps to 1 with a `last_recalled_at` stamp, the bump
+/// persists to the project graph, and unserved rows stay at 0. Inlines the
+/// `d2_drive_recall_counted_full` drive shape (test-env then D2-router lock
+/// order, sandboxed model seed) because the shared helper drops the temp
+/// home before the graph can be re-read. The pool is oversized (1 kept + 8
+/// bystanders) so the deterministic top-5 leaves rows unserved to pin the
+/// no-bump side.
+#[test]
+fn d2_deterministic_arm_strengthens_kept_set() {
+    let _env_guard = crate::storage::lock_test_env();
+    let _router_guard = D2_ROUTER_TEST_LOCK
+        .lock()
+        .expect("d2 router test lock poisoned");
+    crate::config::Config::invalidate_cache();
+    let env = [
+        ("JCODE_MEMORY_JEV_PROVIDER", "bogus-provider-d2"),
+        ("JCODE_MEMORY_JUDGE_ROUTER", "on"),
+    ];
+    let saved: Vec<(&str, Option<String>)> = env
+        .iter()
+        .map(|(k, _)| (*k, std::env::var(k).ok()))
+        .collect();
+    // SAFETY: serialized by D2_ROUTER_TEST_LOCK; restored below.
+    for (k, v) in &env {
+        unsafe { std::env::set_var(k, v) };
+    }
+    let det_before = MemoryManager::judge_router_deterministic();
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("time went backwards")
+        .as_nanos();
+    let temp_home = std::env::temp_dir().join(format!("jcode-test-d2-strengthen-{unique}"));
+    std::fs::create_dir_all(&temp_home).expect("create d2 strengthen temp home");
+    let old_home = std::env::var("JCODE_HOME").ok();
+    // SAFETY: serialized by the test-env + D2-router hold above.
+    unsafe { crate::env::set_var("JCODE_HOME", &temp_home) };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        d2_seed_sandbox_model(&temp_home);
+        let manager = MemoryManager::new().with_project_dir("/d2-deterministic-strengthen");
+        let kept_id = manager
+            .remember_project(MemoryEntry::new(MemoryCategory::Fact, "quokka"))
+            .expect("seed kept project memory");
+        // Oversized pool: the deterministic top-5 serves the kept row plus
+        // (at most) 4 bystanders, leaving rows unserved to pin the no-bump
+        // side below.
+        let mut bystander_ids = Vec::new();
+        for topic in [
+            "harbor tides",
+            "mountain trails",
+            "desert caravan routes",
+            "river delta surveys",
+            "alpine weather stations",
+            "coastal lighthouse logs",
+            "steppe migration counts",
+            "fjord depth soundings",
+        ] {
+            bystander_ids.push(
+                manager
+                    .remember_project(MemoryEntry::new(
+                        MemoryCategory::Fact,
+                        format!("unrelated note about {topic}"),
+                    ))
+                    .expect("seed bystander project memory"),
+            );
+        }
+        // NOTE: no trailing punctuation — the keyword fallback matches
+        // normalized keywords by substring and `?` is not stripped.
+        let messages = vec![Message::user("quokka")];
+        let served = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime")
+            .block_on(manager.get_relevant_parallel("d2-strengthen-session", &messages, None))
+            .expect("recall never errors (judge failure falls back)")
+            .selected_entries;
+        let det_after = MemoryManager::judge_router_deterministic();
+        assert_eq!(
+            det_after,
+            det_before + 1,
+            "clean pool must serve exactly one deterministic decision"
+        );
+        let served_ids: std::collections::HashSet<&str> =
+            served.iter().map(|e| e.id.as_str()).collect();
+        assert!(
+            served_ids.contains(kept_id.as_str()),
+            "deterministic top-5 must serve the seeded row: {served_ids:?}"
+        );
+        // Every SERVED row strengthens (kept + co-served bystanders alike).
+        for entry in &served {
+            assert_eq!(
+                entry.recall_count, 1,
+                "served row must bump in-memory recall_count: {}",
+                entry.id
+            );
+            assert!(
+                entry.last_recalled_at.is_some(),
+                "served row must stamp in-memory last_recalled_at: {}",
+                entry.id
+            );
+        }
+        // Every UNSERVED row stays at 0 — the no-bump side.
+        let unserved: Vec<&String> = bystander_ids
+            .iter()
+            .filter(|id| !served_ids.contains(id.as_str()))
+            .collect();
+        assert!(
+            !unserved.is_empty(),
+            "oversized pool must leave rows unserved: served {served_ids:?}"
+        );
+        let graph = manager
+            .load_project_graph()
+            .expect("reload project graph");
+        for id in unserved {
+            let stored = graph
+                .get_memory(id)
+                .expect("bystander row survives")
+                .clone();
+            assert_eq!(
+                stored.recall_count, 0,
+                "unserved row must stay unbumped: {id}"
+            );
+            assert!(
+                stored.last_recalled_at.is_none(),
+                "unserved row must stay unstamped: {id}"
+            );
+        }
+        let stored = manager
+            .load_project_graph()
+            .expect("reload project graph")
+            .get_memory(&kept_id)
+            .expect("seeded row survives")
+            .clone();
+        assert_eq!(
+            stored.recall_count, 1,
+            "deterministic serve must persist the bump"
+        );
+        assert!(
+            stored.last_recalled_at.is_some(),
+            "deterministic serve must persist the stamp"
+        );
+    }));
+    // SAFETY: same serialization guard as the set above.
+    unsafe {
+        match old_home {
+            Some(value) => crate::env::set_var("JCODE_HOME", value),
+            None => crate::env::remove_var("JCODE_HOME"),
+        }
+        for (k, old) in saved {
+            match old {
+                Some(value) => std::env::set_var(k, value),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&temp_home);
+    crate::config::Config::invalidate_cache();
+    result.expect("d2 deterministic strengthen test body panicked");
+}
+
 /// D2 gate (margin math): the s1-s2 gap over a tied fused pair is below
 /// the interim threshold and the gap over a separated pair is above it.
 /// Pure-function pin on `judge_route_margin_gap` — fails without the
@@ -5319,5 +5480,257 @@ fn d8_u5_render_marks() {
         Authority::L2Advisory,
         "mixed User + AgentDistilled parents ⇒ AgentDistilled child"
     );
+}
+
+#[test]
+fn shadow_rejudge_no_runtime_skip_writes_persisted_sentinel() {
+    // M3 gap fix: the no-runtime arm of `spawn_shadow_tail_rejudge` must
+    // write a persisted `prefilter_shadow_rejudge` sentinel (tail_accepts 0)
+    // so the jsonl window explains engaged_sampled-vs-rejudged drift.
+    // `#[test]` fns run OUTSIDE a tokio runtime, so calling the hook here
+    // exercises exactly the no-runtime arm. Serialized on the shadow lock:
+    // the no-runtime atomic is process-wide and the window reader scans the
+    // sandboxed home.
+    let _shadow = PREFILTER_SHADOW_TEST_LOCK
+        .lock()
+        .expect("prefilter shadow test lock poisoned");
+    with_temp_home(|home| {
+        crate::memory_log::reset_logger_for_tests();
+        let tail = vec![MemoryEntry::new(MemoryCategory::Fact, "sentinel probe")];
+        let before = MemoryManager::prefilter_rejudge_failures();
+        // Genuine 16-hex hash in the test scheme so the line parses under
+        // WindowScope::All; rejudged counting needs no split/source gate.
+        let hash = "0123456789abcdef";
+        MemoryManager::spawn_shadow_tail_rejudge(
+            "sentinel sampled query".to_string(),
+            hash.to_string(),
+            "live".to_string(),
+            tail,
+        );
+        let after = MemoryManager::prefilter_rejudge_failures();
+        assert_eq!(
+            after[0],
+            before[0] + 1,
+            "no-runtime atomic must bump exactly once"
+        );
+        assert_eq!(after[1..], before[1..], "sibling arms must not move");
+        let today = home.join("logs").join(format!(
+            "memory-events-{}.jsonl",
+            chrono::Local::now().format("%Y-%m-%d")
+        ));
+        let body =
+            std::fs::read_to_string(&today).expect("sandboxed window file must exist");
+        let sentinel: Vec<serde_json::Value> = body
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .filter(|v: &serde_json::Value| {
+                v.get("event").and_then(|e| e.as_str()) == Some("prefilter_shadow_rejudge")
+                    && v
+                        .get("detail")
+                        .and_then(|d| d.get("query_hash"))
+                        .and_then(|h| h.as_str())
+                        == Some(hash)
+            })
+            .collect();
+        assert_eq!(
+            sentinel.len(),
+            1,
+            "exactly one new window line per no-runtime skip"
+        );
+        let detail = sentinel[0].get("detail").expect("detail present");
+        assert_eq!(
+            detail.get("tail_accepts").and_then(|v| v.as_u64()),
+            Some(0),
+            "sentinel tail was never judged, so never a hit"
+        );
+        // Window keeps parsing: the sentinel line counts as rejudged, not
+        // a tail hit, under the diagnostic (All) scope.
+        let window =
+            crate::memory_log::read_prefilter_window_in(&home.join("logs"), crate::memory_log::WindowScope::All);
+        assert_eq!(window.rejudged, 1);
+        assert_eq!(window.tail_hits, 0);
+    });
+}
+
+/// F-P1-1 tier union, regression (collection): a banked User-tier global
+/// row appears in `collect_retrieval_candidates_scoped(Project)` — the
+/// shim the report pins — while an agent-distilled global row stays
+/// project-local. FAILS without the fix: the shim returns project rows
+/// only (row absent).
+#[test]
+fn fp11_tier_union_surfaces_user_global_in_project_candidates() {
+    with_temp_home(|_| {
+        let _scope = RecallScopeGuard::set(None);
+        let manager = MemoryManager::new().with_project_dir("/tmp/jcode-fp11-shim");
+        let user_id = manager
+            .remember_global(
+                MemoryEntry::new(MemoryCategory::Fact, "fp11 user standard zephyr")
+                    .with_provenance(Provenance::User),
+            )
+            .expect("remember global user");
+        let distilled_id = manager
+            .remember_global(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "fp11 distilled observation zephyr",
+            ))
+            .expect("remember global distilled");
+
+        let candidates = manager
+            .collect_retrieval_candidates_scoped(MemoryScope::Project)
+            .expect("collect project candidates");
+        let ids: Vec<&str> = candidates.iter().map(|e| e.id.as_str()).collect();
+        assert!(
+            ids.contains(&user_id.as_str()),
+            "user-tier global must join project candidates, got {:?}",
+            ids
+        );
+        assert!(
+            !ids.contains(&distilled_id.as_str()),
+            "distilled global must stay project-local, got {:?}",
+            ids
+        );
+    });
+}
+
+/// F-P1-1 tier union, regression (shared collector + keyword leg): the
+/// User-tier global row reaches `collect_scoped(Project)` (the pool
+/// `get_relevant_parallel`, Jev `recall`, and the bench helper share) and
+/// the default-scope keyword path serves it. FAILS without the fix: both
+/// legs collect pure-project (row absent from each).
+#[test]
+fn fp11_tier_union_reaches_collect_scoped_and_keyword_leg() {
+    with_temp_home(|_| {
+        let _scope = RecallScopeGuard::set(None);
+        let manager = MemoryManager::new().with_project_dir("/tmp/jcode-fp11-legs");
+        let user_id = manager
+            .remember_global(
+                MemoryEntry::new(MemoryCategory::Fact, "fp11 user standard quorum")
+                    .with_provenance(Provenance::User),
+            )
+            .expect("remember global user");
+        let distilled_id = manager
+            .remember_global(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "fp11 distilled observation quorum",
+            ))
+            .expect("remember global distilled");
+
+        // Shared-collector leg.
+        let pooled = crate::memory_jev::collect_scoped(&manager, MemoryScope::Project)
+            .expect("collect scoped project");
+        let pooled_ids: Vec<&str> = pooled.iter().map(|e| e.id.as_str()).collect();
+        assert!(
+            pooled_ids.contains(&user_id.as_str()),
+            "user-tier global must join the shared Project pool, got {:?}",
+            pooled_ids
+        );
+        assert!(
+            !pooled_ids.contains(&distilled_id.as_str()),
+            "distilled global must stay out of the shared Project pool, got {:?}",
+            pooled_ids
+        );
+        // Explicit Global scope is untouched (whole global graph, both rows).
+        let global_pooled =
+            crate::memory_jev::collect_scoped(&manager, MemoryScope::Global)
+                .expect("collect scoped global");
+        let global_ids: Vec<&str> = global_pooled.iter().map(|e| e.id.as_str()).collect();
+        assert!(
+            global_ids.contains(&user_id.as_str()) && global_ids.contains(&distilled_id.as_str()),
+            "explicit Global still serves the whole global graph, got {:?}",
+            global_ids
+        );
+
+        // Keyword leg (default scope = Project here).
+        let kw = manager
+            .get_relevant_keywords(&["fp11", "quorum"], 10)
+            .expect("keyword recall");
+        let kw_ids: Vec<&str> = kw.iter().map(|e| e.id.as_str()).collect();
+        assert!(
+            kw_ids.contains(&user_id.as_str()),
+            "keyword leg must serve the user-tier global row, got {:?}",
+            kw_ids
+        );
+        assert!(
+            !kw_ids.contains(&distilled_id.as_str()),
+            "keyword leg must not serve distilled global rows, got {:?}",
+            kw_ids
+        );
+    });
+}
+
+/// F-P1-1 tier union, regression (auto-inject path): with Jev down (bogus
+/// provider forces the keyword fallback inside `get_relevant_parallel`),
+/// the banked User-tier global row surfaces in the served set — the exact
+/// shape the report files (auto-inject dropping the tier layer). FAILS
+/// without the fix: the narrowed pool is pure-project, the row absent.
+///
+/// Locking mirrors `recall_count_untouched_on_keyword_fallback` (D2 lock,
+/// then the R4 selector lock; sync runtime; no `d2_drive_recall` — that
+/// helper seeds project rows only and cannot bank globals).
+#[test]
+fn fp11_tier_union_surfaces_user_global_in_auto_inject_fallback() {
+    let _router_guard = D2_ROUTER_TEST_LOCK
+        .lock()
+        .expect("d2 router test lock poisoned");
+    let _selector_guard = R4_JEV_SELECTOR_TEST_LOCK
+        .lock()
+        .expect("r4 jev selector lock poisoned");
+    let old_selector = std::env::var("JCODE_MEMORY_JEV_PROVIDER").ok();
+    let old_router = std::env::var("JCODE_MEMORY_JUDGE_ROUTER").ok();
+    // SAFETY: serialized by the locks above; restored below.
+    unsafe {
+        std::env::set_var("JCODE_MEMORY_JEV_PROVIDER", "bogus-provider-fp11");
+        // Router OFF forces the judge-then-fallback arm (deterministic
+        // serve needs the router gate; without it the recall runs the Jev
+        // select, which fails on the bogus provider, then the keyword
+        // fallback over the narrowed pool — the leg under test).
+        std::env::remove_var("JCODE_MEMORY_JUDGE_ROUTER");
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_temp_home(|_| {
+            let _scope = RecallScopeGuard::set(None);
+            let manager = MemoryManager::new().with_project_dir("/fp11-auto-inject");
+            let user_id = manager
+                .remember_global(
+                    MemoryEntry::new(MemoryCategory::Fact, "fp11 user standard beacon")
+                        .with_provenance(Provenance::User),
+                )
+                .expect("remember global user");
+            manager
+                .remember_project(MemoryEntry::new(
+                    MemoryCategory::Fact,
+                    "fp11 project context beacon",
+                ))
+                .expect("seed project memory");
+            // NOTE: no trailing punctuation — the keyword fallback matches
+            // normalized keywords by substring and `?` is not stripped.
+            let messages = vec![Message::user("what do we know about fp11 beacon")];
+            let served = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build test runtime")
+                .block_on(manager.get_relevant_parallel("fp11-session", &messages, None))
+                .expect("fallback recall never errors")
+                .selected_entries;
+            let served_ids: Vec<&str> = served.iter().map(|e| e.id.as_str()).collect();
+            assert!(
+                served_ids.contains(&user_id.as_str()),
+                "auto-inject fallback must serve the user-tier global row, got {:?}",
+                served_ids
+            );
+        })
+    }));
+    // SAFETY: same serialization guards as the sets above.
+    unsafe {
+        match old_selector {
+            Some(value) => std::env::set_var("JCODE_MEMORY_JEV_PROVIDER", value),
+            None => std::env::remove_var("JCODE_MEMORY_JEV_PROVIDER"),
+        }
+        match old_router {
+            Some(value) => std::env::set_var("JCODE_MEMORY_JUDGE_ROUTER", value),
+            None => std::env::remove_var("JCODE_MEMORY_JUDGE_ROUTER"),
+        }
+    }
+    result.expect("fp11 auto-inject test body panicked");
 }
 

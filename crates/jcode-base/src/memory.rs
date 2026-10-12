@@ -1312,7 +1312,9 @@ impl MemoryManager {
 
     /// Bench/diagnostic helper for the slot-B gate: the EXACT collection +
     /// active-filter the live `get_relevant_parallel` path applies
-    /// (`collect_scoped(self, default_recall_scope())` + `entry.active`; the
+    /// (`collect_scoped(self, default_recall_scope())` + `entry.active`;
+    /// F-P1-1: under the default project scope that pool carries the
+    /// tier-crossing global layer, so this helper does too; the
     /// already-injected filter is session-pipeline state with no bench
     /// equivalent, and the seeded bench graphs have no injected ids anyway),
     /// WITHOUT the embedding-presence filter (the stage keeps
@@ -2250,6 +2252,17 @@ impl MemoryManager {
                 "memory prefilter shadow re-judge skipped (no runtime) query_hash={query_hash} split={split_tag}"
             ));
             PREFILTER_REJUDGE_SKIPPED_NO_RUNTIME.fetch_add(1, Ordering::Relaxed);
+            // Persisted sentinel (M3 gap fix): the flip bar reads the jsonl
+            // window, not the atomics, so a skip with no line leaves
+            // engaged_sampled-vs-rejudged drift unexplained in-window.
+            // tail_accepts = 0: the tail was never judged, so never a hit;
+            // the window reader keeps parsing (rejudged +1, tail_hits +0).
+            crate::memory_log::log_prefilter_rejudge(
+                &query_hash,
+                &split_tag,
+                0,
+                Self::prefilter_shadow_rate(),
+            );
             return;
         }
         let handle = tokio::spawn(async move {
@@ -2526,6 +2539,44 @@ impl MemoryManager {
         barred
     }
 
+    /// F-P1-1 tier union, collection half: the global rows that cross into a
+    /// project-scoped DEFAULT recall (user-tier + Preference/Correction via
+    /// [`global_crosses_to_project`]; quarantine enforced inside that
+    /// predicate, so the tier layer never re-admits what quarantine
+    /// withholds). Contradicted-unresolved rows are withheld against their
+    /// HOME (global) graph — the same per-graph gate
+    /// `search_default_project` applies. Fail-open: an unloadable global
+    /// graph contributes nothing. Collection-level (no active filter):
+    /// call sites apply their own visibility rule (`active` in
+    /// `collect_scoped`, `recall_visible` at recall gates).
+    pub(crate) fn tier_crossing_global_rows(&self) -> Vec<MemoryEntry> {
+        match self.load_global_graph() {
+            Ok(global) => {
+                let barred = Self::contradicted_ids(&global);
+                global
+                    .all_memories()
+                    .filter(|memory| {
+                        !barred.contains(&memory.id)
+                            && crate::memory_types::global_crosses_to_project(memory)
+                    })
+                    .cloned()
+                    .collect()
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// F-P1-1 tier union, gate half: contradicted ids from the GLOBAL graph
+    /// so default-scope legs that union the tier layer gate those rows
+    /// against their home graph. Fail-open: an unloadable global graph
+    /// contributes nothing (recall degrades to the quarantine-only gate).
+    pub(crate) fn tier_crossing_global_barred(&self) -> std::collections::HashSet<String> {
+        match self.load_global_graph() {
+            Ok(global) => Self::contradicted_ids(&global),
+            Err(_) => std::collections::HashSet::new(),
+        }
+    }
+
     /// D8 E2 helper: drop recall-barred rows (quarantined via
     /// `recall_visible`, contradicted-unresolved via `barred`) from an
     /// already-collected set before it enters a graph-free scoring core.
@@ -2606,6 +2657,13 @@ impl MemoryManager {
     #[cfg(test)]
     fn collect_retrieval_candidates_scoped(&self, scope: MemoryScope) -> Result<Vec<MemoryEntry>> {
         let mut entries = self.collect_memories_scoped(scope)?;
+        // F-P1-1: retrieval candidates mirror what the default-scope recall
+        // legs see — under project-without-global the tier-crossing global
+        // layer joins (same union as the live legs). Explicit
+        // `Global`/`All` already collect the whole global graph.
+        if scope.includes_project() && !scope.includes_global() {
+            entries.extend(self.tier_crossing_global_rows());
+        }
         if scope.includes_global() {
             entries.extend(self.synthetic_skill_entries());
         }
@@ -3198,13 +3256,18 @@ impl MemoryManager {
         limit: usize,
     ) -> Result<Vec<MemoryEntry>> {
         let scope = crate::memory_types::default_recall_scope();
-        let barred = self.contradicted_ids_scoped(scope);
-        Self::get_relevant_keywords_scoped(
-            &self.collect_memories_scoped(scope)?,
-            &keywords.join(" "),
-            limit,
-            &barred,
-        )
+        let mut barred = self.contradicted_ids_scoped(scope);
+        let mut entries = self.collect_memories_scoped(scope)?;
+        // F-P1-1 tier union: default-scope keyword recall carries the same
+        // tier-crossing global layer as default `search` (the fallback arm
+        // of `get_relevant_parallel` inherits it through the narrowed pool;
+        // this direct leg needs it too). Explicit `Global`/`All` scopes
+        // already collect the whole global graph — no union there.
+        if scope.includes_project() && !scope.includes_global() {
+            barred.extend(self.tier_crossing_global_barred());
+            entries.extend(self.tier_crossing_global_rows());
+        }
+        Self::get_relevant_keywords_scoped(&entries, &keywords.join(" "), limit, &barred)
     }
 
     /// Keyword fallback over an already-collected set (R1/B6: the no-brain
@@ -3421,9 +3484,16 @@ impl MemoryManager {
         // stays enforced in the filter below in BOTH scopes.
         // D8 E2: contradicted-unresolved ids for the same scope, computed
         // once (the `collect_scoped` helper in memory_jev owns collection;
-        // the gate lives here beside `recall_visible`).
-        let barred_parallel =
-            self.contradicted_ids_scoped(crate::memory_types::default_recall_scope());
+        // the gate lives here beside `recall_visible`). F-P1-1: the tier
+        // layer joins the pool under the default project scope, so the
+        // global home-graph barred set joins the gate too (the global rows
+        // in the pool were already withheld against it at collect; the
+        // filter below re-checks by id for defense in depth).
+        let default_scope = crate::memory_types::default_recall_scope();
+        let mut barred_parallel = self.contradicted_ids_scoped(default_scope);
+        if default_scope.includes_project() && !default_scope.includes_global() {
+            barred_parallel.extend(self.tier_crossing_global_barred());
+        }
         let entries = match crate::memory_jev::collect_scoped(
             self,
             crate::memory_types::default_recall_scope(),
@@ -3527,6 +3597,13 @@ impl MemoryManager {
             let relevant = deterministic;
             let verify_summary =
                 format!("deterministic top-5 (margin gate): {} relevant", relevant.len());
+            // F-P1-6 record-only parity: the deterministic kept set is
+            // strengthened exactly like the judge-Ok kept set below, so
+            // recall_count / last_recalled_at record every surfacing
+            // regardless of which arm served it (no ranking consumer reads
+            // these fields yet; fail-open on persistence errors).
+            let mut relevant = relevant;
+            self.strengthen_kept_set(&mut relevant);
             return Self::finish_relevant_parallel_tail(
                 self,
                 event_tx,
@@ -3615,8 +3692,9 @@ impl MemoryManager {
     /// uncomputable-margin case (< 2 pool rows, query-embed failure, < 2
     /// fused scores) — all fail open to the judge, preserving current
     /// behavior. Sync and side-effect-free (no counters here): the caller
-    /// counts the decision. Never touches recall_count (deterministic
-    /// surfacing is not judge-verified, same as the keyword fallback).
+    /// counts the decision and strengthens the kept set (F-P1-6 record-only
+    /// parity with the judge-Ok arm). The keyword fallback still never
+    /// touches recall_count.
     ///
     /// Sandbox note: the query embed reads the model from `JCODE_HOME`
     /// (`models/all-MiniLM-L6-v2`), so unit tests driving this under a temp
