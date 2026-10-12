@@ -33,10 +33,28 @@ impl RelevanceTransport for JevClient {
 
 /// Exhaustive scoped scan, with storage errors propagated rather than treated as
 /// empty stores. This intentionally does not use the manager's search methods.
+///
+/// F-P1-1 tier union: under `MemoryScope::Project` the pool carries the
+/// tier-crossing global layer beside the project graph (user-tier +
+/// Preference/Correction via `tier_crossing_global_rows`; quarantine +
+/// contradiction gated inside that helper), so the auto-inject
+/// (`get_relevant_parallel`), Jev-recall (`recall`), and bench-prefilter
+/// legs surface what default `search` surfaces. Explicit `Global`/`All`
+/// scopes are untouched (their global arm below already collects the whole
+/// graph); the tier union is fail-open (an unloadable global graph
+/// contributes nothing) while a project-graph load error still propagates.
 pub fn collect_scoped(manager: &MemoryManager, scope: MemoryScope) -> Result<Vec<MemoryEntry>> {
     let mut entries = Vec::new();
     if scope.includes_project() {
         entries.extend(manager.load_project_graph()?.active_memories().cloned());
+        if !scope.includes_global() {
+            entries.extend(
+                manager
+                    .tier_crossing_global_rows()
+                    .into_iter()
+                    .filter(|entry| entry.active),
+            );
+        }
     }
     if scope.includes_global() {
         entries.extend(manager.load_global_graph()?.active_memories().cloned());
