@@ -55,6 +55,17 @@ for p in man["pools"]:
     if p["status"].startswith("to-build"):
         print(f"MANIFEST-SKIP {pid}: {p['status']}")
         continue
+    if "fixture_dir" in p and "graph" not in p:
+        # Staged-fixture pools (A1): specs + graphs verified by the c5route
+        # leg itself, not the SHA manifest. Presence check only.
+        import glob as _glob
+        specs = sorted(_glob.glob(os.path.join(work, p["fixture_dir"], "*.json")))
+        if specs:
+            print(f"MANIFEST-OK {pid} fixtures {len(specs)}-specs")
+        else:
+            print(f"MANIFEST-MISMATCH {pid} fixtures empty")
+            fails.append(f"{pid}/fixtures")
+        continue
     for key in ("graph", "queries", "gold"):
         rel = p[key]
         disk = sha(os.path.join(work, rel))
