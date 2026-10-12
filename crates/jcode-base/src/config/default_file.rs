@@ -146,6 +146,12 @@ timeout_secs = 90
 # A custom command must print raw mono 16 kHz signed 16-bit little-endian PCM.
 # recorder = "arecord -q -t raw -f S16_LE -r 16000 -c 1 -"
 
+# Copilot-key push-to-talk in `jcode companion` (Linux). List keyboard evdev
+# nodes to watch, e.g. ["/dev/input/by-id/usb-Foo-event-kbd"]. Holding the key
+# while a Jcode terminal is focused sends the transcript to that session, even
+# without Jcode Desktop. Empty disables it.
+# global_devices = []
+
 [display]
 # Diff display mode: "off", "inline" (default), "full-inline", or "file"
 diff_mode = "inline"
@@ -809,6 +815,12 @@ prevent_sleep_while_streaming = true
 # sudoers rule for /usr/bin/pmset (skipped otherwise). Original settings are
 # saved to ~/.jcode/lid_override.json and restored afterwards, even after a crash.
 block_lid_close = true
+
+[menubar]
+# macOS only: show the jcode session count in the menu bar. Set to false to
+# stop the menu bar helper (a running helper exits within a second).
+# JCODE_NO_MENUBAR=1 also disables it.
+enabled = true
 
 [safety]
 # Notification settings for ambient mode events
