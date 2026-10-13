@@ -816,7 +816,13 @@ fn default_memory_recency_tau_days() -> f32 {
     90.0
 }
 fn default_memory_prefilter_mode() -> String {
-    "off".to_string()
+    // FLIP 2026-10-13 (interim bar PASS on probe evidence: 206 rejudged,
+    // Wilson-upper 0.0183 <= 0.05, 3 dates; pre-registered P-pre3 bar).
+    // Fail-open posture makes ON the safe direction. REVERT iff the
+    // post-flip tail-hit monitor shows loss: re-run
+    // `jcode memory-prefilter-stats`, revert this line when ORGANIC
+    // tail_hit_upper_95 > 0.05 on 100+ organic rejudged.
+    "hybrid-topk".to_string()
 }
 fn default_memory_prefilter_top_k() -> usize {
     // F1 (2026-10-04 audit): top_k must sit BELOW the legacy 72-cap or
