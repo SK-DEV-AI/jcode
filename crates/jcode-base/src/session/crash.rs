@@ -896,4 +896,54 @@ mod batch_crash_tests {
         crate::env::remove_var("JCODE_HOME");
         Ok(())
     }
+
+    /// Dead PID alone is not a crash (2026-10-13 rat: every terminal quit
+    /// mislabeled as Crashed). The journal discriminates: drained journal
+    /// (clean quit between turns) persists Closed; journal bytes (died
+    /// mid-turn) persist Crashed. Dead PIDs come from real exited children
+    /// (u32::MAX is unusable — kill(-1,0) reads as running).
+    #[test]
+    fn dead_pid_with_drained_journal_persists_closed_not_crashed() -> anyhow::Result<()> {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir()?;
+        crate::env::set_var("JCODE_HOME", temp.path());
+        std::fs::create_dir_all(temp.path().join("sessions"))?;
+
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn short-lived child");
+        let dead_pid = child.id();
+        child.wait().expect("reap child (now dead)");
+
+        // Clean-quit shape: Active + dead PID + EMPTY journal.
+        let mut clean =
+            Session::create_with_id("session_quit_clean_1".to_string(), None, Some("quit clean".to_string()));
+        clean.status = SessionStatus::Active;
+        clean.last_pid = Some(dead_pid);
+        clean.save().expect("save clean session");
+        // Journal file absent (drained on snapshot save) = no work in flight.
+        assert!(clean.detect_crash(), "dead PID updates status");
+        assert!(
+            matches!(clean.status, SessionStatus::Closed),
+            "drained journal + dead PID persists Closed, not Crashed"
+        );
+
+        // Mid-turn shape: Active + dead PID + journal bytes.
+        let mut mid =
+            Session::create_with_id("session_quit_midturn_1".to_string(), None, Some("quit mid".to_string()));
+        mid.status = SessionStatus::Active;
+        mid.last_pid = Some(dead_pid);
+        mid.save().expect("save midturn session");
+        let jpath = crate::session::session_journal_path("session_quit_midturn_1")
+            .expect("journal path resolves");
+        std::fs::write(&jpath, "{\"unsaved\":true}\n").expect("journal bytes");
+        assert!(mid.detect_crash(), "dead PID updates status");
+        assert!(
+            matches!(mid.status, SessionStatus::Crashed { .. }),
+            "journal bytes + dead PID persists Crashed"
+        );
+
+        crate::env::remove_var("JCODE_HOME");
+        Ok(())
+    }
 }

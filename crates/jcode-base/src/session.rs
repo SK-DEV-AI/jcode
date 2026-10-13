@@ -1161,6 +1161,14 @@ request in this new forked session, using the inherited conversation only as con
 
     /// Detect if an active session likely crashed (process no longer running)
     /// Returns true if status was updated.
+    ///
+    /// A dead PID alone does NOT mean crash: quitting the terminal kills
+    /// the client without any shutdown signal, so every normally-quit
+    /// session would mislabel as Crashed on next load (2026-10-13: rat
+    /// showed the crash banner on every quit despite clean saves). The
+    /// discriminator is the journal: unsaved journal bytes at load mean
+    /// the process died mid-turn (real crash); a drained journal with a
+    /// clean snapshot means it quit between turns (mark Closed).
     pub fn detect_crash(&mut self) -> bool {
         if self.status != SessionStatus::Active {
             return false;
@@ -1168,10 +1176,16 @@ request in this new forked session, using the inherited conversation only as con
 
         if let Some(pid) = self.last_pid {
             if !crash::is_pid_running(pid) {
-                self.mark_crashed(Some(format!(
-                    "Process {} exited unexpectedly (no shutdown signal captured)",
-                    pid
-                )));
+                if Self::journal_has_unsaved_entries(&self.id) {
+                    self.mark_crashed(Some(format!(
+                        "Process {} exited unexpectedly (no shutdown signal captured)",
+                        pid
+                    )));
+                } else {
+                    // Clean quit between turns: journal drained, snapshot
+                    // saved. Closed, not crashed.
+                    self.mark_closed();
+                }
                 return true;
             }
         } else {
@@ -1186,6 +1200,18 @@ request in this new forked session, using the inherited conversation only as con
         }
 
         false
+    }
+
+    /// True when the session journal holds entries not yet folded into the
+    /// snapshot — i.e. the process died with work in flight. A missing or
+    /// unreadable journal counts as no evidence (fail toward Closed: a
+    /// crash label needs positive evidence, not absence of data).
+    fn journal_has_unsaved_entries(session_id: &str) -> bool {
+        session_journal_path(session_id)
+            .ok()
+            .and_then(|path| std::fs::metadata(&path).ok())
+            .map(|meta| meta.len() > 0)
+            .unwrap_or(false)
     }
 
     /// Check if this session is working on the jcode repository
