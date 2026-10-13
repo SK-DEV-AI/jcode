@@ -3529,6 +3529,9 @@ impl MemoryManager {
         // NOTE: the engaged Option-take stage runs ONCE below on the
         // capped set (B1 fix 2026-10-03: a duplicate take call here ran
         // embed twice and bumped shadow counters twice per query).
+        // Post-flip F2 (2026-10-13): on inputs where slot-B will engage
+        // the cap above passes through untouched, so the take stage ranks
+        // the full collected set — exactly what the probe measured.
         let entries = prefilter_for_jev(entries, &query);
         pipeline_update(|p| {
             p.search = StepStatus::Done;
@@ -4511,13 +4514,29 @@ const HYBRID_POOL_MIN: usize = 50;
 /// the field first; Jev still judges every candidate that reaches the prompt.
 /// (Upstream `00c1d655b`, kept verbatim for next-rebase merging; wired as the
 /// disengaged/fail-open floor inside `prefilter_for_jev_take` per R3 XOR —
-/// the engaged path runs our stage alone and never chains.)
+/// the engaged path runs our stage alone and never chains. Post-flip F2
+/// (2026-10-13): when slot-B will engage on this input the cap passes the
+/// set through untouched, so engaged turns rank exactly what the probe
+/// measured (the probe calls the hybrid core directly, never this cap).
 pub(crate) const MAX_JEV_RECALL_CANDIDATES: usize = 72;
 
 /// Keep the most lexically relevant memories for Jev judgement. Small stores
 /// pass through unchanged. Memories with no term overlap are dropped only when
 /// the store is larger than the candidate budget.
 fn prefilter_for_jev(entries: Vec<MemoryEntry>, query: &str) -> Vec<MemoryEntry> {
+    // Post-flip F2 pass-through: slot-B's engage preconditions (enabled +
+    // n > min_corpus + n > top_k — the same accessors `prefilter_for_jev_take`
+    // checks first, so the two can never disagree on the boundary). Skipping
+    // the cap here removes the unaudited BM25-only pre-truncation of ranks
+    // 73+ on engaged turns. Floor paths keep the cap verbatim: it is the only
+    // backstop against whole-store judge storms when slot-B is off or fails
+    // open (the 60s SELECTION_TIMEOUT + keyword fallback bound that case).
+    if MemoryManager::prefilter_enabled()
+        && entries.len() > MemoryManager::prefilter_min_corpus()
+        && entries.len() > MemoryManager::prefilter_top_k()
+    {
+        return entries;
+    }
     if entries.len() <= MAX_JEV_RECALL_CANDIDATES {
         return entries;
     }

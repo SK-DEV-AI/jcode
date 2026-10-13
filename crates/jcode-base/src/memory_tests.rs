@@ -1042,23 +1042,40 @@ fn focus_query_text_falls_back_when_all_stripped() {
 
 #[test]
 fn jev_recall_prefilter_bounds_candidates_and_keeps_relevant_memories() {
-    let mut entries: Vec<MemoryEntry> = (0..2000)
-        .map(|i| {
-            MemoryEntry::new(
-                MemoryCategory::Fact,
-                format!("unrelated note number {i} about gardening"),
-            )
-        })
-        .collect();
-    entries.push(MemoryEntry::new(
-        MemoryCategory::Fact,
-        "The fundraising CRM lives on Bookface and uses a 40M post-money SAFE cap",
-    ));
-    let kept = prefilter_for_jev(entries, "update the fundraising CRM notes for the SAFE");
-    assert!(kept.len() <= MAX_JEV_RECALL_CANDIDATES);
-    assert!(kept.iter().any(|e| e.content.contains("fundraising CRM")));
-    // At most three Jev batches of 24 per recall instead of ~84 for this store.
-    assert!(kept.len().div_ceil(crate::memory_jev::MAX_BATCH_ENTRIES) <= 3);
+    // Post-flip F2 (2026-10-13): the legacy cap is the FLOOR-path backstop
+    // (mode off / fail-open). Pin MODE=off here so this test keeps testing
+    // exactly that; the engaged path is covered by
+    // `postflip_f2_engaged_path_skips_legacy_cap` at the end of this file.
+    let _guard = crate::storage::lock_test_env();
+    let prev = std::env::var_os("JCODE_MEMORY_PREFILTER_MODE");
+    crate::env::set_var("JCODE_MEMORY_PREFILTER_MODE", "off");
+    crate::config::Config::invalidate_cache();
+    let run = || {
+        let mut entries: Vec<MemoryEntry> = (0..2000)
+            .map(|i| {
+                MemoryEntry::new(
+                    MemoryCategory::Fact,
+                    format!("unrelated note number {i} about gardening"),
+                )
+            })
+            .collect();
+        entries.push(MemoryEntry::new(
+            MemoryCategory::Fact,
+            "The fundraising CRM lives on Bookface and uses a 40M post-money SAFE cap",
+        ));
+        let kept = prefilter_for_jev(entries, "update the fundraising CRM notes for the SAFE");
+        assert!(kept.len() <= MAX_JEV_RECALL_CANDIDATES);
+        assert!(kept.iter().any(|e| e.content.contains("fundraising CRM")));
+        // At most three Jev batches of 24 per recall instead of ~84 for this store.
+        assert!(kept.len().div_ceil(crate::memory_jev::MAX_BATCH_ENTRIES) <= 3);
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    match prev {
+        Some(v) => crate::env::set_var("JCODE_MEMORY_PREFILTER_MODE", v),
+        None => crate::env::remove_var("JCODE_MEMORY_PREFILTER_MODE"),
+    }
+    crate::config::Config::invalidate_cache();
+    result.expect("floor-path cap test body panicked");
 }
 
 #[test]
@@ -5732,5 +5749,165 @@ fn fp11_tier_union_surfaces_user_global_in_auto_inject_fallback() {
         }
     }
     result.expect("fp11 auto-inject test body panicked");
+}
+
+// ---------- Post-flip F2 (2026-10-13): legacy-cap / slot-B composition ----------
+
+/// Save the four prefilter env knobs so a test can pin them and restore.
+fn postflip_f2_save_prefilter_env() -> [Option<std::ffi::OsString>; 4] {
+    [
+        std::env::var_os("JCODE_MEMORY_PREFILTER_MODE"),
+        std::env::var_os("JCODE_MEMORY_PREFILTER_MIN_CORPUS"),
+        std::env::var_os("JCODE_MEMORY_PREFILTER_TOP_K"),
+        std::env::var_os("JCODE_MEMORY_PREFILTER_SHADOW_RATE"),
+    ]
+}
+
+/// Restore the four prefilter env knobs saved by
+/// [`postflip_f2_save_prefilter_env`].
+fn postflip_f2_restore_prefilter_env(prev: [Option<std::ffi::OsString>; 4]) {
+    let keys = [
+        "JCODE_MEMORY_PREFILTER_MODE",
+        "JCODE_MEMORY_PREFILTER_MIN_CORPUS",
+        "JCODE_MEMORY_PREFILTER_TOP_K",
+        "JCODE_MEMORY_PREFILTER_SHADOW_RATE",
+    ];
+    for (key, old) in keys.into_iter().zip(prev) {
+        match old {
+            Some(v) => crate::env::set_var(key, v),
+            None => crate::env::remove_var(key),
+        }
+    }
+    crate::config::Config::invalidate_cache();
+}
+
+/// F2(a) engaged path: with slot-B enabled and a corpus above BOTH
+/// min_corpus and top_k, the legacy 72-cap passes the set through untouched
+/// so slot-B ranks the full collected set (exactly what the probe measured —
+/// the probe calls the hybrid core directly, never the cap). FAILS without
+/// the fix: the cap truncates to 72 first (unaudited BM25-only drops).
+///
+/// Pure BM25 path (no embed, no Jev, no shadow counters): $0.
+#[test]
+fn postflip_f2_engaged_path_skips_legacy_cap() {
+    let _guard = crate::storage::lock_test_env();
+    let prev = postflip_f2_save_prefilter_env();
+    crate::env::set_var("JCODE_MEMORY_PREFILTER_MODE", "hybrid-topk");
+    crate::env::set_var("JCODE_MEMORY_PREFILTER_MIN_CORPUS", "64");
+    crate::env::set_var("JCODE_MEMORY_PREFILTER_TOP_K", "64");
+    crate::config::Config::invalidate_cache();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert!(MemoryManager::prefilter_enabled());
+        assert_eq!(MemoryManager::prefilter_min_corpus(), 64);
+        assert_eq!(MemoryManager::prefilter_top_k(), 64);
+        let mut entries: Vec<MemoryEntry> = (0..200)
+            .map(|i| {
+                MemoryEntry::new(
+                    MemoryCategory::Fact,
+                    format!("postflip f2 engaged note number {i} about gardening"),
+                )
+            })
+            .collect();
+        entries.push(MemoryEntry::new(
+            MemoryCategory::Fact,
+            "postflip f2 engaged fundraising CRM on Bookface",
+        ));
+        let kept = prefilter_for_jev(entries, "postflip f2 engaged fundraising CRM notes");
+        assert_eq!(
+            kept.len(),
+            201,
+            "engaged input must pass the legacy cap untouched, got {}",
+            kept.len()
+        );
+        assert!(
+            kept.iter().any(|e| e.content.contains("fundraising CRM")),
+            "pass-through must not drop the BM25-top row"
+        );
+    }));
+    postflip_f2_restore_prefilter_env(prev);
+    result.expect("engaged pass-through test body panicked");
+}
+
+/// F2(a) floor path: with slot-B disabled the legacy 72-cap still bounds a
+/// large store (backstop against whole-store judge storms). Guards the other
+/// half of the conditional — the pass-through must not leak onto floor paths.
+///
+/// Pure BM25 path (no embed, no Jev, no shadow counters): $0.
+#[test]
+fn postflip_f2_floor_path_keeps_legacy_cap() {
+    let _guard = crate::storage::lock_test_env();
+    let prev = postflip_f2_save_prefilter_env();
+    crate::env::set_var("JCODE_MEMORY_PREFILTER_MODE", "off");
+    crate::config::Config::invalidate_cache();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert!(!MemoryManager::prefilter_enabled());
+        let mut entries: Vec<MemoryEntry> = (0..200)
+            .map(|i| {
+                MemoryEntry::new(
+                    MemoryCategory::Fact,
+                    format!("postflip f2 floor note number {i} about gardening"),
+                )
+            })
+            .collect();
+        entries.push(MemoryEntry::new(
+            MemoryCategory::Fact,
+            "postflip f2 floor fundraising CRM on Bookface",
+        ));
+        let kept = prefilter_for_jev(entries, "postflip f2 floor fundraising CRM notes");
+        assert_eq!(
+            kept.len(),
+            MAX_JEV_RECALL_CANDIDATES,
+            "floor input must still be capped at 72, got {}",
+            kept.len()
+        );
+        assert!(
+            kept.iter().any(|e| e.content.contains("fundraising CRM")),
+            "floor cap must keep the BM25-top row"
+        );
+    }));
+    postflip_f2_restore_prefilter_env(prev);
+    result.expect("floor cap test body panicked");
+}
+
+/// F2(b)+(c) post-flip value pins: with env scrubbed the code defaults read
+/// mode=hybrid-topk, top_k=64, min_corpus=64, shadow=0.01 (flip commit +
+/// F1 64/64 + post-flip 0.05→0.01 restore). Any default drift fails here.
+#[test]
+fn postflip_f2_prefilter_defaults_pin_postflip() {
+    let _guard = crate::storage::lock_test_env();
+    let prev = postflip_f2_save_prefilter_env();
+    for key in [
+        "JCODE_MEMORY_PREFILTER_MODE",
+        "JCODE_MEMORY_PREFILTER_MIN_CORPUS",
+        "JCODE_MEMORY_PREFILTER_TOP_K",
+        "JCODE_MEMORY_PREFILTER_SHADOW_RATE",
+    ] {
+        crate::env::remove_var(key);
+    }
+    crate::config::Config::invalidate_cache();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_eq!(
+            MemoryManager::prefilter_mode(),
+            "hybrid-topk",
+            "code default mode must be hybrid-topk post-flip"
+        );
+        assert_eq!(
+            MemoryManager::prefilter_top_k(),
+            64,
+            "code default top_k must be 64 (F1; F2(b) holds, no retune evidence)"
+        );
+        assert_eq!(
+            MemoryManager::prefilter_min_corpus(),
+            64,
+            "code default min_corpus must be 64 (F1)"
+        );
+        assert!(
+            (MemoryManager::prefilter_shadow_rate() - 0.01).abs() < f32::EPSILON,
+            "code default shadow rate must be 0.01 (F2(c) keep-for-monitor), got {}",
+            MemoryManager::prefilter_shadow_rate()
+        );
+    }));
+    postflip_f2_restore_prefilter_env(prev);
+    result.expect("defaults pin test body panicked");
 }
 

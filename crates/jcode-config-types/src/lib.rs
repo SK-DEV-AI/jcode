@@ -692,14 +692,14 @@ pub struct AgentsConfig {
     #[serde(default = "default_memory_prefilter_mode")]
     pub memory_prefilter_mode: String,
     /// Slot-B prefilter top-K: Jev judges at most this many narrowed memories
-    /// (default 96 = 4 Jev batches of 24). Clamped to [24, 480] at use;
-    /// non-finite or out-of-range file/garbage values fall back to 96.
+    /// (default 64 = up to 3 Jev batches of 24). Clamped to [24, 480] at use;
+    /// non-finite or out-of-range file/garbage values fall back to 64.
     /// Env override: `JCODE_MEMORY_PREFILTER_TOP_K` (wins over file).
     #[serde(default = "default_memory_prefilter_top_k")]
     pub memory_prefilter_top_k: usize,
     /// Slot-B prefilter min corpus: the stage disengages (exhaustive flows)
-    /// at or below this many memories (default 96: at or below one Jev batch
-    /// of headroom the prefilter is pure overhead). Must be positive at use.
+    /// at or below this many memories (default 64: at or below one narrowed
+    /// set of headroom the prefilter is pure overhead). Must be positive at use.
     /// Env override: `JCODE_MEMORY_PREFILTER_MIN_CORPUS` (wins over file).
     #[serde(default = "default_memory_prefilter_min_corpus")]
     pub memory_prefilter_min_corpus: usize,

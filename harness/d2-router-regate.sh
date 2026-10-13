@@ -164,6 +164,14 @@ for pid in pools:
     os.makedirs(probe, exist_ok=True)
     cfgd = os.path.join(scratch, "config", "jcode")
     os.makedirs(cfgd, exist_ok=True)
+    # Paid-key plumbing (2026-10-13, d2-regate lane): the file fallback the
+    # loader consults lives under the REAL config dir, which the scratch
+    # JCODE_HOME shadows — so NEITHER copied key file is ever read. Paid
+    # auth resolves ONLY via the TYPESAFE_API_KEY process env (env-first in
+    # load_env_value_from_env_or_config), inherited here from the driver
+    # environment. The proxy copy below is retained for free-path parity.
+    # provider env default: JCODE_MEMORY_JEV_PROVIDER=proxy unless the
+    # caller exports typesafe (paid re-gate) — honored as-is, never forced.
     key_src = os.path.expanduser("~/.config/jcode/opencode-proxy.env")
     key_dst = os.path.join(cfgd, "opencode-proxy.env")
     if os.path.exists(key_src):
