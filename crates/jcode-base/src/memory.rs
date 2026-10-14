@@ -1732,6 +1732,16 @@ pub const PREFILTER_TAIL_LOG_MAX_IDS: usize = 1024;
 /// Split tag for live shadow traffic (see [`PrefilterTailDetail::split_tag`]).
 pub const PREFILTER_SPLIT_TAG: &str = "live";
 
+/// P-pre2 pinned sampler keys: buried fixed SipHash-1-3 keys for
+/// [`MemoryManager::prefilter_sampler_draw`]. Banal constants, NOT secrets
+/// (visible in source; the draw is determinism, not DoS defense). Split
+/// across two u64s + a domain tag so the draw hashes (query, domain) under
+/// one keypair — domain-separating the sampler stream from any future
+/// SipHash use in this crate.
+pub const PREFILTER_SAMPLER_KEY0: u64 = 0x9e37_79b9_7f4a_7c15;
+pub const PREFILTER_SAMPLER_KEY1: u64 = 0xbf58_476d_1ce4_e5b9;
+pub const PREFILTER_SAMPLER_DOMAIN: &str = "jcode-prefilter-shadow-v1";
+
 impl MemoryManager {
     /// Slot-B hybrid prefilter stage for Jev automatic recall (§3).
     ///
@@ -2125,57 +2135,100 @@ impl MemoryManager {
         // the price of a lossless fail-open guarantee.
         let restore_clone: Vec<MemoryEntry> = entries.clone();
         // Shadow path needs the FULL ranking (kept + tail); the hot path
-        // needs only top-K. Both go through the same public core.
+        // needs only top-K. P-pre1 single-pass: on sampled queries run ONE
+        // full-depth rank and split it (kept = prefix(top_k), tail = rest)
+        // instead of a second full pass. Same scorer, one call — kept sets
+        // are byte-identical to the two-pass shape (identical fused map +
+        // total order: score desc, id asc, ordinal asc), minus one rank.
         let sampled = Self::prefilter_shadow_sampled(query_text);
         let rank_start = Instant::now();
-        let ranked = Self::hybrid_prefilter_rank(entries, query_text, query_embedding, top_k, pool);
-        let rank_us = u64::try_from(rank_start.elapsed().as_micros()).unwrap_or(u64::MAX);
-        PREFILTER_STAGE_RANK.note(rank_us);
-        if stage_start.elapsed() > budget {
-            Self::note_prefilter_failopen(PrefilterFailopenArm::RankOverBudget);
-            crate::logging::info("memory prefilter rank over budget: flowing exhaustive to Jev");
-            *entries_opt = Some(restore_clone);
-            return None;
-        }
-        if ranked.is_empty() {
-            // Empty-from-nonempty: ranking dropped everything (e.g. no
-            // BM25 overlap AND no dense-eligible entries). Fail open.
-            Self::note_prefilter_failopen(PrefilterFailopenArm::EmptyFromNonempty);
-            crate::logging::info(
-                "memory prefilter ranked empty from nonempty input: flowing exhaustive to Jev",
-            );
-            *entries_opt = Some(restore_clone);
-            return None;
-        }
-        let kept_ids: std::collections::HashSet<String> =
-            ranked.iter().map(|(e, _)| e.id.clone()).collect();
-        let mut kept = Vec::with_capacity(ranked.len());
-        for (e, _) in ranked {
-            kept.push(e);
-        }
-        let dropped: Vec<MemoryEntry> = if sampled {
+        let (ranked, dropped) = if sampled {
             let full = Self::hybrid_prefilter_rank(
-                restore_clone,
+                entries,
                 query_text,
                 query_embedding,
                 usize::MAX,
                 usize::MAX,
             );
-            full.into_iter()
-                .filter(|(e, _)| !kept_ids.contains(&e.id))
-                .map(|(e, _)| e)
-                .collect()
+            let rank_us =
+                u64::try_from(rank_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+            PREFILTER_STAGE_RANK.note(rank_us);
+            if stage_start.elapsed() > budget {
+                Self::note_prefilter_failopen(PrefilterFailopenArm::RankOverBudget);
+                crate::logging::info(
+                    "memory prefilter rank over budget: flowing exhaustive to Jev",
+                );
+                *entries_opt = Some(restore_clone);
+                return None;
+            }
+            if full.is_empty() {
+                // Empty-from-nonempty: ranking dropped everything (e.g. no
+                // BM25 overlap AND no dense-eligible entries). Fail open.
+                Self::note_prefilter_failopen(PrefilterFailopenArm::EmptyFromNonempty);
+                crate::logging::info(
+                    "memory prefilter ranked empty from nonempty input: flowing exhaustive to Jev",
+                );
+                *entries_opt = Some(restore_clone);
+                return None;
+            }
+            // Single-pass split: kept = full-rank prefix(top_k), tail =
+            // the rest. `full` arrives totally ordered (score desc, id
+            // asc, ordinal asc) so prefix/suffix partition it exactly.
+            let mut full_iter = full.into_iter();
+            let mut kept_entries = Vec::with_capacity(top_k.min(full_iter.len()));
+            for (e, _) in full_iter.by_ref().take(top_k) {
+                kept_entries.push(e);
+            }
+            let tail: Vec<MemoryEntry> = full_iter.map(|(e, _)| e).collect();
+            (kept_entries, tail)
         } else {
-            Vec::new()
+            let ranked =
+                Self::hybrid_prefilter_rank(entries, query_text, query_embedding, top_k, pool);
+            let rank_us =
+                u64::try_from(rank_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+            PREFILTER_STAGE_RANK.note(rank_us);
+            if stage_start.elapsed() > budget {
+                Self::note_prefilter_failopen(PrefilterFailopenArm::RankOverBudget);
+                crate::logging::info(
+                    "memory prefilter rank over budget: flowing exhaustive to Jev"
+                );
+                *entries_opt = Some(restore_clone);
+                return None;
+            }
+            if ranked.is_empty() {
+                // Empty-from-nonempty: ranking dropped everything (e.g. no
+                // BM25 overlap AND no dense-eligible entries). Fail open.
+                Self::note_prefilter_failopen(PrefilterFailopenArm::EmptyFromNonempty);
+                crate::logging::info(
+                    "memory prefilter ranked empty from nonempty input: flowing exhaustive to Jev",
+                );
+                *entries_opt = Some(restore_clone);
+                return None;
+            }
+            let mut kept = Vec::with_capacity(ranked.len());
+            for (e, _) in ranked {
+                kept.push(e);
+            }
+            (kept, Vec::new())
         };
         // Kept flows out in the staged struct (no store-take round trip);
         // the caller puts it back into the slot. Fail-open arms above
         // restored the FULL input instead and returned None.
-        Some(PrefilterStaged { kept, dropped })
+        Some(PrefilterStaged { kept: ranked, dropped })
     }
 
     /// Deterministic shadow-sampling decision for a query string.
     /// Public so the bench and tests exercise the exact shipped sampler.
+    ///
+    /// P-pre2 pinned-key hash: the draw hashes (query_text, FIXED_KEY) with
+    /// SipHash-1-3 keyed by a buried fixed key, NOT `DefaultHasher::new()`
+    /// (whose std docs explicitly disclaim cross-toolchain stability — a
+    /// rebuild on a new Rust release could silently reshuffle which queries
+    /// sample). Same `draw < rate` comparison and [0,10000) posture as
+    /// before, so sampling behavior on THIS toolchain is unchanged; only
+    /// the stability promise is now real. The pinned test
+    /// (`ppre2_sampler_draws_pinned`) locks the exact draws for three
+    /// fixed queries.
     pub fn prefilter_shadow_sampled(query_text: &str) -> bool {
         let rate = Self::prefilter_shadow_rate();
         if rate <= 0.0 {
@@ -2184,11 +2237,32 @@ impl MemoryManager {
         if rate >= 1.0 {
             return true;
         }
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        query_text.hash(&mut hasher);
-        let draw = (hasher.finish() % 10_000) as f32 / 10_000.0;
+        let draw = Self::prefilter_sampler_draw(query_text);
         draw < rate
+    }
+
+    /// P-pre2 pinned draw in [0,1): SipHash-1-3 over (query_text, fixed
+    /// key) via the `siphasher` crate with buried fixed keys — the same
+    /// algorithm family `DefaultHasher` uses, but with an explicit key our
+    /// tests pin, so a toolchain rebuild cannot silently reshuffle sampling.
+    /// (`std::hash::SipHasher` is deprecated; the external crate is the
+    /// maintained path with identical SipHash-1-3 semantics.)
+    /// `u64::MAX` normalizes (never 1.0: `draw < 1.0` always, and the
+    /// `rate >= 1.0` early-return above never reaches the comparison).
+    ///
+    /// Fixed keys are banal constants, not secrets: SipHash here is a
+    /// deterministic draw, not a DoS defense (keys are visible in source).
+    /// Pub for the pinned test + bench parity only.
+    pub fn prefilter_sampler_draw(query_text: &str) -> f32 {
+        use siphasher::sip::SipHasher13;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = SipHasher13::new_with_keys(
+            PREFILTER_SAMPLER_KEY0,
+            PREFILTER_SAMPLER_KEY1,
+        );
+        query_text.hash(&mut hasher);
+        PREFILTER_SAMPLER_DOMAIN.hash(&mut hasher);
+        (hasher.finish() as f64 / u64::MAX as f64) as f32
     }
 
     /// Slot-B shadow-audit counters (21 §4 gate (c) plumbing). Read via

@@ -2810,6 +2810,137 @@ fn prefilter_tail_detail_truncates_huge_tails() {
     assert!(detail.tail_truncated);
 }
 
+/// P-pre1 single-pass pin: on a shadow-sampled query the rank guard runs
+/// ONE full-depth rank and splits it (kept = prefix(top_k), tail = rest).
+/// kept ∪ tail must exactly partition the full rank: same count as the
+/// full-depth row set, disjoint ids, kept ordered first. FAILS on the old
+/// two-pass shape only in cost (not content) — this test pins the
+/// partition invariant the single-pass refactor guarantees.
+///
+/// Pure scoring path (no Jev, no log writes; embed of a 2-word query may
+/// hit the local backend — $0, no network): uses `prefilter_rank_guarded`
+/// directly with shadow rate forced to 1.0 so sampling is certain.
+#[test]
+fn ppre1_single_pass_sampled_splits_full_rank() {
+    let _guard = crate::storage::lock_test_env();
+    let _shadow = PREFILTER_SHADOW_TEST_LOCK
+        .lock()
+        .expect("prefilter shadow test lock poisoned");
+    let prev_rate = std::env::var_os("JCODE_MEMORY_PREFILTER_SHADOW_RATE");
+    crate::env::set_var("JCODE_MEMORY_PREFILTER_SHADOW_RATE", "1.0");
+    crate::config::Config::invalidate_cache();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // 10 overlapping rows, top_k=4: full rank is 10 rows (pool floor
+        // covers it), kept must be the first 4, tail the last 6.
+        let entries: Vec<MemoryEntry> = (0..10)
+            .map(|i| {
+                MemoryEntry::new(
+                    MemoryCategory::Fact,
+                    format!("ppre1 orchard ledger note number {i} reading"),
+                )
+            })
+            .collect();
+        let full_ids: Vec<String> = MemoryManager::hybrid_prefilter_rank(
+            entries.clone(),
+            "ppre1 orchard ledger reading",
+            &[],
+            usize::MAX,
+            usize::MAX,
+        )
+        .into_iter()
+        .map(|(e, _)| e.id)
+        .collect();
+        assert_eq!(full_ids.len(), 10, "full-depth rank must cover all rows");
+        let mut slot = Some(entries);
+        let staged = MemoryManager::prefilter_rank_guarded(
+            &mut slot,
+            "ppre1 orchard ledger reading",
+            Instant::now(),
+            Duration::from_secs(60),
+            4,
+            &[],
+        )
+        .expect("sampled engaged query must stage");
+        let kept_ids: Vec<String> = staged.kept.iter().map(|e| e.id.clone()).collect();
+        let tail_ids: Vec<String> = staged.dropped.iter().map(|e| e.id.clone()).collect();
+        assert_eq!(
+            kept_ids,
+            full_ids[..4],
+            "kept must be the full-rank prefix(top_k)"
+        );
+        assert_eq!(
+            tail_ids,
+            full_ids[4..],
+            "tail must be the full-rank suffix after kept"
+        );
+        assert_eq!(
+            kept_ids.len() + tail_ids.len(),
+            full_ids.len(),
+            "kept + tail must partition the full rank"
+        );
+    }));
+    match prev_rate {
+        Some(v) => crate::env::set_var("JCODE_MEMORY_PREFILTER_SHADOW_RATE", v),
+        None => crate::env::remove_var("JCODE_MEMORY_PREFILTER_SHADOW_RATE"),
+    }
+    crate::config::Config::invalidate_cache();
+    result.expect("single-pass partition test body panicked");
+}
+
+/// P-pre2 pinned-draw test: the sampler draw for three fixed queries is
+/// locked to six decimals. A toolchain rebuild that silently changed the
+/// hash (the `DefaultHasher` hazard this replaces) fails here loudly
+/// instead of reshuffling which live queries sample. Draws computed
+/// independently (scratch `siphasher` probe with the crate constants) —
+/// the test pins the CONTRACT, not the implementation.
+///
+/// No env, no I/O, no locks: pure function of the query string. $0.
+#[test]
+fn ppre2_sampler_draws_pinned() {
+    for (query, pinned) in [
+        ("alpha beta gamma", 0.202417_f32),
+        ("delta epsilon zeta", 0.288997_f32),
+        ("eta theta iota", 0.747476_f32),
+    ] {
+        let draw = MemoryManager::prefilter_sampler_draw(query);
+        assert!(
+            (draw - pinned).abs() < 1e-6,
+            "draw for {query:?} must pin at {pinned}, got {draw}"
+        );
+        assert!(
+            (0.0..1.0).contains(&draw),
+            "draw for {query:?} must lie in [0,1), got {draw}"
+        );
+    }
+    // Sampler honors the draw against the live rate: at 0.25 the one
+    // sub-0.25 draw samples and the two above-0.25 draws do not
+    // (deterministic given the pinned draws above).
+    let _guard = crate::storage::lock_test_env();
+    let prev_rate = std::env::var_os("JCODE_MEMORY_PREFILTER_SHADOW_RATE");
+    crate::env::set_var("JCODE_MEMORY_PREFILTER_SHADOW_RATE", "0.25");
+    crate::config::Config::invalidate_cache();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert!(
+            MemoryManager::prefilter_shadow_sampled("alpha beta gamma"),
+            "draw 0.202417 must sample at rate 0.25"
+        );
+        assert!(
+            !MemoryManager::prefilter_shadow_sampled("delta epsilon zeta"),
+            "draw 0.288997 must not sample at rate 0.25"
+        );
+        assert!(
+            !MemoryManager::prefilter_shadow_sampled("eta theta iota"),
+            "draw 0.747476 must not sample at rate 0.25"
+        );
+    }));
+    match prev_rate {
+        Some(v) => crate::env::set_var("JCODE_MEMORY_PREFILTER_SHADOW_RATE", v),
+        None => crate::env::remove_var("JCODE_MEMORY_PREFILTER_SHADOW_RATE"),
+    }
+    crate::config::Config::invalidate_cache();
+    result.expect("sampler rate-honoring body panicked");
+}
+
 #[test]
 fn prefilter_rank_guarded_leaves_slot_none_and_returns_kept() {
     // Simplify-first pin: the rank guard no longer does the store-take
