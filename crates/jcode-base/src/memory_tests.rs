@@ -6104,3 +6104,187 @@ fn p3_cos_floor_excluded_row_stays_bm25_reachable() {
     );
 }
 
+/// A6-6 (T-P1-1 residual), regression (dense collector): a banked User-tier
+/// global row WITH an embedding surfaces in `find_similar_hybrid` at
+/// default scope, while an agent-distilled global row stays project-local.
+/// FAILS without the fix: the dense collector serves pure-project (user
+/// row absent). The distilled-absent half proves the scope is still
+/// Project, not an accidental All.
+///
+/// Locking mirrors the `fp11_*` tier-union tests (`with_temp_home` takes
+/// the env lock; scope guard inside). No shadow counters on this path.
+#[test]
+fn fp11_dense_collector_tier_union() {
+    with_temp_home(|_| {
+        let _scope = RecallScopeGuard::set(None);
+        let manager = MemoryManager::new().with_project_dir("/tmp/jcode-fp11-dense");
+        // Preset vectors survive the write path (`ensure_embedding` is a
+        // no-op when a vector is present); untagged vectors read as the
+        // legacy local model, matching the test-active backend, so both
+        // rows are dense-eligible. Orthogonal vectors keep the write-time
+        // update/contradiction scans from marking either row.
+        let user_id = manager
+            .remember_global(
+                MemoryEntry::new(
+                    MemoryCategory::Fact,
+                    "fp11 dense user standard zephyr beacon",
+                )
+                .with_provenance(Provenance::User)
+                .with_embedding(vec![1.0, 0.0]),
+            )
+            .expect("remember global user");
+        let distilled_id = manager
+            .remember_global(
+                MemoryEntry::new(
+                    MemoryCategory::Fact,
+                    "fp11 dense distilled observation zephyr ledger",
+                )
+                .with_embedding(vec![0.0, 1.0]),
+            )
+            .expect("remember global distilled");
+
+        let ranked = manager
+            .find_similar_hybrid("fp11 dense zephyr beacon", &[1.0, 0.0], 5)
+            .expect("hybrid recall never errors");
+        let ids: Vec<&str> = ranked.iter().map(|(e, _)| e.id.as_str()).collect();
+        assert!(
+            ids.contains(&user_id.as_str()),
+            "dense leg must serve the user-tier global row, got {:?}",
+            ids
+        );
+        assert!(
+            !ids.contains(&distilled_id.as_str()),
+            "dense leg must not serve distilled global rows, got {:?}",
+            ids
+        );
+    });
+}
+
+/// A6-10 (PF6-1), boundary pin: the sampler comparison is strict `<` in
+/// f64 — `draw == rate` does NOT sample (measure-zero, fail-closed).
+///
+/// Exact float equality between a u64-derived f64 draw and an f32-parsed
+/// env rate is unconstructible through the env (24-bit vs 64-bit
+/// precision), so the pin is threefold: the f64 source ties to the pinned
+/// f32 draws, the f32 return is the exact narrowing (no independent
+/// rounding — the live path never touches the cast), and the strictness is
+/// asserted on the comparison the ship performs. Tripwire against a future
+/// `<=` flip; the f64-vs-f32 behavioral delta is zero by design at 0.01
+/// (mutation note: without the fix `prefilter_sampler_draw_f64` does not
+/// exist, so this test fails to compile — RED by construction).
+///
+/// No env, no I/O, no locks: pure function of the query string. $0.
+#[test]
+#[allow(
+    clippy::neg_cmp_op_on_partial_ord,
+    reason = "the pin MUST spell the shipped `<` comparison literally, \
+        including its negated strictness; partial_cmp would pin a different shape"
+)]
+fn pf61_sampler_boundary_draw_equals_rate_does_not_sample() {
+    for query in ["alpha beta gamma", "delta epsilon zeta", "eta theta iota"] {
+        let draw_f64 = MemoryManager::prefilter_sampler_draw_f64(query);
+        assert!(
+            (0.0..1.0).contains(&draw_f64),
+            "f64 draw for {query:?} must lie in [0,1), got {draw_f64}"
+        );
+        // Display contract: the f32 return is the exact narrowing of the
+        // f64 source the live comparison uses.
+        assert_eq!(
+            MemoryManager::prefilter_sampler_draw(query),
+            draw_f64 as f32,
+            "f32 draw must be the exact narrowing for {query:?}"
+        );
+        // Boundary strictness: equality never samples.
+        assert!(
+            !(draw_f64 < draw_f64),
+            "draw == rate must not sample for {query:?}"
+        );
+        // Strictness is observable just off the boundary.
+        assert!(
+            draw_f64 < draw_f64 + f64::EPSILON,
+            "a rate epsilon above the draw must sample for {query:?}"
+        );
+        assert!(
+            !(draw_f64 < draw_f64 - f64::EPSILON),
+            "a rate epsilon below the draw must not sample for {query:?}"
+        );
+    }
+    // The f64 source honors the existing pinned draws (ties the new source
+    // to the P-pre2 contract: alpha ~0.202417, delta ~0.288997, eta
+    // ~0.747476, all within 1e-6).
+    for (query, pinned) in [
+        ("alpha beta gamma", 0.202417_f64),
+        ("delta epsilon zeta", 0.288997_f64),
+        ("eta theta iota", 0.747476_f64),
+    ] {
+        let draw_f64 = MemoryManager::prefilter_sampler_draw_f64(query);
+        assert!(
+            (draw_f64 - pinned).abs() < 1e-6,
+            "f64 draw for {query:?} must pin at {pinned}, got {draw_f64}"
+        );
+    }
+}
+
+/// A6-11 (R-P1-1), counter pin: rows reaching `hybrid_prefilter_rank`
+/// without a same-space vector (no vector, or a foreign-model vector)
+/// bump `hybrid_dense_ineligible_count` once per fuse each, while staying
+/// reachable via BM25. FAILS without the fix: the counter does not exist
+/// (compile-RED) or never moves.
+///
+/// Lock-free by design: the counter is monotonic (no reset), so the
+/// assertion is `delta >= expected` — concurrent fuse tests can only add.
+/// No env mutation, no I/O. $0.
+#[test]
+fn a611_dense_ineligible_counted_per_fuse() {
+    let vectorless = MemoryEntry::new(
+        MemoryCategory::Fact,
+        "a611 backend switch probe quark plasma conduit",
+    )
+    .with_provenance(Provenance::User);
+    assert!(
+        vectorless.embedding.is_none(),
+        "fixture must be embedding-less"
+    );
+    let foreign_model = MemoryEntry::new(
+        MemoryCategory::Fact,
+        "a611 backend switch probe quark plasma conduit second note",
+    )
+    .with_provenance(Provenance::User)
+    .with_embedding_for_model(vec![1.0, 0.0], "bogus-foreign-model-a611");
+    let native = MemoryEntry::new(
+        MemoryCategory::Fact,
+        "a611 backend switch probe quark plasma conduit third note",
+    )
+    .with_provenance(Provenance::User)
+    .with_embedding(vec![1.0, 0.0]);
+    let native_id = native.id.clone();
+    let vectorless_id = vectorless.id.clone();
+    let foreign_id = foreign_model.id.clone();
+
+    let before = hybrid_dense_ineligible_count();
+    let ranked = MemoryManager::hybrid_prefilter_rank(
+        vec![vectorless, foreign_model, native],
+        "a611 quark plasma conduit probe",
+        &[1.0, 0.0],
+        3,
+        50,
+    );
+    let after = hybrid_dense_ineligible_count();
+    assert!(
+        after - before >= 2,
+        "one fuse with two dense-ineligible rows must bump the counter by >= 2, got delta {}",
+        after - before
+    );
+    // Observability only: every row stays reachable (BM25 rescue for the
+    // ineligible pair, dense + BM25 for the native row).
+    for id in [&vectorless_id, &foreign_id, &native_id] {
+        assert!(
+            ranked.iter().any(|(e, _)| &e.id == id),
+            "all three rows must stay reachable, missing {id}, got {:?}",
+            ranked
+                .iter()
+                .map(|(e, s)| (e.id.as_str(), s))
+                .collect::<Vec<_>>()
+        );
+    }
+}

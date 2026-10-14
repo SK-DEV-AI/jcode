@@ -2229,6 +2229,13 @@ impl MemoryManager {
     /// the stability promise is now real. The pinned test
     /// (`ppre2_sampler_draws_pinned`) locks the exact draws for three
     /// fixed queries.
+    ///
+    /// A6-10 (PF6-1): the draw-vs-rate comparison runs in f64 (full u64
+    /// draw precision; no f32 cast bias). The `f32` return of
+    /// [`Self::prefilter_sampler_draw`] is display-only (pinned-test
+    /// contract). Boundary is `<`: `draw == rate` does NOT sample
+    /// (measure-zero, fail-closed, pinned by
+    /// `pf61_sampler_boundary_draw_equals_rate_does_not_sample`).
     pub fn prefilter_shadow_sampled(query_text: &str) -> bool {
         let rate = Self::prefilter_shadow_rate();
         if rate <= 0.0 {
@@ -2237,8 +2244,23 @@ impl MemoryManager {
         if rate >= 1.0 {
             return true;
         }
-        let draw = Self::prefilter_sampler_draw(query_text);
-        draw < rate
+        let draw = Self::prefilter_sampler_draw_f64(query_text);
+        draw < rate as f64
+    }
+
+    /// A6-10 (PF6-1): full-precision sibling of
+    /// [`Self::prefilter_sampler_draw`]. Same SipHash-1-3 draw over
+    /// (query_text, fixed key), normalized in f64 with no narrowing cast —
+    /// the comparison input for [`Self::prefilter_shadow_sampled`].
+    /// Crate-visible for the boundary test; the f32 wrapper stays the
+    /// pinned-test display contract.
+    pub(crate) fn prefilter_sampler_draw_f64(query_text: &str) -> f64 {
+        use siphasher::sip::SipHasher13;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = SipHasher13::new_with_keys(PREFILTER_SAMPLER_KEY0, PREFILTER_SAMPLER_KEY1);
+        query_text.hash(&mut hasher);
+        PREFILTER_SAMPLER_DOMAIN.hash(&mut hasher);
+        hasher.finish() as f64 / u64::MAX as f64
     }
 
     /// P-pre2 pinned draw in [0,1): SipHash-1-3 over (query_text, fixed
@@ -2253,16 +2275,12 @@ impl MemoryManager {
     /// Fixed keys are banal constants, not secrets: SipHash here is a
     /// deterministic draw, not a DoS defense (keys are visible in source).
     /// Pub for the pinned test + bench parity only.
+    ///
+    /// A6-10 (PF6-1): display-only narrowing of
+    /// [`Self::prefilter_sampler_draw_f64`] — the live comparison never
+    /// touches this cast.
     pub fn prefilter_sampler_draw(query_text: &str) -> f32 {
-        use siphasher::sip::SipHasher13;
-        use std::hash::{Hash, Hasher};
-        let mut hasher = SipHasher13::new_with_keys(
-            PREFILTER_SAMPLER_KEY0,
-            PREFILTER_SAMPLER_KEY1,
-        );
-        query_text.hash(&mut hasher);
-        PREFILTER_SAMPLER_DOMAIN.hash(&mut hasher);
-        (hasher.finish() as f64 / u64::MAX as f64) as f32
+        Self::prefilter_sampler_draw_f64(query_text) as f32
     }
 
     /// Slot-B shadow-audit counters (21 §4 gate (c) plumbing). Read via
@@ -2511,6 +2529,19 @@ impl MemoryManager {
             .filter(|(_, e)| e.effective_embedding_model() == active_model)
             .map(|(i, _)| i)
             .collect();
+        // A6-11 (R-P1-1): rows reaching fusion without a same-space vector
+        // lose the dense half of their RRF mass silently (BM25-only
+        // survival). Count them per fuse — observability only, no behavior
+        // change — so a backend-switch cold spell is visible in the process
+        // counters instead of a silent rank demotion.
+        let dense_ineligible = entries
+            .iter()
+            .filter(|e| e.effective_embedding_model() != active_model || e.embedding.is_none())
+            .count() as u64;
+        if dense_ineligible > 0 {
+            HYBRID_DENSE_INELIGIBLE
+                .fetch_add(dense_ineligible, std::sync::atomic::Ordering::Relaxed);
+        }
         let emb_refs: Vec<&[f32]> = dense_eligible
             .iter()
             .filter_map(|&i| entries[i].embedding.as_deref())
@@ -2681,7 +2712,14 @@ impl MemoryManager {
         // `hybrid_fuse`, both graph-free). Quarantine + contradiction gate
         // here so the pure cores inherit it without signature changes
         // (bench bins keep calling the cores with raw rows).
-        let barred = self.contradicted_ids_scoped(scope);
+        let mut barred = self.contradicted_ids_scoped(scope);
+        // A6-6 (T-P1-1 residual): the dense collector mirrors the
+        // keyword-leg tier union (`get_relevant_keywords:3349-3352`) —
+        // under project-without-global the global home-graph gate joins
+        // before the project arm consumes it below.
+        if scope.includes_project() && !scope.includes_global() {
+            barred.extend(self.tier_crossing_global_barred());
+        }
         let mut entries: Vec<MemoryEntry> = Vec::new();
         if scope.includes_project()
             && let Ok(project) = self.load_project_graph()
@@ -2706,6 +2744,20 @@ impl MemoryManager {
                     .active_memories()
                     .filter(|m| m.embedding.is_some())
                     .cloned()
+                    .collect(),
+                &barred,
+            ));
+        }
+        // A6-6 (T-P1-1 residual): the tier-crossing global layer joins the
+        // dense pool at default scope, exactly as the keyword leg does —
+        // gated by the embedding-presence filter above (this collector's
+        // existing contract). Explicit `Global`/`All` already collected the
+        // whole global graph; no union there.
+        if scope.includes_project() && !scope.includes_global() {
+            entries.extend(Self::without_barred(
+                self.tier_crossing_global_rows()
+                    .into_iter()
+                    .filter(|m| m.embedding.is_some())
                     .collect(),
                 &barred,
             ));
@@ -4543,6 +4595,20 @@ static JUDGE_ROUTER_ROUTED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static JUDGE_ROUTER_DETERMINISTIC: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+/// A6-11 (R-P1-1) dense-ineligible counter: rows reaching
+/// `hybrid_prefilter_rank` without a same-space vector (wrong model or no
+/// vector at all). They fuse on BM25 alone at half mass — reachable but
+/// demoted. Process-wide, `Relaxed`. Observability only; surfaced via the
+/// `hybrid_dense_ineligible_count` reader (same pattern as the prefilter
+/// per-arm counters).
+static HYBRID_DENSE_INELIGIBLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Read the A6-11 dense-ineligible count (observability; see
+/// `HYBRID_DENSE_INELIGIBLE`).
+pub fn hybrid_dense_ineligible_count() -> u64 {
+    HYBRID_DENSE_INELIGIBLE.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Slot-B tail re-judge failure counters (P-S1 second half): the three
 /// early-return arms of `spawn_shadow_tail_rejudge` that never reach a
