@@ -2448,6 +2448,15 @@ impl MemoryManager {
             b.1.total_cmp(&a.1)
                 .then_with(|| entries[a.0].id.cmp(&entries[b.0].id))
         });
+        // P3 cos-floor: dense rows at or below cosine zero are orthogonal
+        // or dissimilar to the query, not merely low-ranked. Exclude them
+        // BEFORE truncate so the pool refills with positively-similar rows
+        // (mirrors the BM25 `score > 0.0` reachability filter below, which
+        // keeps zero-scored docs out of `sparse`). Excluded rows stay
+        // reachable via BM25 (backend-switch contract, unchanged). Zero is
+        // principled for cosine: orthogonal = unrelated, negative =
+        // dissimilar. No knob (relevance gate, not a weight).
+        dense.retain(|&(_, cos)| cos > 0.0);
         dense.truncate(pool);
 
         // Sparse (BM25) ranking over memory search text.

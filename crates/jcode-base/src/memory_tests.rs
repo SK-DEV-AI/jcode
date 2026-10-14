@@ -5911,3 +5911,65 @@ fn postflip_f2_prefilter_defaults_pin_postflip() {
     result.expect("defaults pin test body panicked");
 }
 
+/// P3 cos-floor exclusion arm: a dense row with negative cosine to the
+/// query must be absent from the fused rank even when its BM25 text does
+/// not match (lexically invisible, dense-dissimilar). FAILS without the
+/// floor: the negative row enters `dense` by rank order and fuses in.
+///
+/// Pure scoring path (no embed, no Jev, no shadow counters): $0.
+#[test]
+fn p3_cos_floor_excludes_negative_dense_row() {
+    // Query embedding [1,0]: `pos` scores cos=+1, `neg` scores cos=-1.
+    // Contents share no query tokens, so BM25 contributes nothing either
+    // way — the verdict isolates the dense floor.
+    let pos = MemoryEntry::new(MemoryCategory::Fact, "zulu mango orchard ledger")
+        .with_embedding(vec![1.0, 0.0]);
+    let pos_id = pos.id.clone();
+    let neg = MemoryEntry::new(MemoryCategory::Fact, "zulu mango orchard ledger")
+        .with_embedding(vec![-1.0, 0.0]);
+    let neg_id = neg.id.clone();
+    let ranked = MemoryManager::hybrid_prefilter_rank(
+        vec![pos, neg],
+        "qqq_noword_match_here",
+        &[1.0, 0.0],
+        2,
+        50,
+    );
+    assert_eq!(
+        ranked.len(),
+        1,
+        "only the positive-cosine row must survive the floor, got {}",
+        ranked.len()
+    );
+    assert_eq!(ranked[0].0.id, pos_id, "survivor must be the positive row");
+    assert!(
+        ranked.iter().all(|(e, _)| e.id != neg_id),
+        "negative-cosine row must be excluded from dense fusion"
+    );
+}
+
+/// P3 cos-floor reachability arm: a dense-excluded row stays reachable via
+/// BM25 when its text matches the query (the floor gates the dense leg
+/// only, never deletes the row). Guards the backend-switch contract.
+///
+/// Pure scoring path (no embed, no Jev, no shadow counters): $0.
+#[test]
+fn p3_cos_floor_excluded_row_stays_bm25_reachable() {
+    // Same negative-cosine embedding as the exclusion arm, but the content
+    // now carries the query's rare token — BM25 must rescue it.
+    let neg_match = MemoryEntry::new(MemoryCategory::Fact, "quxjyp09 rescue marker note")
+        .with_embedding(vec![-1.0, 0.0]);
+    let neg_id = neg_match.id.clone();
+    let ranked = MemoryManager::hybrid_prefilter_rank(
+        vec![neg_match],
+        "quxjyp09 rescue marker",
+        &[1.0, 0.0],
+        2,
+        50,
+    );
+    assert!(
+        ranked.iter().any(|(e, _)| e.id == neg_id),
+        "BM25 must rescue a dense-excluded row when its text matches"
+    );
+}
+
