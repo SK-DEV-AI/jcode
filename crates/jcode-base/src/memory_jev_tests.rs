@@ -1,5 +1,5 @@
 use super::*;
-use crate::memory::MemoryCategory;
+use crate::memory::{MemoryCategory, Provenance};
 use crate::memory_graph::MemoryGraph;
 use std::sync::Mutex;
 
@@ -518,4 +518,172 @@ async fn private_metadata_stays_local_but_full_original_is_returned() {
     assert!(candidate.get("source").is_none());
     assert!(candidate.get("id").is_none());
     assert!(candidate.get("embedding").is_none());
+}
+
+/// A6-5 (R-P1-1), regression: the tool-Jev leg must withhold what the
+/// auto-inject leg withholds. Banks a quarantined tool-ingested row plus a
+/// contradiction pair, then pins `recall_candidates` (the pool `recall`
+/// judges) at the default scope: neither the quarantined row nor either
+/// contradicted endpoint may surface. FAILS pre-fix: the raw
+/// `collect_scoped` pool carried all three into the judge.
+///
+/// Pins `recall_candidates`, not `recall` itself: `recall` fails closed
+/// via `JevClient::new` with no credential route, which would mask the
+/// gate either way (no paid calls from tests).
+///
+/// Env: the inline temp-home + `lock_test_env` hold mirrors
+/// `with_temp_home` in memory_tests.rs (that helper is sibling-owned, so
+/// this file carries its own); the quarantine guard sets/restores
+/// `JCODE_MEMORY_QUARANTINE_TOOL_INGESTED` inside the lock (same shape as
+/// the sibling `QuarantineGuard` — duplicated here, not imported).
+#[test]
+fn a65_recall_withholds_quarantined_and_contradicted_rows() {
+    struct QuarantineGuard {
+        old: Option<String>,
+    }
+    impl QuarantineGuard {
+        fn set(on: bool) -> Self {
+            let key = "JCODE_MEMORY_QUARANTINE_TOOL_INGESTED";
+            let old = std::env::var(key).ok();
+            if on {
+                crate::env::set_var(key, "1");
+            } else {
+                crate::env::remove_var(key);
+            }
+            QuarantineGuard { old }
+        }
+    }
+    impl Drop for QuarantineGuard {
+        fn drop(&mut self) {
+            let key = "JCODE_MEMORY_QUARANTINE_TOOL_INGESTED";
+            match self.old.take() {
+                Some(v) => crate::env::set_var(key, v),
+                None => crate::env::remove_var(key),
+            }
+        }
+    }
+
+    struct ScopeGuard {
+        old: Option<String>,
+    }
+    impl ScopeGuard {
+        fn set_default() -> Self {
+            let key = "JCODE_MEMORY_RECALL_SCOPE";
+            let old = std::env::var(key).ok();
+            crate::env::remove_var(key);
+            ScopeGuard { old }
+        }
+    }
+    impl Drop for ScopeGuard {
+        fn drop(&mut self) {
+            let key = "JCODE_MEMORY_RECALL_SCOPE";
+            match self.old.take() {
+                Some(v) => crate::env::set_var(key, v),
+                None => crate::env::remove_var(key),
+            }
+        }
+    }
+
+    let _guard = crate::storage::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let old_home = std::env::var_os("JCODE_HOME");
+    crate::env::set_var("JCODE_HOME", home.path());
+    let result = std::panic::catch_unwind(|| {
+        let _quarantine = QuarantineGuard::set(true);
+        let _scope = ScopeGuard::set_default();
+        let manager = MemoryManager::new().with_project_dir("/a65-recall-gate");
+        // Quarantined row: tool-ingested + quarantine on.
+        let tool_id = manager
+            .remember_project(
+                MemoryEntry::new(MemoryCategory::Fact, "a65 gate probe tool fact alpha")
+                    .with_provenance(Provenance::ToolIngested),
+            )
+            .expect("remember tool row");
+        // Contradiction pair: two plain rows, then an explicit live edge.
+        // Contents share a topic but differ lexically on purpose — the gate
+        // under test must withhold them via the marked edge, and the pair
+        // must NOT auto-flag a wider pair that would tangle the assertion.
+        let rival_a = manager
+            .remember_project(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "a65 gate probe deploy staging on harbor tuesday",
+            ))
+            .expect("remember rival a");
+        let rival_b = manager
+            .remember_project(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "a65 gate probe deploy staging on lighthouse friday",
+            ))
+            .expect("remember rival b");
+        let mut graph = manager.load_project_graph().expect("load graph");
+        graph.mark_contradiction(&rival_a, &rival_b);
+        manager.save_project_graph(&graph).expect("save graph");
+        drop(graph);
+
+        // Sanity: the raw pool still carries all three (the gate — not
+        // collection — is what withholds them; `collect_scoped` is the
+        // twoscope lane's union, left untouched).
+        let scope = crate::memory_types::default_recall_scope();
+        assert_eq!(scope, MemoryScope::Project);
+        let raw = collect_scoped(&manager, scope).expect("collect scoped");
+        let raw_ids: Vec<&str> = raw.iter().map(|e| e.id.as_str()).collect();
+        for id in [&tool_id, &rival_a, &rival_b] {
+            assert!(
+                raw_ids.contains(&id.as_str()),
+                "raw pool must still carry {id}, got {raw_ids:?}"
+            );
+        }
+
+        // The gated pool `recall` judges withholds all three.
+        let gated = recall_candidates(&manager, scope).expect("recall candidates");
+        let gated_ids: Vec<&str> = gated.iter().map(|e| e.id.as_str()).collect();
+        assert!(
+            !gated_ids.contains(&tool_id.as_str()),
+            "quarantined row must not reach the Jev judge, got {gated_ids:?}"
+        );
+        for id in [&rival_a, &rival_b] {
+            assert!(
+                !gated_ids.contains(&id.as_str()),
+                "contradicted row {id} must not reach the Jev judge, got {gated_ids:?}"
+            );
+        }
+        // Non-barred rows still flow.
+        let clean_id = manager
+            .remember_project(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "a65 gate probe unrelated orchid watering schedule",
+            ))
+            .expect("remember clean row");
+        // Scrub any auto-marked edges the fresh bank may have drawn against
+        // the tool row or the live contradiction pair, so the clean row's
+        // visibility pins the gate (not the auto-marker).
+        let mut graph = manager.load_project_graph().expect("reload graph");
+        for other in [&tool_id, &rival_a, &rival_b] {
+            graph.remove_edge(
+                &clean_id,
+                other,
+                &crate::memory_graph::EdgeKind::Contradicts,
+            );
+            graph.remove_edge(
+                other,
+                &clean_id,
+                &crate::memory_graph::EdgeKind::Contradicts,
+            );
+        }
+        manager.save_project_graph(&graph).expect("save scrubbed graph");
+        drop(graph);
+        let regated = recall_candidates(&manager, scope).expect("recall candidates again");
+        let regated_ids: Vec<&str> = regated.iter().map(|e| e.id.as_str()).collect();
+        assert!(
+            regated_ids.contains(&clean_id.as_str()),
+            "clean row must still reach the Jev judge, got {regated_ids:?}"
+        );
+    });
+    match old_home {
+        Some(value) => crate::env::set_var("JCODE_HOME", value),
+        None => crate::env::remove_var("JCODE_HOME"),
+    }
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
 }

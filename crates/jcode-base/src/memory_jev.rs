@@ -62,6 +62,75 @@ pub fn collect_scoped(manager: &MemoryManager, scope: MemoryScope) -> Result<Vec
     Ok(entries)
 }
 
+/// A6-5 (R-P1-1): scoped barred-id set for the tool-Jev `recall` leg —
+/// the graph-free gate mirror of the auto-inject filter at
+/// `memory.rs:3599-3607` (`recall_visible` + `!barred`). Union of
+/// contradicted-unresolved ids over the graphs in `scope`, plus the global
+/// home-graph barred set under Project-without-Global (the tier layer joins
+/// the pool there via `collect_scoped`; those rows gate against their home
+/// graph — the same defense-in-depth re-check the auto-inject leg applies).
+/// Fail-open per graph: an unloadable graph contributes nothing.
+///
+/// Built locally (not via `MemoryManager::contradicted_ids_scoped`, which
+/// is private) so no signature change ripples into sibling-owned callers.
+/// The auto-inject filter's third clause (`!is_memory_injected`, a
+/// session-suppression concern evaluated at take/display time in
+/// `pending.rs`) is deliberately NOT mirrored: `recall` carries no
+/// session, and the sibling recall legs (search, keyword, profile) gate
+/// on visibility + barred only.
+fn recall_barred_ids(
+    manager: &MemoryManager,
+    scope: MemoryScope,
+) -> std::collections::HashSet<String> {
+    fn contradicted(
+        graph: &crate::memory_graph::MemoryGraph,
+    ) -> std::collections::HashSet<String> {
+        graph
+            .all_memories()
+            .filter(|entry| crate::memory_types::is_contradicted(entry, graph))
+            .map(|entry| entry.id.clone())
+            .collect()
+    }
+    let mut barred = std::collections::HashSet::new();
+    if scope.includes_project()
+        && let Ok(graph) = manager.load_project_graph()
+    {
+        barred.extend(contradicted(&graph));
+    }
+    if scope.includes_global()
+        && let Ok(graph) = manager.load_global_graph()
+    {
+        barred.extend(contradicted(&graph));
+    }
+    if scope.includes_project()
+        && !scope.includes_global()
+        && let Ok(graph) = manager.load_global_graph()
+    {
+        barred.extend(contradicted(&graph));
+    }
+    barred
+}
+
+/// A6-5 (R-P1-1): the gated pool `recall` judges — `collect_scoped` minus
+/// quarantined (`recall_visible`) and contradicted-unresolved (`barred`)
+/// rows, mirroring the auto-inject filter at `memory.rs:3599-3607`.
+/// `pub(crate)` so the regression test pins the gate without Jev
+/// credentials (`recall` itself fails closed via `JevClient::new` when
+/// no credential route exists, which would mask the gate either way).
+pub(crate) fn recall_candidates(
+    manager: &MemoryManager,
+    scope: MemoryScope,
+) -> Result<Vec<MemoryEntry>> {
+    let entries = collect_scoped(manager, scope)?;
+    let barred = recall_barred_ids(manager, scope);
+    Ok(entries
+        .into_iter()
+        .filter(|entry| {
+            crate::memory_types::recall_visible(entry) && !barred.contains(&entry.id)
+        })
+        .collect())
+}
+
 pub async fn recall(
     manager: &MemoryManager,
     query: &str,
@@ -72,7 +141,7 @@ pub async fn recall(
         return Ok(Vec::new());
     }
     validate_query(query)?;
-    let entries = collect_scoped(manager, scope)?;
+    let entries = recall_candidates(manager, scope)?;
     if entries.is_empty() {
         return Ok(Vec::new());
     }
