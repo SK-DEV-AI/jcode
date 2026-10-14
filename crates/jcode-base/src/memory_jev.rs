@@ -82,9 +82,7 @@ fn recall_barred_ids(
     manager: &MemoryManager,
     scope: MemoryScope,
 ) -> std::collections::HashSet<String> {
-    fn contradicted(
-        graph: &crate::memory_graph::MemoryGraph,
-    ) -> std::collections::HashSet<String> {
+    fn contradicted(graph: &crate::memory_graph::MemoryGraph) -> std::collections::HashSet<String> {
         graph
             .all_memories()
             .filter(|entry| crate::memory_types::is_contradicted(entry, graph))
@@ -125,9 +123,7 @@ pub(crate) fn recall_candidates(
     let barred = recall_barred_ids(manager, scope);
     Ok(entries
         .into_iter()
-        .filter(|entry| {
-            crate::memory_types::recall_visible(entry) && !barred.contains(&entry.id)
-        })
+        .filter(|entry| crate::memory_types::recall_visible(entry) && !barred.contains(&entry.id))
         .collect())
 }
 

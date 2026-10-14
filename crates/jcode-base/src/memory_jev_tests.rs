@@ -670,7 +670,9 @@ fn a65_recall_withholds_quarantined_and_contradicted_rows() {
                 &crate::memory_graph::EdgeKind::Contradicts,
             );
         }
-        manager.save_project_graph(&graph).expect("save scrubbed graph");
+        manager
+            .save_project_graph(&graph)
+            .expect("save scrubbed graph");
         drop(graph);
         let regated = recall_candidates(&manager, scope).expect("recall candidates again");
         let regated_ids: Vec<&str> = regated.iter().map(|e| e.id.as_str()).collect();
