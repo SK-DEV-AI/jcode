@@ -1173,10 +1173,13 @@ impl MemoryEntry {
         self.access_count += 1;
     }
 
-    /// Reinforce this memory (called when same info is encountered again)
+    /// Reinforce this memory (called when same info is encountered again).
+    /// Exact-dup path only: popularity (`strength` + breadcrumb) is recorded
+    /// but `updated_at` is deliberately untouched — a re-banked duplicate is
+    /// not a content modification, so it must not buy recency (same contract
+    /// as `mark_recalled`; real edits refresh age via `touch`).
     pub fn reinforce(&mut self, session_id: &str, message_index: usize) {
         self.strength += 1;
-        self.updated_at = Utc::now();
         self.reinforcements.push(Reinforcement {
             session_id: session_id.to_string(),
             message_index,
@@ -3766,6 +3769,44 @@ pub mod ranking {
                 .expect("renders");
             assert!(rendered.contains("brief fact"));
             assert!(!rendered.contains("[truncated]"));
+        }
+
+        #[test]
+        fn reinforce_keeps_age_but_bumps_strength() {
+            // A6-12: exact-dup re-banks must not buy recency. `reinforce`
+            // records popularity (strength + breadcrumb) while leaving
+            // `updated_at` (content age) untouched — same contract as
+            // `mark_recalled`.
+            let old = Utc::now() - Duration::days(30);
+            let mut entry = MemoryEntry::new(MemoryCategory::Fact, "stable fact")
+                .with_timestamps(old, old);
+            let strength_before = entry.strength;
+            entry.reinforce("sess-a", 0);
+            assert_eq!(
+                entry.updated_at, old,
+                "reinforce on identical content must not refresh age"
+            );
+            assert_eq!(
+                entry.strength,
+                strength_before + 1,
+                "popularity bump must survive the age fix"
+            );
+            assert_eq!(entry.reinforcements.len(), 1, "breadcrumb recorded");
+        }
+
+        #[test]
+        fn touch_still_refreshes_age_after_reinforce_fix() {
+            // Contrast pin: a real content edit refreshes age through its
+            // own path (`touch`), so the reinforce fix narrows only the
+            // exact-dup path.
+            let old = Utc::now() - Duration::days(30);
+            let mut entry = MemoryEntry::new(MemoryCategory::Fact, "edited fact")
+                .with_timestamps(old, old);
+            entry.touch();
+            assert!(
+                entry.updated_at > old,
+                "touch (real edit) must still refresh age"
+            );
         }
     }
 }
