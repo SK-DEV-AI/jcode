@@ -87,7 +87,24 @@ impl Agent {
         if trace_enabled() {
             eprintln!("[trace] session_id {}", self.session.id);
         }
-        self.run_turn(false).await
+        // A6-4 variant parity: plain `run_once` and the streaming variant
+        // fire turn_start/turn_end, but capture (the `--json`/`--ndjson`
+        // run-mode plus ambient/swarm headless callers) fired neither —
+        // while still closing the session into session_end → historian
+        // spend. Capture is a run-mode turn like the others, so it fires
+        // the same pair with SOURCE=run (fail-open, no-op unconfigured).
+        let turn_started_at = Instant::now();
+        let start_message_index = self.message_count();
+        self.fire_turn_start_hook("run");
+        let result = self.run_turn(false).await;
+        // Status-only view for the hook: the captured text stays the
+        // return value, the hook only learns ok-vs-error.
+        let status: Result<()> = match &result {
+            Ok(_) => Ok(()),
+            Err(error) => Err(anyhow::anyhow!("{error:#}")),
+        };
+        self.fire_turn_end_hook(&status, turn_started_at, start_message_index);
+        result
     }
 
     /// Run one conversation turn with streaming events via mpsc channel (per-client)
