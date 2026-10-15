@@ -6288,3 +6288,80 @@ fn a611_dense_ineligible_counted_per_fuse() {
         );
     }
 }
+
+/// A6-7 remote-drift amnesia: a graph written while the dir had NO remote
+/// (realpath-keyed) must carry forward when a remote is added (canonical
+/// identity flips to git-remote-keyed). Pre-fix the new key resolves to an
+/// empty graph and the realpath file orphans silently. FAILS pre-fix (0
+/// hits), PASSES with the realpath copy-forward probe.
+#[test]
+fn a67_remote_added_carries_realpath_graph_forward() {
+    with_temp_home(|home| {
+        let dir = home.join("drift-proj");
+        std::fs::create_dir_all(&dir).expect("create proj dir");
+
+        // Phase 1: no remote — identity is realpath-keyed. Write a fact.
+        assert!(
+            git_remote_identity(&dir).is_none(),
+            "test requires no git remote in the fresh dir"
+        );
+        let mgr = MemoryManager::new().with_project_dir(&dir);
+        mgr.remember_project(MemoryEntry::new(
+            MemoryCategory::Fact,
+            "a67 drift-carry fact alpha",
+        ))
+        .expect("remember pre-remote");
+        let realpath_file = realpath_project_memory_file(&dir).expect("realpath file");
+        assert!(
+            realpath_file.exists(),
+            "pre-remote graph must live at the realpath-keyed path"
+        );
+
+        // Phase 2: the dir gains a git identity with a remote — canonical
+        // key flips to git-remote. Needs a git binary: if git is missing or
+        // broken here, fail loudly (this test's whole point is the git/no-git
+        // transition), do not silently pass.
+        for args in [
+            vec!["init"],
+            vec![
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/testorg/driftrepo.git",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(&args)
+                .status()
+                .expect("git binary must exist for the remote-drift test");
+            assert!(status.success(), "git {args:?} must succeed");
+        }
+        let canonical = project_memory_file(&dir).expect("canonical path");
+        assert_ne!(
+            canonical, realpath_file,
+            "test requires the remote to flip the canonical key"
+        );
+        assert!(
+            !canonical.exists(),
+            "remote-keyed graph must be absent before first post-remote read"
+        );
+
+        // Phase 3: first read under the new identity carries the graph.
+        let mgr2 = MemoryManager::new().with_project_dir(&dir);
+        let hits = mgr2
+            .search_scoped("a67 drift-carry", MemoryScope::Project)
+            .expect("post-remote search");
+        assert_eq!(
+            hits.len(),
+            1,
+            "pre-remote row must survive the remote-added transition (else orphaned)"
+        );
+        assert!(canonical.exists(), "remote-keyed graph materialized");
+        assert!(
+            realpath_file.exists(),
+            "realpath file preserved (copy, never move)"
+        );
+    });
+}

@@ -272,6 +272,19 @@ pub fn canonical_project_identity(project_dir: &std::path::Path) -> ProjectIdent
     ProjectIdentity::RealPath(canonical_dir_string(project_dir))
 }
 
+/// Realpath-keyed file path. READ fallback only: [`project_memory_path`]
+/// copies a realpath-keyed graph forward (copy, never move) when the
+/// canonical git-remote identity resolves to a new key after a remote was
+/// added or changed (A6-7 remote-drift amnesia). This is the identity the
+/// same dir had before it gained a remote (or after losing one), so probing
+/// it keeps one corpus across the transition instead of orphaning the old
+/// graph silently. New code must call [`project_memory_file`], never this.
+pub fn realpath_project_memory_file(project_dir: &std::path::Path) -> Result<PathBuf> {
+    let identity = ProjectIdentity::RealPath(canonical_dir_string(project_dir));
+    let memory_dir = storage::jcode_dir()?.join("memory").join("projects");
+    Ok(memory_dir.join(format!("{}.json", identity.file_key())))
+}
+
 /// Legacy hash-of-cwd file path. READ fallback only: [`project_memory_path`]
 /// migrates a legacy graph forward on first read (copy, never move — the
 /// old file stays as a tombstone so downgraded binaries keep working).
@@ -529,6 +542,28 @@ impl MemoryManager {
                 crate::logging::info(&format!(
                     "Migrated project graph to canonical identity: {} -> {}",
                     legacy.display(),
+                    canonical.display()
+                ));
+            }
+        }
+        // A6-7 remote-drift amnesia: the canonical identity prefers the git
+        // remote URL, so a repo whose remote was added or changed resolves to
+        // a NEW key while the graph written under the old identity (no
+        // remote: realpath-keyed) sits orphaned. Probe the realpath-keyed
+        // file too and copy it forward (never move) with a WARN naming both
+        // keys, mirroring the legacy migration above.
+        if !canonical.exists()
+            && let Ok(realpath) = realpath_project_memory_file(&project_dir)
+            && realpath != canonical
+            && realpath.exists()
+        {
+            if let Some(parent) = canonical.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::copy(&realpath, &canonical).is_ok() {
+                crate::logging::warn(&format!(
+                    "Remote-drift amnesia repair: copied realpath-keyed graph {} forward to remote-keyed {} (remote added or changed; old file kept)",
+                    realpath.display(),
                     canonical.display()
                 ));
             }
