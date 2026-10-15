@@ -402,7 +402,11 @@ impl Session {
             // these same bytes as work-in-flight (stale-journal hole).
             // Corrupt journals keep the checkpoint path above (the backup +
             // forced snapshot own that recovery, not the truncate).
-            session.discard_replayed_journal();
+            // Duplicate-filtered loads skip the truncate: their repair save
+            // below owns reconciling the stale bytes, not this load.
+            if !dedupe.found_duplicates() && snapshot_duplicates == 0 {
+                session.discard_replayed_journal();
+            }
         }
         if snapshot_duplicates > 0 || dedupe.found_duplicates() {
             // Rewrite a clean snapshot (and drop the stale journal) on the next

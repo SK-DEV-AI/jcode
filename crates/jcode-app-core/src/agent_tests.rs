@@ -4308,3 +4308,42 @@ fn lp24_pressure_band_rearms_when_compaction_applies() {
         "post-compaction climb to 0.91 must re-fire the urgent band"
     );
 }
+
+#[test]
+fn a62_mark_crashed_records_correction_episode_from_crash_transcript() {
+    // A6-2 recorder half: a crashed session whose transcript carries a
+    // user correction must persist an episode to the rule buffer — the
+    // exact content the old code structurally skipped.
+    let _guard = crate::storage::lock_test_env();
+    let prev_home = std::env::var_os("JCODE_HOME");
+    let temp_home = tempfile::TempDir::new().expect("temp home");
+    crate::env::set_var("JCODE_HOME", temp_home.path());
+    crate::config::Config::invalidate_cache();
+
+    let provider: Arc<dyn Provider> = Arc::new(NativeAutoCompactionProvider);
+    let mut agent = Agent::new(provider, Registry::empty());
+    agent.add_message(
+        Role::User,
+        vec![ContentBlock::Text {
+            text: "That's wrong, the port should be 8080.".to_string(),
+            cache_control: None,
+        }],
+    );
+    agent.mark_crashed(Some("mid-turn disconnect".to_string()));
+
+    let buffer = temp_home
+        .path()
+        .join("rules")
+        .join(jcode_base::transcript_recorder::BUFFER_FILE_NAME);
+    let contents = std::fs::read_to_string(&buffer).expect("crash must append rule buffer");
+    assert!(
+        contents.contains("8080"),
+        "correction episode from the crashed transcript must persist, got: {contents}"
+    );
+
+    match prev_home {
+        Some(value) => crate::env::set_var("JCODE_HOME", value),
+        None => crate::env::remove_var("JCODE_HOME"),
+    }
+    crate::config::Config::invalidate_cache();
+}

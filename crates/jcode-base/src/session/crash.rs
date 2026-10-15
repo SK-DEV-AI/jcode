@@ -1036,7 +1036,7 @@ mod batch_crash_tests {
             "meta": {
                 "parent_id": null,
                 "title": "replay discard",
-                "updated_at": "2026-10-15T00:00:00Z",
+                "updated_at": "2099-01-01T00:00:00Z",
                 "compaction": null,
                 "provider_session_id": null,
                 "provider_key": null,

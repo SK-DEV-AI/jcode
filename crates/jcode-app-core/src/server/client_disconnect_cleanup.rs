@@ -46,6 +46,24 @@ enum DisconnectDisposition {
     Reloading,
 }
 
+/// Terminal mark for a disconnect disposition. A6-2: a server reload is an
+/// operator action, not a crash — stamping Reloading sessions Crashed
+/// polluted crash telemetry and mislabeled clean transcripts, so Reloading
+/// closes like Closed; the reload path restores from the persisted
+/// snapshot. `pub(super)` for the test pin below.
+pub(super) fn mark_agent_for_disposition(agent: &mut Agent, disposition: DisconnectDisposition) {
+    match disposition {
+        DisconnectDisposition::Closed | DisconnectDisposition::Reloading => {
+            agent.mark_closed();
+        }
+        DisconnectDisposition::Crashed => {
+            agent.mark_crashed(Some(
+                "Client disconnected while processing".to_string(),
+            ));
+        }
+    }
+}
+
 fn disconnect_disposition(disconnected_while_processing: bool) -> DisconnectDisposition {
     // Losing the UI is only a session crash when it interrupts unfinished work.
     // In particular, force-quitting Desktop after Done is an ordinary close.
@@ -241,24 +259,10 @@ pub(super) async fn cleanup_client_connection(
                     if let Some(mut concurrency) = agent.take_concurrency_session() {
                         tokio::task::spawn_blocking(move || concurrency.finish());
                     }
-                    match disposition {
-                        DisconnectDisposition::Closed => {
-                            agent.mark_closed();
-                        }
-                        DisconnectDisposition::Reloading => {
-                            // A6-2: a server reload is an operator action,
-                            // not a crash — stamping these sessions Crashed
-                            // polluted crash telemetry and mislabeled clean
-                            // transcripts. Close them; the reload path
-                            // restores from the persisted snapshot.
-                            agent.mark_closed();
-                        }
-                        DisconnectDisposition::Crashed => {
-                            agent.mark_crashed(Some(
-                                "Client disconnected while processing".to_string(),
-                            ));
-                        }
-                    }
+                    // A6-2: one owned mapping from disposition to terminal
+                    // mark so the Reloading-equals-close contract is unit
+                    // pinned below (an operator reload is not a crash).
+                    mark_agent_for_disposition(&mut agent, disposition);
 
                     let memory_enabled = agent.memory_enabled();
                     let transcript = if memory_enabled {
@@ -393,7 +397,10 @@ mod grace_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{DisconnectDisposition, disconnect_disposition, disconnected_while_processing};
+    use super::{
+        DisconnectDisposition, disconnect_disposition, disconnected_while_processing,
+        mark_agent_for_disposition,
+    };
 
     #[test]
     fn idle_disconnect_is_closed() {
@@ -467,5 +474,75 @@ mod tests {
         );
         crate::server::clear_reload_marker();
         crate::env::remove_var("JCODE_RUNTIME_DIR");
+    }
+}
+
+#[cfg(test)]
+mod a62_reloading_tests {
+    use super::{DisconnectDisposition, mark_agent_for_disposition};
+    use crate::agent::Agent;
+    use crate::provider::Provider;
+    use crate::session::SessionStatus;
+    use crate::tool::Registry;
+    use std::sync::Arc;
+
+    struct ClosedFormProvider;
+    #[async_trait::async_trait]
+    impl Provider for ClosedFormProvider {
+        async fn complete(
+            &self,
+            _messages: &[crate::message::Message],
+            _tools: &[crate::message::ToolDefinition],
+            _system: &str,
+            _resume_session_id: Option<&str>,
+        ) -> anyhow::Result<crate::provider::EventStream> {
+            unreachable!("disposition mapping never runs a turn")
+        }
+        fn name(&self) -> &str {
+            "disposition-test"
+        }
+        fn model(&self) -> String {
+            "disposition-test-model".to_string()
+        }
+        fn fork(&self) -> Arc<dyn Provider> {
+            Arc::new(ClosedFormProvider)
+        }
+    }
+
+    fn test_agent() -> Agent {
+        let _guard = crate::storage::lock_test_env();
+        Agent::new(Arc::new(ClosedFormProvider), Registry::empty())
+    }
+
+    #[test]
+    fn reloading_marks_closed_not_crashed() {
+        // A6-2: a server reload is an operator action. The Reloading arm
+        // must close the session; stamping Crashed polluted crash
+        // telemetry and mislabeled clean transcripts.
+        let mut agent = test_agent();
+        mark_agent_for_disposition(&mut agent, DisconnectDisposition::Reloading);
+        assert!(
+            matches!(
+                agent.session_status_for_test(),
+                SessionStatus::Closed
+            ),
+            "Reloading must mark Closed, got {:?}",
+            agent.session_status_for_test()
+        );
+    }
+
+    #[test]
+    fn crashed_still_marks_crashed() {
+        // Companion: the real crash path keeps its label.
+        let mut agent = test_agent();
+        mark_agent_for_disposition(&mut agent, DisconnectDisposition::Crashed);
+        assert!(
+            matches!(
+                agent.session_status_for_test(),
+                SessionStatus::Crashed { .. }
+            ),
+            "Crashed must stay Crashed, got {:?}",
+            agent.session_status_for_test()
+        );
     }
 }

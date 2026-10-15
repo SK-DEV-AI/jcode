@@ -1520,6 +1520,12 @@ impl Agent {
         &self.session.id
     }
 
+    /// Test probe for the A6-2 disposition pin (keeps `session` private).
+    #[cfg(test)]
+    pub(crate) fn session_status_for_test(&self) -> &SessionStatus {
+        &self.session.status
+    }
+
     /// Desktop self-development is selected by the session checkout, including
     /// restored sessions. It must not set the CLI canary/reload flags.
     pub fn is_desktop_selfdev(&self) -> bool {
