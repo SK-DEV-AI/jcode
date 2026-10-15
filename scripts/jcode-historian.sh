@@ -20,6 +20,11 @@ HIST_LOG="$HOME/.jcode/historian.log"
 hlog() { printf '%s sid=%s %s\n' "$(date -u '+%FT%TZ')" "${JCODE_HOOK_SESSION_ID:-none}" "$*" >>"$HIST_LOG" 2>/dev/null || true; }
 [ "${JCODE_HOOK_EVENT:-}" = "session_end" ] || exit 0
 [ -n "${JCODE_HOOK_SESSION_ID:-}" ] || { hlog "skip reason=empty-session-id"; exit 0; }
+# A6-2: crash sessions arrive as session_end with JCODE_HOOK_SOURCE=crash
+# (Agent::mark_crashed). They pass through the same gates below; at send
+# time a mid-turn cut-off caveat is appended to the prompt. Anything else
+# (close/reload paths) consolidates with the unmodified prompt.
+HIST_SOURCE="${JCODE_HOOK_SOURCE:-close}"
 # The session file must exist: forked/resumed worker sessions can fire
 # session_end with a runtime ID that was never persisted. Without this
 # guard the historian flails (find ~, ls elsewhere) then crashes,
@@ -35,29 +40,40 @@ if grep -q '"parent_id": *"[^"]' "$HOME/.jcode/sessions/$JCODE_HOOK_SESSION_ID.j
   hlog "skip reason=worker-parent-id"
   exit 0
 fi
-# Empty sessions carry nothing to consolidate: a bare open-close (or a
-# crashed-before-first-write stub) has zero user/assistant message volume,
-# so spawning a 5-min consolidate run can only NOOP. Skip the spawn, not
-# just the writes (2026-10-10: 15 zero-message + 78 one-to-two-message
-# session files on disk; user idea — don't burn the run at all).
-# Counts "role" markers with grep (no python/jq in hooks): fewer than 2
-# user/assistant turns = nothing durable to extract. A single greeting
-# exchange stays under the bar on purpose — "hi" is not a memory.
+# Byte size is the cheap signal (one stat, no parse); role count alone is
+# not signal. A 2-role one-shot can carry a 100KB tool dump with durable
+# facts, while a 10-role greeting exchange carries none — so skip only when
+# the transcript is BOTH thin (< 3 user/assistant roles) AND small (< 4KB).
+# (A6-3 roles-not-signal; doubles as the A6-4 cheap half: this gate kills
+# the NOOP-spend on greeting stubs and crashed-before-first-write stubs.)
+# SESS_BYTES is statted once here and reused by the ceiling + tail routing
+# below. Ceiling is checked BEFORE the role grep: on a ~500MB runaway the
+# stat is instant while the grep would scan the whole body first.
+SESS_BYTES="$(wc -c < "$HOME/.jcode/sessions/$JCODE_HOOK_SESSION_ID.json" 2>/dev/null | tr -d ' ' || echo 0)"
+SESS_BYTES="${SESS_BYTES:-0}"
+# CEILING: a ~500MB+ session file means a runaway (tool loop dumping
+# megabytes per turn — 2026-10-12's 65MB regression at 10x). Even the tail
+# worker cannot earn back a 300s run on that shape; skip loudly so the log
+# shows the pathology instead of a timeout string.
+if [ "$SESS_BYTES" -ge 524288000 ]; then
+  hlog "skip reason=runaway-size bytes=$SESS_BYTES"
+  exit 0
+fi
+# Counts "role" markers with grep (no python/jq in hooks).
 ROLES="$({ grep -o '"role"[ ]*:[ ]*"\(user\|assistant\)"' "$HOME/.jcode/sessions/$JCODE_HOOK_SESSION_ID.json" 2>/dev/null || true; } | wc -l | tr -d ' ')"
-if [ "$ROLES" -lt 2 ]; then
-  hlog "skip reason=thin-transcript roles=$ROLES"
+if [ "${ROLES:-0}" -lt 3 ] && [ "$SESS_BYTES" -lt 4096 ]; then
+  hlog "skip reason=thin-and-small roles=$ROLES bytes=$SESS_BYTES"
   exit 0
 fi
 # Giant sessions cannot finish inside the 300s bound: the worker's own
 # transcript fills with multi-MB grep dumps (2026-10-12: this session's
 # 65MB file regressed into the context at ~10MB/turn, 6 straight 124s).
 # Route by size: under 8MB consolidate whole; at/over, extract from the
-# journal TAIL only (recent-first deltas, not the body). The boundary is
-# bytes on disk (cheap stat, no parse). MODE travels in the env so the
+# journal TAIL only (recent-first deltas, not the body). SESS_BYTES was
+# statted once above (cheap stat, no parse). MODE travels in the env so the
 # detached subshell inherits it without re-statting.
-SESS_BYTES="$(wc -c < "$HOME/.jcode/sessions/$JCODE_HOOK_SESSION_ID.json" 2>/dev/null | tr -d ' ' || echo 0)"
 HIST_MODE="full"
-if [ "${SESS_BYTES:-0}" -ge 8388608 ]; then HIST_MODE="tail"; fi
+if [ "$SESS_BYTES" -ge 8388608 ]; then HIST_MODE="tail"; fi
 # Timeout-bounded; empty extraction writes nothing.
 # Provider auto-detect is the default; no --model flag needed.
 # Recursion guard: JCODE_HOOKS_DISABLED=1 is EXPORTED (not just a comment)
@@ -78,7 +94,7 @@ else
   hlog "skip reason=duplicate-run"
   exit 0
 fi
-hlog "started mode=$HIST_MODE bytes=$SESS_BYTES"
+hlog "started mode=$HIST_MODE bytes=$SESS_BYTES source=$HIST_SOURCE"
 START=$(date +%s)
 # The run detaches (hook must exit 0 fast) and reports its OWN outcome:
 # the subshell inherits HIST_LOG/LOCKDIR/START, logs finished with the
@@ -90,9 +106,15 @@ START=$(date +%s)
 # worker transcript stays small and turns stay fast). FULL mode prompt:
 # the original whole-transcript shape (unchanged for normal sessions).
 if [ "$HIST_MODE" = "tail" ]; then
-  HIST_PROMPT="Consolidate session $JCODE_HOOK_SESSION_ID into memory. This is a GIANT session (whole-transcript reads time out) so work TAIL-ONLY: read the append log at ~/.jcode/sessions/$JCODE_HOOK_SESSION_ID.journal.jsonl with tail (last 50 lines first; older only if the tail references them) plus AT MOST 5 capped greps on the body file ~/.jcode/sessions/$JCODE_HOOK_SESSION_ID.json — every grep MUST pipe through head -c 20000 or --max-count=20 so dumps never enter your context (bare greps regress megabytes per turn and guarantee a timeout). Extract only facts from the tail window that are not already banked: for EACH candidate (1) search memory and show query + verdict, state what it ADDS, else write nothing; (2) verify against the tail text; (3) contradiction with a live row: tombstone old, remember new, or tag-link. Time-sensitive facts MUST carry 'As of YYYY-MM-DD'. Resume-critical shape (decisions+why, discoveries, failed attempts, open gaps). Memory tool, project scope. Nothing durable: write nothing."
+  HIST_PROMPT="Consolidate session $JCODE_HOOK_SESSION_ID into memory. This is a GIANT session (whole-transcript reads time out) so work TAIL-ONLY: read the append log at ~/.jcode/sessions/$JCODE_HOOK_SESSION_ID.journal.jsonl with tail (last 50 lines first; older only if the tail references them) plus AT MOST 5 capped greps on the body file ~/.jcode/sessions/$JCODE_HOOK_SESSION_ID.json — every grep MUST pipe through head -c 20000 or --max-count=20 so dumps never enter your context (bare greps regress megabytes per turn and guarantee a timeout). Retraction sweep (bounded, then stop): run ONE grep over the head for retraction markers — grep -a -m 20 -i -E 'retract|ignore .*above|no longer true|wrong .*earlier|disregard .*earlier' FILE | head -c 20000 — and honor any hit that retracts a tail-window candidate. BLINDNESS, stated plainly: beyond that single sweep the head is unverified; if the tail references an earlier decision you cannot see, record it in the open-gaps shape rather than banking it as verified. Extract only facts from the tail window that are not already banked: for EACH candidate (1) search memory and show query + verdict, state what it ADDS, else write nothing; (2) verify against the tail text; (3) contradiction with a live row: tombstone old, remember new, or tag-link. Time-sensitive facts MUST carry 'As of YYYY-MM-DD'. Resume-critical shape (decisions+why, discoveries, failed attempts, open gaps). Memory tool, project scope. Nothing durable: write nothing."
 else
   HIST_PROMPT="Consolidate session $JCODE_HOOK_SESSION_ID into memory. You see its current (possibly compacted) transcript via this resume. The FULL raw history — every message before any compaction — lives on disk at ~/.jcode/sessions/$JCODE_HOOK_SESSION_ID.json (messages array; role/content blocks) plus the append log $JCODE_HOOK_SESSION_ID.journal.jsonl in the same dir. Compaction summaries can drop or distort early facts, so before concluding, pull what you need from the raw files yourself (grep/python via bash; user-role texts first, then tool results for open questions). For EACH candidate fact, in order: (1) search memory for the same predicate and show the query + verdict (skip if an existing row says the same thing — exact dupes are caught, paraphrase near-dupes are your job); state what the new fact ADDS over the closest existing row, and if nothing material, write nothing (NOOP); (2) verify survivors against the raw transcript AND any newer rows (timestamps on disk beat compaction summaries); (3) on contradiction with a live row, forget the old (tombstone, history kept) and remember the new, or tag-link them. Time-sensitive facts MUST carry 'As of YYYY-MM-DD' in content. Extract durable facts in the resume-critical shape (decisions+why, discoveries, failed attempts, open gaps). Write new facts via the memory tool, project scope. If nothing durable, write nothing."
+fi
+# Crash cut-off caveat (A6-2): a crashed transcript may end mid-thought —
+# the worker must mine completed turns, never bank the cut-off itself.
+# Placed AFTER the mode prompt is chosen (both tail and full shapes).
+if [ "$HIST_SOURCE" = "crash" ]; then
+  HIST_PROMPT="$HIST_PROMPT NOTE: this session ended in a crash (interrupted mid-turn — disconnect, reload, or killed process), so the transcript tail may cut off mid-thought. Still extract durable facts from completed turns; never bank the cut-off itself as a fact."
 fi
 ( CODE=0
   JCODE_HOOKS_DISABLED=1 timeout 300 "$HOME/.jcode/builds/custom" \
