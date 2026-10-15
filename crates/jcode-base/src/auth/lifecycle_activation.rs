@@ -88,6 +88,18 @@ pub(super) fn api_key_env_bindings_for_provider(provider_id: &str) -> Vec<(Strin
     }
 }
 
+/// True when `env_key` looks like it names a secret: contains
+/// KEY/SECRET/TOKEN (case-insensitive). Mirrors the E-P1-3 gate inside
+/// `jcode-provider-env::save_env_value_to_env_file`, which owns the canonical
+/// definition and refuses secret-shaped names on the mirror write path.
+/// Duplicated (not imported) because the predicate is private there and the
+/// activation sync must apply the same rule on its read-mirror path; keep
+/// the two substring sets identical.
+fn is_secret_shaped_env_key(env_key: &str) -> bool {
+    let upper = env_key.to_ascii_uppercase();
+    upper.contains("KEY") || upper.contains("SECRET") || upper.contains("TOKEN")
+}
+
 /// Make freshly saved credentials win over stale env vars inherited by this
 /// process (issue #453).
 ///
@@ -96,9 +108,16 @@ pub(super) fn api_key_env_bindings_for_provider(provider_id: &str) -> Vec<(Strin
 /// ([`crate::provider_catalog::load_api_key_from_env_or_config`]) prefers the
 /// process env var. A long-lived server that inherited a stale
 /// `ANTHROPIC_API_KEY` (or similar) would therefore keep 401-ing forever even
-/// though the login succeeded and the file holds a valid key. On an explicit
-/// auth change, overwrite this process's env var with the env-file value when
-/// the two diverge, so the just-saved credential is actually used.
+/// though the login succeeded and the file holds a valid key.
+///
+/// A6-9: the mirror below syncs NON-SECRET bindings only. Mirroring a secret
+/// into the process env is the #1386 shape E-P1-3 removed from the save path
+/// (`save_named_api_key` is file-only on purpose): env wins over file on
+/// every load, so a mirrored secret shadows later file edits until restart
+/// and lingers in-process after logout. For secret-shaped bindings the file
+/// fallback covers availability, so instead of `set_var` this path REMOVES a
+/// divergent process env value — the just-saved file key then resolves
+/// without ever entering the process environment.
 pub(super) fn sync_process_env_from_saved_credentials(
     request: &AuthActivationRequest,
     provider_id: Option<&str>,
@@ -136,17 +155,36 @@ pub(super) fn sync_process_env_from_saved_credentials(
         else {
             continue;
         };
-        let env_value = match std::env::var(&env_key) {
-            Ok(value) => Some(value),
-            Err(std::env::VarError::NotPresent) => None,
+        let (env_present, env_value) = match std::env::var(&env_key) {
+            Ok(value) => (true, Some(value)),
+            Err(std::env::VarError::NotPresent) => (false, None),
             Err(std::env::VarError::NotUnicode(_)) => {
                 crate::logging::warn(&format!(
                     "Invalid process credential variable {env_key}: non-Unicode value"
                 ));
-                None
+                (true, None)
             }
         };
         if env_value.as_deref() == Some(file_value.as_str()) {
+            continue;
+        }
+        // A6-9: never mirror secrets into the process env (E-P1-3 shape).
+        // The saved file is the source of truth for secret-shaped bindings;
+        // clear a divergent live value so the fresh file key resolves, and
+        // leave an absent var absent — the file fallback serves it.
+        if is_secret_shaped_env_key(&env_key) {
+            if env_present {
+                crate::env::remove_var(&env_key);
+                crate::logging::auth_event(
+                    "auth_changed_stale_secret_env_cleared",
+                    provider_id,
+                    &[
+                        ("env_key", env_key.as_str()),
+                        ("env_file", env_file.as_str()),
+                        ("replaced", "stale_process_env"),
+                    ],
+                );
+            }
             continue;
         }
         let had_stale_env = env_value.is_some();
@@ -262,6 +300,111 @@ pub(super) fn config_has_explicit_default_provider() -> bool {
             .is_some_and(|value| !value.trim().is_empty())
     };
     non_empty(&provider_config.default_provider) || non_empty(&provider_config.default_model)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::AuthChanged;
+
+    fn api_key_file_auth(provider: &str) -> AuthActivationRequest {
+        let mut auth = AuthChanged::new(provider);
+        auth.credential_source = Some(crate::protocol::AuthCredentialSource::ApiKeyFile);
+        auth.auth_method = Some(crate::protocol::AuthMethod::TuiPasteApiKey);
+        AuthActivationRequest::new(None, Some(auth))
+    }
+
+    #[test]
+    fn a69_secret_binding_clears_stale_env_without_mirroring() {
+        // A6-9 core: a stale secret in the process env is REMOVED (the fresh
+        // file key then resolves via the file fallback) — never overwritten
+        // with the fresh secret (the #1386 shape E-P1-3 removed from the save
+        // path). FAILS pre-fix: the old mirror ran set_var with the secret.
+        let sandbox = crate::auth::test_sandbox::AuthTestSandbox::new().expect("sandbox");
+        crate::env::set_var("ANTHROPIC_API_KEY", "stale-inherited-key");
+        sandbox
+            .write_env_file("anthropic.env", "ANTHROPIC_API_KEY", "fresh-login-key")
+            .expect("write env file");
+
+        sync_process_env_from_saved_credentials(
+            &api_key_file_auth("claude-api"),
+            Some("claude-api"),
+        );
+
+        assert!(
+            std::env::var("ANTHROPIC_API_KEY").is_err(),
+            "stale secret must be cleared from the process env, not overwritten with the fresh secret"
+        );
+        assert_eq!(
+            crate::provider_catalog::load_api_key_from_env_or_config(
+                "ANTHROPIC_API_KEY",
+                "anthropic.env"
+            )
+            .as_deref(),
+            Some("fresh-login-key"),
+            "fresh file key must resolve via the file fallback"
+        );
+    }
+
+    #[test]
+    fn a69_secret_binding_leaves_unset_env_unset_with_file_fallback() {
+        // A6-9 availability half: no inherited var + fresh file key means the
+        // key is AVAILABLE (via file) while the process env stays clean.
+        // FAILS pre-fix: the old mirror ran set_var into the unset env.
+        let sandbox = crate::auth::test_sandbox::AuthTestSandbox::new().expect("sandbox");
+        sandbox
+            .write_env_file("anthropic.env", "ANTHROPIC_API_KEY", "fresh-login-key")
+            .expect("write env file");
+
+        sync_process_env_from_saved_credentials(
+            &api_key_file_auth("claude-api"),
+            Some("claude-api"),
+        );
+
+        assert!(
+            std::env::var("ANTHROPIC_API_KEY").is_err(),
+            "sync must not mirror a secret into an unset process env"
+        );
+        assert_eq!(
+            crate::provider_catalog::load_api_key_from_env_or_config(
+                "ANTHROPIC_API_KEY",
+                "anthropic.env"
+            )
+            .as_deref(),
+            Some("fresh-login-key"),
+            "fresh file key must resolve with no process env value present"
+        );
+    }
+
+    #[test]
+    fn a69_non_secret_binding_still_mirrors_from_file() {
+        // A6-9 non-secret half: endpoint-style bindings keep the #453 mirror
+        // (stale process value overwritten from the file) — only secrets
+        // were pulled out of the env sync.
+        let sandbox = crate::auth::test_sandbox::AuthTestSandbox::new().expect("sandbox");
+        crate::env::set_var(
+            "AZURE_OPENAI_ENDPOINT",
+            "https://stale.example.openai.azure.com/",
+        );
+        sandbox
+            .write_env_file(
+                "azure-openai.env",
+                "AZURE_OPENAI_ENDPOINT",
+                "https://fresh.example.openai.azure.com/",
+            )
+            .expect("write env file");
+
+        sync_process_env_from_saved_credentials(
+            &api_key_file_auth("azure-openai"),
+            Some("azure-openai"),
+        );
+
+        assert_eq!(
+            std::env::var("AZURE_OPENAI_ENDPOINT").as_deref(),
+            Ok("https://fresh.example.openai.azure.com/"),
+            "non-secret bindings must still sync from the saved file"
+        );
+    }
 }
 
 pub(super) fn direct_provider_runtime_ids(
