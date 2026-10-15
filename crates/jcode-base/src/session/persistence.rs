@@ -396,6 +396,13 @@ impl Session {
         }
         if replay_stats.is_corrupt() {
             session.schedule_checkpoint_after_corrupt_journal(&journal_path);
+        } else if journal_entries > 0 {
+            // L-P2-1(b): clean replay folded every entry into this copy —
+            // discard the journal now so a later clean quit cannot misread
+            // these same bytes as work-in-flight (stale-journal hole).
+            // Corrupt journals keep the checkpoint path above (the backup +
+            // forced snapshot own that recovery, not the truncate).
+            session.discard_replayed_journal();
         }
         if snapshot_duplicates > 0 || dedupe.found_duplicates() {
             // Rewrite a clean snapshot (and drop the stale journal) on the next

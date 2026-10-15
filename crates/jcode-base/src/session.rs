@@ -1203,15 +1203,65 @@ request in this new forked session, using the inherited conversation only as con
     }
 
     /// True when the session journal holds entries not yet folded into the
-    /// snapshot — i.e. the process died with work in flight. A missing or
-    /// unreadable journal counts as no evidence (fail toward Closed: a
-    /// crash label needs positive evidence, not absence of data).
+    /// snapshot — i.e. the process died with work in flight. L-P2-1: size
+    /// alone has two holes. (a) Pre-flush kill: a kill landing between the
+    /// last checkpoint (journal deleted) and the next journal append loads
+    /// as Closed though the process died mid-turn. (b) Stale journal: a
+    /// journal left over from an EARLIER crash, replayed-but-never-
+    /// checkpointed, makes the next clean quit load as Crashed on stale
+    /// bytes. So: journal bytes count as work-in-flight only when the
+    /// journal is NEWER than the snapshot (mtime comparison, std only).
+    /// A missing/unreadable journal, or a journal older than the snapshot
+    /// it was already folded into, counts as no evidence (fail toward
+    /// Closed: a crash label needs positive evidence, not absence of data).
     fn journal_has_unsaved_entries(session_id: &str) -> bool {
-        session_journal_path(session_id)
-            .ok()
-            .and_then(|path| std::fs::metadata(&path).ok())
-            .map(|meta| meta.len() > 0)
-            .unwrap_or(false)
+        let journal_path = match session_journal_path(session_id) {
+            Ok(path) => path,
+            Err(_) => return false,
+        };
+        let journal_meta = match std::fs::metadata(&journal_path) {
+            Ok(meta) if meta.len() > 0 => meta,
+            _ => return false,
+        };
+        let snapshot_path = match session_path(session_id) {
+            Ok(path) => path,
+            Err(_) => return true,
+        };
+        let snapshot_meta = match std::fs::metadata(&snapshot_path) {
+            Ok(meta) => meta,
+            Err(_) => return true,
+        };
+        match (journal_meta.modified(), snapshot_meta.modified()) {
+            (Ok(journal_mtime), Ok(snapshot_mtime)) => journal_mtime > snapshot_mtime,
+            // Unreadable mtimes: keep the old fail-noisy behavior so a
+            // clockless filesystem never silently closes a real crash.
+            _ => true,
+        }
+    }
+
+    /// L-P2-1(b) closer: after a fully-replayed clean load, the journal's
+    /// bytes are already folded into this in-memory copy — leaving the file
+    /// in place lets the NEXT clean quit misread them as work-in-flight.
+    /// Truncate (not delete: keeps the path stable for concurrent appends)
+    /// the journal once replay applied cleanly. Best-effort, std only.
+    /// `pub(super)` for the `persistence` load path.
+    pub(super) fn discard_replayed_journal(&self) {
+        let Ok(journal_path) = session_journal_path(&self.id) else {
+            return;
+        };
+        if let Err(error) = std::fs::write(&journal_path, "") {
+            crate::logging::warn(&format!(
+                "failed to discard replayed journal for session {}: {error:#}",
+                self.id
+            ));
+        }
+    }
+
+    /// Test probe for the L-P2-1 discriminant (keeps the real helper
+    /// private; tests live in `session::crash`).
+    #[cfg(test)]
+    pub(super) fn journal_has_unsaved_entries_for_test(session_id: &str) -> bool {
+        Self::journal_has_unsaved_entries(session_id)
     }
 
     /// Check if this session is working on the jcode repository

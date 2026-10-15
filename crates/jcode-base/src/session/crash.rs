@@ -947,3 +947,128 @@ mod batch_crash_tests {
         Ok(())
     }
 }
+
+    /// L-P2-1(a) pre-flush kill hole: a kill between checkpoint (journal
+    /// drained) and the next append must still read as work-in-flight when
+    /// the journal is NEWER than the snapshot. Inverse (stale journal):
+    /// journal bytes OLDER than the snapshot (already folded in by an
+    /// earlier replay) must NOT read as a crash.
+    #[test]
+    fn journal_mtime_vs_snapshot_discriminates_stale_bytes() -> anyhow::Result<()> {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir()?;
+        crate::env::set_var("JCODE_HOME", temp.path());
+        std::fs::create_dir_all(temp.path().join("sessions"))?;
+
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn short-lived child");
+        let dead_pid = child.id();
+        child.wait().expect("reap child (now dead)");
+
+        // Fresh-crash shape: snapshot first, journal bytes after (the kill
+        // landed post-checkpoint, pre-flush). Newer journal = Crashed.
+        let mut fresh =
+            Session::create_with_id("session_mtime_fresh_1".to_string(), None, Some("mtime fresh".to_string()));
+        fresh.status = SessionStatus::Active;
+        fresh.last_pid = Some(dead_pid);
+        fresh.save().expect("save fresh session");
+        let fresh_journal = crate::session::session_journal_path("session_mtime_fresh_1")
+            .expect("journal path resolves");
+        std::fs::write(&fresh_journal, "{\"unsaved\":true}\n").expect("journal bytes");
+        assert!(fresh.detect_crash(), "dead PID updates status");
+        assert!(
+            matches!(fresh.status, SessionStatus::Crashed { .. }),
+            "journal newer than snapshot + dead PID persists Crashed"
+        );
+
+        // Stale-journal shape: journal bytes predate the snapshot (an
+        // earlier crash replayed into the snapshot without checkpointing).
+        // Older journal = Closed, not Crashed.
+        let mut stale =
+            Session::create_with_id("session_mtime_stale_1".to_string(), None, Some("mtime stale".to_string()));
+        stale.status = SessionStatus::Active;
+        stale.last_pid = Some(dead_pid);
+        let stale_journal = crate::session::session_journal_path("session_mtime_stale_1")
+            .expect("journal path resolves");
+        stale.save().expect("save stale session (snapshot written)");
+        // Journal bytes land AFTER the snapshot (simulating the earlier
+        // crash's leftover replay), then get backdated 60s so they predate
+        // the snapshot — the stale-journal shape.
+        std::fs::write(&stale_journal, "{\"stale\":true}\n").expect("stale journal bytes");
+        // Backdate the journal 60s so it predates the snapshot save above.
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&stale_journal)
+            .expect("open journal")
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .expect("backdate journal");
+        assert!(stale.detect_crash(), "dead PID updates status");
+        assert!(
+            matches!(stale.status, SessionStatus::Closed),
+            "journal older than snapshot + dead PID persists Closed"
+        );
+
+        crate::env::remove_var("JCODE_HOME");
+        Ok(())
+    }
+
+    /// L-P2-1(b) closer: a clean load that replays journal entries must
+    /// discard the journal, so a later clean quit cannot misread the same
+    /// bytes as work-in-flight.
+    #[test]
+    fn clean_load_discards_replayed_journal() -> anyhow::Result<()> {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir()?;
+        crate::env::set_var("JCODE_HOME", temp.path());
+        std::fs::create_dir_all(temp.path().join("sessions"))?;
+
+        let mut session =
+            Session::create_with_id("session_replay_discard_1".to_string(), None, Some("replay discard".to_string()));
+        session.status = SessionStatus::Active;
+        session.save().expect("save session");
+        // A well-formed journal entry (meta-only, no appends): parses, applies
+        // cleanly, and must be discarded after replay.
+        let jpath = crate::session::session_journal_path("session_replay_discard_1")
+            .expect("journal path resolves");
+        let entry = serde_json::json!({
+            "meta": {
+                "parent_id": null,
+                "title": "replay discard",
+                "updated_at": "2026-10-15T00:00:00Z",
+                "compaction": null,
+                "provider_session_id": null,
+                "provider_key": null,
+                "model": null,
+                "subagent_model": null,
+                "improve_mode": null,
+                "autoreview_enabled": null,
+                "autojudge_enabled": null,
+                "is_canary": false,
+                "testing_build": null,
+                "working_dir": null,
+                "short_name": null,
+                "status": "Active",
+                "last_pid": null,
+                "last_active_at": null,
+                "is_debug": false,
+                "saved": false,
+                "save_label": null
+            }
+        });
+        std::fs::write(&jpath, format!("{}\n", entry)).expect("valid journal entry");
+        let loaded = Session::load("session_replay_discard_1").expect("clean load replays");
+        assert_eq!(
+            std::fs::metadata(&jpath).expect("journal still present").len(),
+            0,
+            "replayed journal must be truncated on clean load"
+        );
+        assert!(
+            !Session::journal_has_unsaved_entries_for_test(&loaded.id),
+            "truncated journal reads as no work in flight"
+        );
+
+        crate::env::remove_var("JCODE_HOME");
+        Ok(())
+    }
