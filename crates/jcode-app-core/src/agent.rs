@@ -1665,6 +1665,15 @@ impl Agent {
             &self.provider.model(),
             crate::telemetry::SessionEndReason::Unknown,
         );
+        // A6-2: crashed sessions hold recoverable transcripts (mid-turn
+        // disconnect, reload) that nothing ever consolidated. Fire
+        // session_end with a crash SOURCE tag so the historian consolidates
+        // them; the script appends a mid-turn cut-off caveat when
+        // JCODE_HOOK_SOURCE=crash. Same automation skip as the close path.
+        self.fire_session_lifecycle_hook("session_end", "crash");
+        if self.session.hook_trigger.is_none() && self.session.parent_id.is_none() {
+            Self::record_transcript_episodes(&self.session.messages, &self.session.id);
+        }
     }
 
     fn begin_concurrency_tracking(&mut self) {

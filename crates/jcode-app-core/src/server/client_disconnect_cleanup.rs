@@ -246,9 +246,12 @@ pub(super) async fn cleanup_client_connection(
                             agent.mark_closed();
                         }
                         DisconnectDisposition::Reloading => {
-                            agent.mark_crashed(Some(
-                                "Server reload interrupted processing".to_string(),
-                            ));
+                            // A6-2: a server reload is an operator action,
+                            // not a crash — stamping these sessions Crashed
+                            // polluted crash telemetry and mislabeled clean
+                            // transcripts. Close them; the reload path
+                            // restores from the persisted snapshot.
+                            agent.mark_closed();
                         }
                         DisconnectDisposition::Crashed => {
                             agent.mark_crashed(Some(

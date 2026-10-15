@@ -4181,3 +4181,110 @@ async fn resume_heals_stale_credential_route_after_credential_type_change() {
         "workers inheriting the healed session must target the live credential"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a62_mark_crashed_fires_session_end_with_crash_source() {
+    // A6-2: crashed sessions skipped the historian entirely (no session_end
+    // hook, no episode record). mark_crashed must fire session_end with
+    // SOURCE=crash so the crash transcript gets consolidated.
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = crate::storage::lock_test_env();
+    let prev_home = std::env::var_os("JCODE_HOME");
+    let prev_hook = std::env::var_os("JCODE_HOOK_SESSION_END");
+    let temp_home = tempfile::TempDir::new().expect("temp home");
+    let marker = temp_home.path().join("crash-source.json");
+    let script = temp_home.path().join("hook.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho \"$JCODE_HOOK_SOURCE\" > '{}'\n",
+            marker.display()
+        ),
+    )
+    .expect("write hook script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    crate::env::set_var("JCODE_HOME", temp_home.path());
+    crate::env::set_var("JCODE_HOOK_SESSION_END", script.to_str().unwrap());
+    crate::config::Config::invalidate_cache();
+
+    let provider: Arc<dyn Provider> = Arc::new(NativeAutoCompactionProvider);
+    let mut agent = Agent::new(provider, Registry::empty());
+    agent.mark_crashed(Some("mid-turn disconnect".to_string()));
+    for _ in 0..100 {
+        if marker.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let source = std::fs::read_to_string(&marker).expect("crash hook must record source");
+    assert_eq!(source.trim(), "crash", "mark_crashed must tag session_end SOURCE=crash");
+    assert!(
+        matches!(
+            agent.session.status,
+            crate::session::SessionStatus::Crashed { .. }
+        ),
+        "crash status preserved alongside the hook fire"
+    );
+
+    match prev_home {
+        Some(value) => crate::env::set_var("JCODE_HOME", value),
+        None => crate::env::remove_var("JCODE_HOME"),
+    }
+    match prev_hook {
+        Some(value) => crate::env::set_var("JCODE_HOOK_SESSION_END", value),
+        None => crate::env::remove_var("JCODE_HOOK_SESSION_END"),
+    }
+    crate::config::Config::invalidate_cache();
+}
+
+#[cfg(unix)]
+#[test]
+fn a62_mark_closed_still_fires_session_end_with_close_source() {
+    // A6-2 companion: the crash tag must not leak into the normal path —
+    // mark_closed keeps firing SOURCE=close (the historian's thin/full
+    // routing keys off the event, the source only adds the crash caveat).
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = crate::storage::lock_test_env();
+    let prev_home = std::env::var_os("JCODE_HOME");
+    let prev_hook = std::env::var_os("JCODE_HOOK_SESSION_END");
+    let temp_home = tempfile::TempDir::new().expect("temp home");
+    let marker = temp_home.path().join("close-source.json");
+    let script = temp_home.path().join("hook.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho \"$JCODE_HOOK_SOURCE\" > '{}'\n",
+            marker.display()
+        ),
+    )
+    .expect("write hook script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    crate::env::set_var("JCODE_HOME", temp_home.path());
+    crate::env::set_var("JCODE_HOOK_SESSION_END", script.to_str().unwrap());
+    crate::config::Config::invalidate_cache();
+
+    let provider: Arc<dyn Provider> = Arc::new(NativeAutoCompactionProvider);
+    let mut agent = Agent::new(provider, Registry::empty());
+    agent.mark_closed();
+    for _ in 0..100 {
+        if marker.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let source = std::fs::read_to_string(&marker).expect("close hook must record source");
+    assert_eq!(source.trim(), "close", "mark_closed must keep SOURCE=close");
+
+    match prev_home {
+        Some(value) => crate::env::set_var("JCODE_HOME", value),
+        None => crate::env::remove_var("JCODE_HOME"),
+    }
+    match prev_hook {
+        Some(value) => crate::env::set_var("JCODE_HOOK_SESSION_END", value),
+        None => crate::env::remove_var("JCODE_HOOK_SESSION_END"),
+    }
+    crate::config::Config::invalidate_cache();
+}
