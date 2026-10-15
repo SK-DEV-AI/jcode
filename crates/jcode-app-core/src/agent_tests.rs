@@ -4288,3 +4288,23 @@ fn a62_mark_closed_still_fires_session_end_with_close_source() {
     }
     crate::config::Config::invalidate_cache();
 }
+
+#[test]
+fn lp24_pressure_band_rearms_when_compaction_applies() {
+    // L-P2-4: usage 0.95 -> band 2 notified -> shallow compaction to 0.80
+    // (never below the 0.70 re-arm) -> climb to 0.91 must fire band 2
+    // AGAIN. Pre-fix the band stuck at 2 and the climb fired nothing.
+    let provider: Arc<dyn Provider> = Arc::new(NativeAutoCompactionProvider);
+    let mut agent = Agent::new(provider, Registry::empty());
+    agent.last_pressure_band = 2;
+    agent.note_compaction_applied();
+    assert_eq!(
+        agent.last_pressure_band, 0,
+        "applied compaction must reset the notified band"
+    );
+    assert_eq!(
+        Agent::pressure_band_for_usage(0.91, agent.last_pressure_band),
+        Some(2),
+        "post-compaction climb to 0.91 must re-fire the urgent band"
+    );
+}

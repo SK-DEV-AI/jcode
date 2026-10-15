@@ -7,6 +7,15 @@ impl Agent {
         self.locked_tools = None;
         self.provider_session_id = None;
         self.session.provider_session_id = None;
+        // L-P2-4: a compaction that drops usage 0.95 -> 0.80 without dipping
+        // below PRESSURE_REARM (0.70) left last_pressure_band = 2, so the
+        // next climb to 0.89 fired NOTHING (band already notified). Reset on
+        // every applied compaction: the post-compaction transcript is a new
+        // budget regime, and the urgent notice's expectation-setting goes
+        // stale while the session re-fills. The 0.70 re-arm stays as the
+        // no-compaction path; hysteresis still prevents double-fire within a
+        // regime (band only moves upward until the next reset).
+        self.last_pressure_band = 0;
     }
 
     pub fn poll_compaction_completion_event(&mut self) -> Option<CompactionEvent> {
