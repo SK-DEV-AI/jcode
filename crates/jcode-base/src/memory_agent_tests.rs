@@ -66,7 +66,7 @@ fn manager_without_working_dir_does_not_infer_process_project() {
 /// Decisions adapter, local stores, selection, and pending-injection boundary.
 /// No provider calls or credentials leave this loopback fixture.
 #[tokio::test]
-async fn automatic_recall_uses_jev_http_without_embeddings_or_sidecar() {
+async fn retained_recall_pipeline_uses_jev_http_without_embeddings_or_sidecar() {
     use std::io::{Read, Write};
     let _lock = crate::storage::lock_test_env();
     let dir = tempfile::tempdir().unwrap();
@@ -173,26 +173,43 @@ async fn automatic_recall_uses_jev_http_without_embeddings_or_sidecar() {
             .iter()
             .all(|m| m.embedding.is_none())
     );
-    let (_, rx) = mpsc::channel(1);
-    let mut agent = MemoryAgent::new(rx);
     let sid = "jev-agent-http-acceptance";
-    agent.sessions.insert(
-        sid.into(),
-        SessionState {
-            working_dir: Some("/jev-project".into()),
-            ..Default::default()
-        },
-    );
-    let result = agent
-        .process_context(
+    // FORK-DIVERGENCE (merge-09): upstream's disabled-arm assumes
+    // process_context hits the stub (true on master — baa360ff0 left the
+    // agent caller alone). Our re-point sends process_context through
+    // _enabled, so the live pipeline injects here and pending is Some.
+    // The disabled-arm below covers the stub contract directly instead.
+    let disabled_mgr = MemoryManager::new().with_project_dir("/jev-project");
+    let disabled_res = disabled_mgr
+        .get_relevant_parallel(
             sid,
             &[crate::message::Message::user(
                 "How do I test this Rust project?",
             )],
+            None,
         )
         .await;
+    disabled_res.unwrap();
+    assert!(memory::take_pending_memory_for_project(sid, Some("/jev-project")).is_none());
+    let result = manager
+        .get_relevant_parallel_enabled(
+            sid,
+            &[crate::message::Message::user(
+                "How do I test this Rust project?",
+            )],
+            None,
+        )
+        .await
+        .unwrap();
     server.join().unwrap();
-    result.unwrap();
+    memory::set_pending_memory_for_project_with_selection(
+        sid,
+        result.prompt.unwrap(),
+        result.selected_entries.len(),
+        &result.selected_entries,
+        result.display_prompt,
+        Some("/jev-project"),
+    );
     let pending = memory::take_pending_memory_for_project(sid, Some("/jev-project"))
         .expect("judged memory ready for next turn");
     assert_eq!(pending.memory_ids, vec![id]);

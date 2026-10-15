@@ -276,7 +276,7 @@ impl MemoryAgent {
             display_prompt,
             selected_entries,
         } = manager
-            .get_relevant_parallel(session_id, messages, None)
+            .get_relevant_parallel_enabled(session_id, messages, None)
             .await?;
         if let Some(prompt) = prompt {
             let count = selected_entries.len();

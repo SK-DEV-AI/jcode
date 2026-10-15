@@ -3483,7 +3483,7 @@ fn recall_count_untouched_on_keyword_fallback() {
                 .enable_all()
                 .build()
                 .expect("build test runtime")
-                .block_on(manager.get_relevant_parallel("r4-fallback-session", &messages, None))
+                .block_on(manager.get_relevant_parallel_enabled("r4-fallback-session", &messages, None))
                 .expect("fallback recall never errors")
                 .selected_entries;
             assert!(
@@ -4349,7 +4349,7 @@ fn d2_drive_recall_counted_full(
             .enable_all()
             .build()
             .expect("build test runtime")
-            .block_on(manager.get_relevant_parallel(session_id, &messages, None))
+            .block_on(manager.get_relevant_parallel_enabled(session_id, &messages, None))
             .expect("recall never errors (judge failure falls back)")
             .selected_entries
     }));
@@ -4619,7 +4619,7 @@ fn d2_deterministic_arm_strengthens_kept_set() {
             .enable_all()
             .build()
             .expect("build test runtime")
-            .block_on(manager.get_relevant_parallel("d2-strengthen-session", &messages, None))
+            .block_on(manager.get_relevant_parallel_enabled("d2-strengthen-session", &messages, None))
             .expect("recall never errors (judge failure falls back)")
             .selected_entries;
         let det_after = MemoryManager::judge_router_deterministic();
@@ -5857,7 +5857,7 @@ fn fp11_tier_union_surfaces_user_global_in_auto_inject_fallback() {
                 .enable_all()
                 .build()
                 .expect("build test runtime")
-                .block_on(manager.get_relevant_parallel("fp11-session", &messages, None))
+                .block_on(manager.get_relevant_parallel_enabled("fp11-session", &messages, None))
                 .expect("fallback recall never errors")
                 .selected_entries;
             let served_ids: Vec<&str> = served.iter().map(|e| e.id.as_str()).collect();
