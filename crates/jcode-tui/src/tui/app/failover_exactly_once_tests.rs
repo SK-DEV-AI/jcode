@@ -14,7 +14,76 @@
 //! duplicate server ack (resume re-send) neither re-stages nor drops, and the
 //! followup dispatcher resends exactly once.
 
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
+
+/// Local dual-method mock: same model behind a broken API key and a working
+/// OAuth login, recording the applied route. Mirrors the shared lane
+/// fixture; defined here so this lane owns its proof end to end.
+#[derive(Clone)]
+struct LocalDualMethodMockProvider {
+    api_method: Arc<StdMutex<String>>,
+    applied: Arc<StdMutex<Option<String>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::provider::Provider for LocalDualMethodMockProvider {
+    async fn complete(
+        &self,
+        _messages: &[crate::message::Message],
+        _tools: &[crate::message::ToolDefinition],
+        _system: &str,
+        _resume_session_id: Option<&str>,
+    ) -> anyhow::Result<crate::provider::EventStream> {
+        unimplemented!("LocalDualMethodMockProvider")
+    }
+
+    fn name(&self) -> &str {
+        "Claude"
+    }
+
+    fn model(&self) -> String {
+        "claude-sonnet-4".to_string()
+    }
+
+    fn active_resolved_credential(&self) -> Option<jcode_provider_core::ResolvedCredential> {
+        jcode_provider_core::AuthRoute::parse(&self.api_method.lock().unwrap())
+            .map(|route| route.resolved_credential())
+    }
+
+    fn model_routes(&self) -> Vec<crate::provider::ModelRoute> {
+        vec![
+            crate::provider::ModelRoute {
+                model: "claude-sonnet-4".to_string(),
+                provider: "Anthropic".to_string(),
+                api_method: "claude-api".to_string(),
+                available: true,
+                detail: String::new(),
+                usage: None,
+                cheapness: None,
+            },
+            crate::provider::ModelRoute {
+                model: "claude-sonnet-4".to_string(),
+                provider: "Anthropic".to_string(),
+                api_method: "claude-oauth".to_string(),
+                available: true,
+                detail: String::new(),
+                usage: None,
+                cheapness: None,
+            },
+        ]
+    }
+
+    fn set_route_selection(&self, selection: &crate::provider::RouteSelection) -> anyhow::Result<()> {
+        *self.applied.lock().unwrap() = Some(selection.api_method.clone());
+        *self.api_method.lock().unwrap() = selection.api_method.clone();
+        Ok(())
+    }
+
+    fn fork(&self) -> Arc<dyn crate::provider::Provider> {
+        Arc::new(self.clone())
+    }
+}
 
 fn with_temp_jcode_home<T>(f: impl FnOnce() -> T) -> T {
     let _env_guard = crate::storage::lock_test_env();
@@ -219,5 +288,54 @@ fn staged_automatic_route_sends_exactly_once_across_duplicate_acks() {
                 .content,
             "hi"
         );
+    })
+}
+
+#[test]
+fn local_fallback_offer_accept_switches_and_resends_exactly_once() {
+    // Local counterpart of the remote proof above: the armed offer is
+    // take-consumed, so accepting twice cannot switch or queue twice, and
+    // the local path never stages a remote payload.
+    with_temp_jcode_home(|| {
+        let applied = Arc::new(StdMutex::new(None));
+        let provider: Arc<dyn crate::provider::Provider> =
+            Arc::new(LocalDualMethodMockProvider {
+                api_method: Arc::new(StdMutex::new("claude-api".to_string())),
+                applied: applied.clone(),
+            });
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let registry = rt.block_on(crate::tool::Registry::new(provider.clone()));
+        let mut app = crate::tui::app::App::new_for_test_harness(provider, registry);
+        app.queue_mode = false;
+        app.session.route_api_method = Some("claude-api".to_string());
+        assert!(!app.is_remote);
+
+        app.handle_turn_error(
+            "Anthropic API error (401 Unauthorized): invalid x-api-key",
+        );
+        assert!(
+            app.pending_fallback_offer.is_some(),
+            "auth error must arm the local fallback offer"
+        );
+
+        assert!(
+            app.apply_pending_fallback_offer(),
+            "first accept consumes the offer"
+        );
+        assert!(app.pending_fallback_offer.is_none());
+        assert!(app.pending_turn, "accept queues exactly one local resend");
+        assert!(app.pending_fallback_resend.is_none());
+        assert_eq!(applied.lock().unwrap().as_deref(), Some("claude-oauth"));
+
+        assert!(
+            !app.apply_pending_fallback_offer(),
+            "second accept must be a no-op: the offer is take-consumed"
+        );
+        let resends = app
+            .display_messages()
+            .iter()
+            .filter(|message| message.content.contains("resending (was"))
+            .count();
+        assert_eq!(resends, 1, "exactly one resend must be queued");
     })
 }
