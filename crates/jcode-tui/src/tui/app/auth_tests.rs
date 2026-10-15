@@ -281,3 +281,90 @@ fn tui_openai_compatible_local_empty_key_clears_stale_saved_key() -> anyhow::Res
         Ok(())
     })
 }
+
+#[test]
+fn switch_saved_oauth_account_refuses_known_rejected_refresh_token() {
+    // A6-14: switching to a saved account whose refresh token the provider
+    // already rejected must refuse with re-login guidance instead of
+    // toast-then-fail. Without the guard this test sees "Switched to".
+    with_temp_jcode_home(|| {
+        let refresh = "rejected-refresh-token-a614";
+        let mut seed = crate::auth::claude::JcodeAuthFile::default();
+        seed.anthropic_accounts = vec![crate::auth::claude::AnthropicAccount {
+            label: "stale".to_string(),
+            access: "dead-access".to_string(),
+            refresh: refresh.to_string(),
+            expires: 0,
+            email: None,
+            subscription_type: None,
+            scopes: vec![],
+        }];
+        crate::auth::claude::save_auth_file(&seed).expect("seed stale account");
+        crate::auth::refresh_state::record_permanent_rejection("claude", refresh, "invalid_grant")
+            .expect("record rejection");
+
+        // Clear any override leaked by an earlier test in this process so
+        // the post-switch absence pins this switch (set_active_account
+        // installs the override when it runs).
+        crate::auth::claude::set_active_account_override(None);
+        let mut app = crate::tui::app::tests::create_test_app();
+        app.switch_saved_oauth_account("claude", "stale");
+
+        let warned = app.display_messages().iter().any(|message| {
+            message.content.contains("stale") && message.content.contains("/login")
+        });
+        assert!(
+            warned,
+            "rejected account must refuse with re-login guidance: {:?}",
+            app.display_messages()
+                .iter()
+                .map(|message| message.content.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !app.display_messages().iter().any(|message| {
+                message.content.contains("Switched to")
+            }),
+            "rejected account must not toast a successful switch"
+        );
+        // The refusal returns before persisting: `set_active_account`
+        // never runs, so no runtime override is installed. (The file's
+        // stored active label is backfilled to the first account by the
+        // loader's relabel pass, unrelated to the switch path.)
+        assert!(crate::auth::claude::get_active_account_override().is_none());
+    })
+}
+
+#[test]
+fn switch_saved_oauth_account_allows_healthy_account() {
+    // Companion pin: an account whose token was never rejected is NOT
+    // refused by the A6-14 guard (it proceeds to route selection, which may
+    // still fail downstream for unrelated reasons).
+    with_temp_jcode_home(|| {
+        let mut seed = crate::auth::claude::JcodeAuthFile::default();
+        seed.anthropic_accounts = vec![crate::auth::claude::AnthropicAccount {
+            label: "fresh".to_string(),
+            access: "live-access".to_string(),
+            refresh: "healthy-refresh-token-a614".to_string(),
+            expires: 0,
+            email: None,
+            subscription_type: None,
+            scopes: vec![],
+        }];
+        crate::auth::claude::save_auth_file(&seed).expect("seed healthy account");
+
+        let mut app = crate::tui::app::tests::create_test_app();
+        app.switch_saved_oauth_account("claude", "fresh");
+
+        assert!(
+            !app.display_messages().iter().any(|message| {
+                message.content.contains("Cannot switch to")
+            }),
+            "healthy account must not hit the rejected guard: {:?}",
+            app.display_messages()
+                .iter()
+                .map(|message| message.content.clone())
+                .collect::<Vec<_>>()
+        );
+    })
+}

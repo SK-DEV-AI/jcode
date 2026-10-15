@@ -18,6 +18,27 @@ use super::*;
 use crossterm::event::{KeyCode, KeyModifiers};
 use std::sync::Arc;
 
+/// Saved refresh token for a named OAuth account, when the account exists.
+///
+/// Used by the A6-14 known-rejected guard in `switch_saved_oauth_account`.
+/// Returns `None` for unknown labels or unreadable files (no signal: the
+/// switch proceeds and surfaces the real error downstream).
+fn saved_oauth_refresh_token(provider_id: &str, label: &str) -> Option<String> {
+    if provider_id == "claude" {
+        crate::auth::claude::list_accounts()
+            .ok()?
+            .into_iter()
+            .find(|account| account.label == label)
+            .map(|account| account.refresh)
+    } else {
+        crate::auth::codex::list_accounts()
+            .ok()?
+            .into_iter()
+            .find(|account| account.label == label)
+            .map(|account| account.refresh_token)
+    }
+}
+
 fn saved_account_route_selection(
     provider_id: &str,
     label: &str,
@@ -939,6 +960,30 @@ impl App {
     }
 
     fn switch_saved_oauth_account(&mut self, provider_id: &str, label: &str) {
+        // A6-14: refuse to switch onto a saved account whose refresh token
+        // the provider already rejected (recorded by
+        // `record_permanent_rejection` under provider ids "claude"/"openai").
+        // Without this the switch toasts success and then fails on the first
+        // refresh. Unknown labels (or unreadable files) carry no signal, so
+        // the switch proceeds and surfaces the real error downstream.
+        if let Some(refresh_token) = saved_oauth_refresh_token(provider_id, label)
+            && crate::auth::refresh_state::refresh_token_is_known_rejected(
+                provider_id,
+                &refresh_token,
+            )
+        {
+            let provider_label = if provider_id == "claude" {
+                "Claude"
+            } else {
+                "OpenAI"
+            };
+            self.push_display_message(DisplayMessage::error(format!(
+                "Cannot switch to {} account {}: its saved login was rejected by the provider (expired or revoked). Run /login to sign in again, then switch.",
+                provider_label, label
+            )));
+            self.set_status_notice("Saved login expired; sign in again");
+            return;
+        }
         let selection = match saved_account_route_selection(
             provider_id,
             label,
