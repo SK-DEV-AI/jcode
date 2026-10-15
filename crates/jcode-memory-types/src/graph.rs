@@ -504,14 +504,31 @@ impl MemoryGraph {
         self.add_edge_internal(from, to, kind);
     }
 
-    /// Remove an edge between two nodes
-    pub fn remove_edge(&mut self, from: &str, to: &str, kind: &EdgeKind) {
+    /// Remove an edge between two nodes.
+    ///
+    /// Returns true when a matching edge was removed. The reverse index entry
+    /// is dropped only when NO forward edge from `from` to `to` of any kind
+    /// remains: reverse entries carry no kind, so unconditionally pruning
+    /// them would orphan surviving edges of other kinds (e.g. removing a
+    /// `Contradicts` edge must not hide a live `RelatesTo` edge from
+    /// `get_incoming`).
+    pub fn remove_edge(&mut self, from: &str, to: &str, kind: &EdgeKind) -> bool {
+        let mut removed = false;
         if let Some(edges) = self.edges.get_mut(from) {
+            let before = edges.len();
             edges.retain(|e| !(e.target == to && &e.kind == kind));
+            removed = edges.len() != before;
         }
-        if let Some(sources) = self.reverse_edges.get_mut(to) {
+        if removed
+            && !self
+                .edges
+                .get(from)
+                .is_some_and(|edges| edges.iter().any(|e| e.target == to))
+            && let Some(sources) = self.reverse_edges.get_mut(to)
+        {
             sources.retain(|s| s != from);
         }
+        removed
     }
 
     /// Get all edges from a node
@@ -547,6 +564,19 @@ impl MemoryGraph {
     pub fn mark_contradiction(&mut self, id_a: &str, id_b: &str) {
         self.add_edge(id_a, id_b, EdgeKind::Contradicts);
         self.add_edge(id_b, id_a, EdgeKind::Contradicts);
+    }
+
+    /// Clear a previously marked contradiction between two memories (A6-8).
+    ///
+    /// Removes the `Contradicts` edges in both directions, mirroring
+    /// [`mark_contradiction`](Self::mark_contradiction). Edges of other
+    /// kinds between the pair are preserved, as is the reverse index for
+    /// any surviving edge. Returns true when at least one `Contradicts`
+    /// edge was removed (false = nothing to resolve; safe to call twice).
+    pub fn unmark_contradiction(&mut self, id_a: &str, id_b: &str) -> bool {
+        let removed_ab = self.remove_edge(id_a, id_b, &EdgeKind::Contradicts);
+        let removed_ba = self.remove_edge(id_b, id_a, &EdgeKind::Contradicts);
+        removed_ab || removed_ba
     }
 
     /// Tombstone a memory via an explicit invalidator (R3 DELETE path).

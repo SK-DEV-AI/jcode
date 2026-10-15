@@ -311,3 +311,78 @@ fn test_graph_serialization_roundtrip() {
         "Edge count should match after roundtrip"
     );
 }
+
+#[test]
+fn unmark_contradiction_removes_both_directions() {
+    // A6-8: the repair primitive mirrors mark_contradiction. Without it the
+    // pair stays double-withheld with no way back.
+    let mut graph = MemoryGraph::new();
+    let id_a = graph.add_memory(make_test_memory("port 8080"));
+    let id_b = graph.add_memory(make_test_memory("port 9090"));
+    graph.mark_contradiction(&id_a, &id_b);
+
+    assert!(graph
+        .get_edges(&id_a)
+        .iter()
+        .any(|e| e.target == id_b && e.kind == EdgeKind::Contradicts));
+    assert!(graph
+        .get_edges(&id_b)
+        .iter()
+        .any(|e| e.target == id_a && e.kind == EdgeKind::Contradicts));
+
+    assert!(
+        graph.unmark_contradiction(&id_a, &id_b),
+        "first unmark removes live edges"
+    );
+    assert!(!graph
+        .get_edges(&id_a)
+        .iter()
+        .any(|e| e.target == id_b && e.kind == EdgeKind::Contradicts));
+    assert!(!graph
+        .get_edges(&id_b)
+        .iter()
+        .any(|e| e.target == id_a && e.kind == EdgeKind::Contradicts));
+    assert!(
+        !graph.unmark_contradiction(&id_a, &id_b),
+        "second unmark is a safe no-op"
+    );
+    assert!(
+        !graph.unmark_contradiction(&id_a, "missing-id"),
+        "unknown peer removes nothing"
+    );
+}
+
+#[test]
+fn unmark_contradiction_preserves_other_edge_kinds_and_reverse_index() {
+    // A6-8 companion: removing the Contradicts edge must not orphan a
+    // surviving RelatesTo edge from get_incoming (the old remove_edge
+    // pruned the kind-less reverse entry unconditionally).
+    let mut graph = MemoryGraph::new();
+    let id_a = graph.add_memory(make_test_memory("alpha"));
+    let id_b = graph.add_memory(make_test_memory("beta"));
+    graph.link_memories(&id_a, &id_b, 0.9);
+    graph.mark_contradiction(&id_a, &id_b);
+
+    assert!(graph.remove_edge(&id_a, &id_b, &EdgeKind::Contradicts));
+    assert!(!graph.remove_edge(&id_a, &id_b, &EdgeKind::Contradicts));
+
+    assert!(
+        graph
+            .get_edges(&id_a)
+            .iter()
+            .any(|e| e.target == id_b && matches!(e.kind, EdgeKind::RelatesTo { .. })),
+        "RelatesTo edge must survive the Contradicts removal"
+    );
+    assert!(
+        graph.get_incoming(&id_b).contains(&id_a.as_str()),
+        "reverse index must keep the surviving edge"
+    );
+
+    // Removing the last forward edge of any kind drops the reverse entry.
+    assert!(graph.remove_edge(
+        &id_a,
+        &id_b,
+        &EdgeKind::RelatesTo { weight: 0.9 }
+    ));
+    assert!(!graph.get_incoming(&id_b).contains(&id_a.as_str()));
+}
