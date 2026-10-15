@@ -3489,3 +3489,7 @@ fn antigravity_input_requires_state_validation(input: &str, expected_state: Opti
 #[cfg(test)]
 #[path = "auth_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "failover_exactly_once_tests.rs"]
+mod failover_exactly_once_tests;
