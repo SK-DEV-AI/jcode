@@ -112,9 +112,8 @@ fn unacknowledged_failover_switch_recovers_after_timeout() {
         raw_input: Some("hi".to_string()),
     });
     // Backdate the send stamp past the timeout (advanced clock).
-    *AUTOMATIC_FAILOVER_SENT_AT.lock().unwrap() = Some(
-        Instant::now() - AUTOMATIC_FAILOVER_ACK_TIMEOUT - Duration::from_secs(1),
-    );
+    *AUTOMATIC_FAILOVER_SENT_AT.lock().unwrap() =
+        Some(Instant::now() - AUTOMATIC_FAILOVER_ACK_TIMEOUT - Duration::from_secs(1));
 
     assert!(detect_unacknowledged_failover_switch(&mut app));
 
@@ -127,9 +126,9 @@ fn unacknowledged_failover_switch_recovers_after_timeout() {
         "staged payload must be restored to the input box"
     );
     assert!(
-        app.display_messages().iter().any(|message| {
-            message.content.contains("unacknowledged")
-        }),
+        app.display_messages()
+            .iter()
+            .any(|message| { message.content.contains("unacknowledged") }),
         "recovery must announce the unacknowledged switch: {:?}",
         app.display_messages()
             .iter()
@@ -154,9 +153,8 @@ fn acknowledged_or_fresh_failover_switch_is_untouched() {
     // Acked: request id already cleared by the `ModelChanged` handler while a
     // stale stamp lingers; the watchdog must reset the stamp and stay out.
     let mut acked = App::new_for_remote(None);
-    *AUTOMATIC_FAILOVER_SENT_AT.lock().unwrap() = Some(
-        Instant::now() - AUTOMATIC_FAILOVER_ACK_TIMEOUT - Duration::from_secs(60),
-    );
+    *AUTOMATIC_FAILOVER_SENT_AT.lock().unwrap() =
+        Some(Instant::now() - AUTOMATIC_FAILOVER_ACK_TIMEOUT - Duration::from_secs(60));
     assert!(!detect_unacknowledged_failover_switch(&mut acked));
     assert!(AUTOMATIC_FAILOVER_SENT_AT.lock().unwrap().is_none());
 }

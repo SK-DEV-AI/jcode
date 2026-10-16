@@ -405,9 +405,9 @@ fn switch_saved_oauth_account_defers_under_live_turn() {
                 .collect::<Vec<_>>()
         );
         assert!(
-            !app.display_messages().iter().any(|message| {
-                message.content.contains("Switched to")
-            }),
+            !app.display_messages()
+                .iter()
+                .any(|message| { message.content.contains("Switched to") }),
             "mid-turn switch must not toast a successful switch"
         );
         assert!(crate::auth::claude::get_active_account_override().is_none());

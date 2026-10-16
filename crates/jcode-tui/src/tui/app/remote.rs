@@ -1800,8 +1800,7 @@ const AUTOMATIC_FAILOVER_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 /// `request_id`, which drives the reset arm of the watchdog — no ack-site
 /// change needed. Upgrade path (coordinator): move to a per-App
 /// `pending_automatic_failover_sent_at: Option<Instant>` field; see REPORT.
-static AUTOMATIC_FAILOVER_SENT_AT: std::sync::Mutex<Option<Instant>> =
-    std::sync::Mutex::new(None);
+static AUTOMATIC_FAILOVER_SENT_AT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
 /// Recover a failover route switch whose `ModelChanged` ack never arrived.
 ///
