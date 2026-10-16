@@ -198,6 +198,8 @@ pub enum MemoryEventKind {
     ToolTagged { id: String, tags: String },
     /// Agent linked memories via tool.
     ToolLinked { from: String, to: String },
+    /// Agent resolved a contradiction via tool.
+    ToolUnlinked { from: String, to: String },
     /// Agent listed memories via tool.
     ToolListed { count: usize },
 }

@@ -120,7 +120,7 @@ impl Tool for MemoryTool {
                 "intent": super::intent_schema_property(),
                 "action": {
                     "type": "string",
-                    "enum": ["remember", "recall", "search", "list", "forget", "tag", "link", "related"],
+                    "enum": ["remember", "recall", "search", "list", "forget", "tag", "link", "resolve", "related"],
                     "description": "Action."
                 },
                 "content": { "type": "string" },
@@ -482,6 +482,40 @@ impl Tool for MemoryTool {
                     "Linked memories {} -> {} (weight {:.2})",
                     from_id, to_id, weight
                 )))
+            }
+            "resolve" => {
+                let from_id = input
+                    .from_id
+                    .ok_or_else(|| anyhow::anyhow!("from_id required"))?;
+                let to_id = input
+                    .to_id
+                    .ok_or_else(|| anyhow::anyhow!("to_id required"))?;
+
+                memory::set_state(MemoryState::ToolAction {
+                    action: "resolve".into(),
+                    detail: format!(
+                        "{} <-> {}",
+                        truncate_for_widget(&from_id, 15),
+                        truncate_for_widget(&to_id, 15)
+                    ),
+                });
+                let resolved = manager.unmark_contradiction(&from_id, &to_id)?;
+                memory::add_event(MemoryEventKind::ToolUnlinked {
+                    from: from_id.clone(),
+                    to: to_id.clone(),
+                });
+                memory::set_state(MemoryState::Idle);
+                if resolved {
+                    Ok(ToolOutput::new(format!(
+                        "Resolved contradiction {} <-> {}",
+                        from_id, to_id
+                    )))
+                } else {
+                    Ok(ToolOutput::new(format!(
+                        "No contradiction between {} and {}",
+                        from_id, to_id
+                    )))
+                }
             }
             "related" => {
                 let id = input.id.ok_or_else(|| anyhow::anyhow!("id required"))?;

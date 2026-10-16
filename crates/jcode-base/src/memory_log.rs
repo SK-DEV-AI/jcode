@@ -281,6 +281,14 @@ pub fn log_event(kind: &MemoryEventKind) {
             })),
         ),
 
+        MemoryEventKind::ToolUnlinked { from, to } => (
+            "tool_unlinked",
+            Some(serde_json::json!({
+                "from": from,
+                "to": to,
+            })),
+        ),
+
         MemoryEventKind::ToolListed { count } => {
             ("tool_listed", Some(serde_json::json!({ "count": count })))
         }

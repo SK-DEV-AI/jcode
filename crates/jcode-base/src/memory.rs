@@ -4443,6 +4443,56 @@ impl MemoryManager {
         ))
     }
 
+    /// Resolve a contradiction between two memories (A6-8 repair path).
+    /// Mirrors `link_memories`: project first, then global, same-store only.
+    /// Returns true when a Contradicts edge was removed in either direction.
+    pub fn unmark_contradiction(&self, from_id: &str, to_id: &str) -> Result<bool> {
+        let mut resolved_project = false;
+        let mut found_project = false;
+        self.update_project_graph(|graph| {
+            if graph.memories.contains_key(from_id) && graph.memories.contains_key(to_id) {
+                found_project = true;
+                resolved_project = graph.unmark_contradiction(from_id, to_id);
+                Ok(resolved_project)
+            } else {
+                Ok(false)
+            }
+        })?;
+        if found_project {
+            if resolved_project {
+                crate::logging::info(&format!(
+                    "memory contradiction resolved: {from_id} vs {to_id} (tool resolve)"
+                ));
+            }
+            return Ok(resolved_project);
+        }
+
+        let mut resolved_global = false;
+        let mut found_global = false;
+        self.update_global_graph(|graph| {
+            if graph.memories.contains_key(from_id) && graph.memories.contains_key(to_id) {
+                found_global = true;
+                resolved_global = graph.unmark_contradiction(from_id, to_id);
+                Ok(resolved_global)
+            } else {
+                Ok(false)
+            }
+        })?;
+        if found_global {
+            if resolved_global {
+                crate::logging::info(&format!(
+                    "memory contradiction resolved: {from_id} vs {to_id} (tool resolve)"
+                ));
+            }
+            return Ok(resolved_global);
+        }
+
+        // Cross-store links not supported for now
+        Err(anyhow::anyhow!(
+            "Both memories must be in the same store (project or global)"
+        ))
+    }
+
     /// Get memories related to a given memory via graph traversal
     pub fn get_related(&self, memory_id: &str, depth: usize) -> Result<Vec<MemoryEntry>> {
         // Find which store contains the memory

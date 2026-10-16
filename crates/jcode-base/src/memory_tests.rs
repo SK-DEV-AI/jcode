@@ -6365,3 +6365,56 @@ fn a67_remote_added_carries_realpath_graph_forward() {
         );
     });
 }
+
+/// A6-8 repair path: mark a pair contradicted via the manager graph, assert
+/// `is_contradicted` both ends, resolve through `unmark_contradiction`,
+/// assert clear + L0 lifted; second resolve returns false (no-op message
+/// shape). FAILS without the fix (no manager path exists).
+#[test]
+fn a68_resolve_tool_action_clears_contradiction_and_lifts_l0() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/tmp/jcode-a68-resolve");
+        let id_a = manager
+            .remember_project(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "a68 port 8080 alpha",
+            ))
+            .expect("remember a");
+        let id_b = manager
+            .remember_project(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "a68 port 9090 beta",
+            ))
+            .expect("remember b");
+        manager
+            .update_project_graph(|graph| {
+                graph.mark_contradiction(&id_a, &id_b);
+                Ok(true)
+            })
+            .expect("mark contradiction");
+        let graph = manager.load_project_graph().expect("reload");
+        let entry_a = graph.get_memory(&id_a).expect("entry a present");
+        let entry_b = graph.get_memory(&id_b).expect("entry b present");
+        assert!(
+            crate::memory_types::is_contradicted(entry_a, &graph)
+                && crate::memory_types::is_contradicted(entry_b, &graph),
+            "both ends must read contradicted pre-resolve"
+        );
+        let resolved = manager
+            .unmark_contradiction(&id_a, &id_b)
+            .expect("resolve never errors on present pair");
+        assert!(resolved, "first resolve must report true");
+        let graph = manager.load_project_graph().expect("reload post-resolve");
+        let entry_a = graph.get_memory(&id_a).expect("entry a present");
+        let entry_b = graph.get_memory(&id_b).expect("entry b present");
+        assert!(
+            !crate::memory_types::is_contradicted(entry_a, &graph)
+                && !crate::memory_types::is_contradicted(entry_b, &graph),
+            "L0 must lift post-resolve"
+        );
+        let again = manager
+            .unmark_contradiction(&id_a, &id_b)
+            .expect("second resolve never errors");
+        assert!(!again, "second resolve must report false (no-op)");
+    });
+}
