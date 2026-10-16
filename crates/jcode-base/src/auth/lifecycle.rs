@@ -1196,6 +1196,10 @@ mod tests {
     fn api_key_login_replaces_stale_process_env_with_saved_file_key() {
         // Issue #453: a server process that inherited a stale ANTHROPIC_API_KEY
         // must start using the key that /login just wrote to anthropic.env.
+        // A6-9 (wave9c): secrets are no longer mirrored into process env —
+        // the stale value is CLEARED and resolution goes through the file
+        // fallback (E-P1-3 file-only shape). Availability is preserved,
+        // the env-mirror expectation is retired.
         let sandbox = crate::auth::test_sandbox::AuthTestSandbox::new().expect("sandbox");
         crate::env::set_var("ANTHROPIC_API_KEY", "stale-inherited-key");
         sandbox
@@ -1207,9 +1211,9 @@ mod tests {
         auth.auth_method = Some(crate::protocol::AuthMethod::TuiPasteApiKey);
         let _ = activate_auth_change(&AuthActivationRequest::new(None, Some(auth)));
 
-        assert_eq!(
-            std::env::var("ANTHROPIC_API_KEY").as_deref(),
-            Ok("fresh-login-key")
+        assert!(
+            std::env::var("ANTHROPIC_API_KEY").is_err(),
+            "stale secret must be cleared from process env, never mirrored"
         );
         assert_eq!(
             crate::provider_catalog::load_api_key_from_env_or_config(
@@ -1247,6 +1251,9 @@ mod tests {
 
     #[test]
     fn legacy_hint_only_auth_change_still_syncs_saved_file_key() {
+        // A6-9 (wave9c): same clear-not-mirror contract as above — the stale
+        // secret is removed; the file fallback (asserted in the sibling
+        // replaces_stale test) is the resolution path.
         let sandbox = crate::auth::test_sandbox::AuthTestSandbox::new().expect("sandbox");
         crate::env::set_var("ANTHROPIC_API_KEY", "stale-inherited-key");
         sandbox
@@ -1258,9 +1265,9 @@ mod tests {
             None,
         ));
 
-        assert_eq!(
-            std::env::var("ANTHROPIC_API_KEY").as_deref(),
-            Ok("fresh-login-key")
+        assert!(
+            std::env::var("ANTHROPIC_API_KEY").is_err(),
+            "stale secret must be cleared from process env, never mirrored"
         );
     }
 
