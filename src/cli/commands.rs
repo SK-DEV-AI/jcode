@@ -1928,6 +1928,7 @@ pub fn run_memory_prefilter_stats_command(json: bool) -> Result<()> {
         crate::memory_log::WindowScope::Probe,
     );
     let verdict = crate::memory_log::evaluate_flip_bar(&window, &probe);
+    let revert_verdict = crate::memory_log::evaluate_revert_bar(&window);
     if json {
         println!(
             "{}",
@@ -1936,6 +1937,7 @@ pub fn run_memory_prefilter_stats_command(json: bool) -> Result<()> {
                 "persisted_window_live": window,
                 "persisted_window_probe": probe,
                 "flip_bar": verdict,
+                "revert_bar": revert_verdict,
                 "config_load_warning": crate::config::Config::load_warning(),
             }))
             .unwrap_or_else(|_| "{}".to_string())
@@ -1977,6 +1979,16 @@ pub fn run_memory_prefilter_stats_command(json: bool) -> Result<()> {
                 "PASS — flip on probe evidence, organic becomes monitor"
             } else {
                 "HOLD"
+            }
+        );
+        println!(
+            "  Revert bar (ON-state kill-switch: n>=100, upper>0.05): {}",
+            if revert_verdict.revert {
+                "REVERT — organic breach, flip back OFF"
+            } else if revert_verdict.organic_starved {
+                "HOLD — starved (monitor cannot speak yet)"
+            } else {
+                "HOLD — organic within bound"
             }
         );
         if probe.dates.is_empty() && window.dates.is_empty() {

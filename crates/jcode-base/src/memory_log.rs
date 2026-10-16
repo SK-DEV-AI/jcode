@@ -642,8 +642,10 @@ pub const ORGANIC_BACKSTOP_DATE: &str = "2026-11-06";
 /// the monitor and the bar cannot drift apart.
 pub const POST_FLIP_REVERT_UPPER_95: f64 = 0.05;
 /// Minimum organic monitor lines before the revert rule can fire (avoids
-/// reverting on a 2-line burst the week after the flip).
-pub const POST_FLIP_REVERT_MIN_REJUDGED: u64 = 30;
+/// reverting on a 2-line burst the week after the flip). A6-1: reconciled
+/// 30 → 100 to match the REMAINING §3 / config-types comment contract
+/// (revert only on 100+ organic rejudged).
+pub const POST_FLIP_REVERT_MIN_REJUDGED: u64 = 100;
 
 /// Verdict of the numeric flip bar over one organic + one probe window.
 /// Pure evaluation over already-read aggregates: no I/O, no mutation.
@@ -661,6 +663,28 @@ pub struct FlipBarVerdict {
 /// Evaluate the flip bar. `organic` must be the [`WindowScope::Organic`]
 /// aggregate, `probe` the [`WindowScope::Probe`] aggregate; mixing scopes
 /// here would let probe evidence leak into the organic bar silently.
+/// Verdict of the post-flip revert bar (A6-1 kill-switch reader).
+/// Pure evaluation over the already-read ORGANIC aggregate: no I/O, no mutation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RevertBarVerdict {
+    /// Fires ONLY on 100+ organic rejudged AND upper bound breach.
+    pub revert: bool,
+    /// Below the 100-line minimum — the monitor cannot speak yet.
+    pub organic_starved: bool,
+}
+
+/// Evaluate the post-flip revert bar over the ORGANIC aggregate.
+/// The flip is ON: revert to OFF iff organic evidence (100+ rejudged)
+/// shows tail_hit_upper_95 above the pinned bound. Starved input holds
+/// (no revert on thin evidence — the same fail-open direction as the flip).
+pub fn evaluate_revert_bar(organic: &PrefilterWindowAggregate) -> RevertBarVerdict {
+    let starved = organic.rejudged < POST_FLIP_REVERT_MIN_REJUDGED;
+    RevertBarVerdict {
+        revert: !starved && organic.tail_hit_upper_95 > POST_FLIP_REVERT_UPPER_95,
+        organic_starved: starved,
+    }
+}
+
 pub fn evaluate_flip_bar(organic: &PrefilterWindowAggregate, probe: &PrefilterWindowAggregate) -> FlipBarVerdict {
     FlipBarVerdict {
         organic_flip: organic.rejudged >= FLIP_MIN_REJUDGED
@@ -1105,5 +1129,38 @@ mod tests {
         let verdict = evaluate_flip_bar(&full(140, 1, 4), &full(0, 0, 0));
         assert!(verdict.organic_flip);
         assert!(!verdict.organic_starved);
+    }
+
+    #[test]
+    fn a61_revert_bar_fires_only_on_100_plus_and_breach() {
+        // Kill-switch contract: floor reconciled to 100 (was 30).
+        assert_eq!(POST_FLIP_REVERT_MIN_REJUDGED, 100);
+        assert_eq!(POST_FLIP_REVERT_UPPER_95, 0.05);
+        let window = |rejudged: u64, upper: f64| PrefilterWindowAggregate {
+            rejudged,
+            tail_hits: 0,
+            tail_hit: 0.0,
+            tail_hit_upper_95: upper,
+            dates: vec!["2026-10-16".to_string()],
+            files_scanned: 1,
+        };
+        // Starved input holds even on breach (no revert on thin evidence).
+        let v = evaluate_revert_bar(&window(30, 0.50));
+        assert!(!v.revert);
+        assert!(v.organic_starved);
+        let v = evaluate_revert_bar(&window(99, 0.50));
+        assert!(!v.revert);
+        assert!(v.organic_starved);
+        // 100+ clean holds.
+        let v = evaluate_revert_bar(&window(150, 0.0183));
+        assert!(!v.revert);
+        assert!(!v.organic_starved);
+        // 100+ breached reverts.
+        let v = evaluate_revert_bar(&window(150, 0.09));
+        assert!(v.revert);
+        assert!(!v.organic_starved);
+        // Boundary: exactly at bound holds (strict >).
+        let v = evaluate_revert_bar(&window(100, 0.05));
+        assert!(!v.revert);
     }
 }
