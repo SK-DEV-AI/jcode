@@ -700,9 +700,9 @@ impl Agent {
     }
 
     fn sync_memory_dedup_state_from_session(&self) {
-        crate::memory::sync_injected_memories(
+        crate::memory::sync_injected_memories_aged(
             &self.session.id,
-            &self.session.injected_memory_ids(),
+            &self.session.injected_memory_ages(),
         );
     }
 

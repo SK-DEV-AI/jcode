@@ -1631,6 +1631,29 @@ request in this new forked session, using the inherited conversation only as con
         ids.into_iter().collect()
     }
 
+    /// Per-id ages for A7-10 age-aware restore: elapsed since each
+    /// injection's timestamp (Utc::now - timestamp). Callers migrate from
+    /// `injected_memory_ids` + plain sync to this + aged sync so restarts
+    /// preserve true injection ages instead of re-freshening all ids.
+    pub fn injected_memory_ages(&self) -> Vec<(String, std::time::Duration)> {
+        let now = chrono::Utc::now();
+        let mut ages: std::collections::HashMap<String, std::time::Duration> =
+            std::collections::HashMap::new();
+        for injection in &self.memory_injections {
+            let age = now
+                .signed_duration_since(injection.timestamp)
+                .to_std()
+                .unwrap_or(std::time::Duration::ZERO);
+            for id in &injection.memory_ids {
+                ages
+                    .entry(id.clone())
+                    .and_modify(|e| *e = (*e).min(age))
+                    .or_insert(age);
+            }
+        }
+        ages.into_iter().collect()
+    }
+
     pub fn record_replay_display_message(
         &mut self,
         role: impl Into<String>,
