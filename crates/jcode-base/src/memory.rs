@@ -53,8 +53,8 @@ pub use pending::{
     clear_pending_memory, has_any_pending_memory, has_pending_memory, is_memory_injected,
     is_memory_injected_any, mark_memories_injected, mark_memories_known, set_pending_memory,
     set_pending_memory_for_project, set_pending_memory_with_ids,
-    set_pending_memory_with_ids_and_display, sync_injected_memories, take_pending_memory,
-    take_pending_memory_for_project,
+    set_pending_memory_with_ids_and_display, sync_injected_memories, sync_injected_memories_aged,
+    take_pending_memory, take_pending_memory_for_project,
 };
 #[cfg(test)]
 use pending::{backdate_injected_memory_for_test, insert_pending_memory_for_test};

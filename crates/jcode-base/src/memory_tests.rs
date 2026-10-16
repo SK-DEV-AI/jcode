@@ -300,6 +300,42 @@ fn injected_memory_dedup_expires_after_ttl() {
 }
 
 #[test]
+fn restore_sync_preserves_true_injection_ages() {
+    // N-P1-2/A7-10 regression: a restore must not grant genuinely-old ids a
+    // fresh TTL. Old ids surface immediately; fresh ids stay suppressed with
+    // their remaining TTL intact.
+    let _guard = PENDING_MEMORY_TEST_LOCK
+        .lock()
+        .expect("pending memory test lock poisoned");
+    clear_all_pending_memory();
+
+    let sid = "test-session-restore-ages";
+    sync_injected_memories_aged(
+        sid,
+        &[
+            ("mem-old".to_string(), Duration::from_secs(3 * 3600)),
+            ("mem-fresh".to_string(), Duration::from_secs(60)),
+        ],
+    );
+    assert!(
+        !is_memory_injected(sid, "mem-old"),
+        "3h-old restored id must be immediately re-surfaceable"
+    );
+    assert!(
+        is_memory_injected(sid, "mem-fresh"),
+        "1m-old restored id must stay suppressed"
+    );
+
+    // The age-blind wrapper keeps the legacy refresh-everything behavior
+    // until callers migrate (pins the delegation, not the wart).
+    sync_injected_memories(sid, &["mem-old".to_string(), "mem-fresh".to_string()]);
+    assert!(is_memory_injected(sid, "mem-old"));
+    assert!(is_memory_injected(sid, "mem-fresh"));
+
+    clear_all_pending_memory();
+}
+
+#[test]
 fn mark_memories_known_blocks_reinjection_like_injection() {
     let _guard = PENDING_MEMORY_TEST_LOCK
         .lock()

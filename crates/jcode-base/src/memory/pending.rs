@@ -543,18 +543,48 @@ fn insert_injected_ids(session_id: &str, ids: &[String]) {
 /// Used when restoring persisted session state so the same logical session does
 /// not re-inject memories after reload/resume.
 pub fn sync_injected_memories(session_id: &str, ids: &[String]) {
+    sync_injected_memories_aged(
+        session_id,
+        &ids.iter()
+            .cloned()
+            .map(|id| (id, std::time::Duration::ZERO))
+            .collect::<Vec<_>>(),
+    );
+}
+
+/// Age-aware restore sync (N-P1-2/A7-10): `ages` carries each id's TRUE elapsed
+/// time since its original injection (callers read it off the persisted
+/// `StoredMemoryInjection.timestamp`s). Entries are stamped `now - age` capped
+/// at the TTL, so genuinely-old restored ids are immediately re-surfaceable
+/// instead of being granted a fresh 45-minute "already known" window the model
+/// may never have seen in this process lifetime. Ids already past the TTL are
+/// not stored at all. Until callers migrate off the age-blind wrapper above,
+/// restores keep the old refresh-everything behavior.
+pub fn sync_injected_memories_aged(session_id: &str, ages: &[(String, std::time::Duration)]) {
     if let Ok(mut guard) = INJECTED_MEMORY_IDS.lock() {
         let outer = guard.get_or_insert_with(HashMap::new);
-        if ids.is_empty() {
+        if ages.is_empty() {
             outer.remove(session_id);
             return;
         }
 
         let now = Instant::now();
-        outer.insert(
-            session_id.to_string(),
-            ids.iter().cloned().map(|id| (id, now)).collect(),
-        );
+        let ttl = std::time::Duration::from_secs(INJECTED_MEMORY_TTL_SECS);
+        let live: HashMap<String, Instant> = ages
+            .iter()
+            .filter_map(|(id, age)| {
+                if *age >= ttl {
+                    None
+                } else {
+                    Some((id.clone(), now - (*age).min(ttl)))
+                }
+            })
+            .collect();
+        if live.is_empty() {
+            outer.remove(session_id);
+        } else {
+            outer.insert(session_id.to_string(), live);
+        }
     }
 }
 
