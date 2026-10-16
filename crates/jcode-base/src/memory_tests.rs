@@ -4983,6 +4983,77 @@ fn twoscope_env_all_restores_legacy_global_read() {
     });
 }
 
+/// A7-5 per-leg scope cap (S-P1-3): under `JCODE_MEMORY_RECALL_SCOPE=global`
+/// the auto-inject legs stay project-scoped. `=global` serves the whole
+/// global graph with ZERO project rows, so an uncapped auto-inject pool
+/// would forget your own project while flooding cross-project rows.
+/// FAILS pre-fix (`auto_inject_scope` returns Global); PASSES with the cap.
+#[test]
+fn a75_global_env_keeps_auto_inject_project_scoped() {
+    with_temp_home(|_| {
+        let _scope = RecallScopeGuard::set(Some("global"));
+        assert_eq!(
+            crate::memory_types::default_recall_scope(),
+            MemoryScope::Global,
+            "env=global must still resolve the default scope to Global (cap is per-leg, not a resolver change)"
+        );
+        assert_eq!(
+            super::auto_inject_scope(),
+            MemoryScope::Project,
+            "auto-inject scope must cap Global back to Project"
+        );
+        // `=all` keeps its fail-open legacy behavior (bench contract).
+        let _all = RecallScopeGuard::set(Some("all"));
+        assert_eq!(
+            super::auto_inject_scope(),
+            MemoryScope::All,
+            "env=all must still widen auto-inject (bench/migration parity)"
+        );
+        // Unset stays Project.
+        let _none = RecallScopeGuard::set(None);
+        assert_eq!(
+            super::auto_inject_scope(),
+            MemoryScope::Project,
+            "unset env must resolve auto-inject to Project"
+        );
+    });
+}
+
+/// A7-5 profile leg (S-P1-3): under `=global` the always-on profile keeps
+/// serving the project's own Preference rows (via the capped prompt
+/// overload) while the raw env-widened scoped call serves none of them.
+/// FAILS pre-fix (no capped overload exists); PASSES with
+/// `get_profile_memories_for_prompt`.
+#[test]
+fn a75_global_env_keeps_profile_leg_project_scoped() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/tmp/jcode-a75-profile");
+        manager
+            .remember_project(MemoryEntry::new(
+                MemoryCategory::Preference,
+                "a75 profile prefers tabs over spaces",
+            ))
+            .expect("remember project preference");
+
+        let _scope = RecallScopeGuard::set(Some("global"));
+        // Capped prompt leg: own-project Preference still renders.
+        let capped = manager.get_profile_memories_for_prompt(10);
+        assert!(
+            capped
+                .as_deref()
+                .unwrap_or("")
+                .contains("a75 profile prefers tabs"),
+            "capped profile leg must keep project Preference under =global, got {capped:?}"
+        );
+        // Raw env-widened leg: Global pool holds no project rows.
+        let raw = manager.get_profile_memories_scoped(10, MemoryScope::Global);
+        assert!(
+            raw.as_deref().unwrap_or("").contains("a75 profile prefers tabs") == false,
+            "raw Global profile leg must NOT serve project rows (documents the hazard the cap fixes), got {raw:?}"
+        );
+    });
+}
+
 /// Identity half, test 1 (normalization): SSH, HTTPS, trailing-.git, and
 /// case variants of one remote fold to one key (T4 §3d).
 #[test]

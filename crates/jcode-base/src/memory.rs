@@ -272,6 +272,33 @@ pub fn canonical_project_identity(project_dir: &std::path::Path) -> ProjectIdent
     ProjectIdentity::RealPath(canonical_dir_string(project_dir))
 }
 
+/// A7-5 per-leg scope cap (S-P1-3): the per-turn auto-inject legs
+/// (`get_relevant_parallel_enabled`, `get_relevant_for_context`) recall at
+/// the DEFAULT scope CAPPED to project-with-tier-union. `=all` keeps its
+/// fail-open legacy behavior (bench/migration callers depend on it), but
+/// `=global` — which serves the whole global graph with ZERO project rows
+/// (fail-CLOSED toward your own project while fail-OPEN toward everyone
+/// else's) — must never silently become the every-turn injection pool.
+/// Under `=global` these legs fall back to `Project` (tier union intact),
+/// so the agent keeps seeing its own project rows; explicit
+/// `search_scoped(Global/All)` and the tool legs are untouched. Logs once
+/// per process at WARN so the operator knows the cap fired.
+pub fn auto_inject_scope() -> MemoryScope {
+    match crate::memory_types::default_recall_scope() {
+        MemoryScope::Global => {
+            use std::sync::Once;
+            static WARN_ONCE: Once = Once::new();
+            WARN_ONCE.call_once(|| {
+                crate::logging::warn(
+                    "JCODE_MEMORY_RECALL_SCOPE=global widens every default leg to the whole global graph (project rows excluded); auto-inject stays project-scoped — pass an explicit scope or use =all for whole-graph recall",
+                );
+            });
+            MemoryScope::Project
+        }
+        scope => scope,
+    }
+}
+
 /// Realpath-keyed file path. READ fallback only: [`project_memory_path`]
 /// copies a realpath-keyed graph forward (copy, never move) when the
 /// canonical git-remote identity resolves to a new key after a remote was
@@ -3217,6 +3244,18 @@ impl MemoryManager {
     /// Fail-open: any load error yields `None` (no block, never a broken
     /// prompt). The renderer ignores R4's `recall_count` / `last_recalled_at`
     /// (record-only surfacing counters, never instruction content).
+    /// A7-5: the always-on profile leg for the per-turn prompt path.
+    /// Same as [`Self::get_profile_memories_scoped`] but the scope is
+    /// capped via [`auto_inject_scope`] — under `=global` the profile stays
+    /// project-scoped (that env value serves zero project rows, so an
+    /// uncapped profile leg would erase your standing instructions while
+    /// injecting every other project's). `=all` still widens (bench
+    /// contract). The app-core prompting caller should prefer this; the
+    /// explicit-scope variant stays for callers that mean it.
+    pub fn get_profile_memories_for_prompt(&self, limit: usize) -> Option<String> {
+        self.get_profile_memories_scoped(limit, auto_inject_scope())
+    }
+
     pub fn get_profile_memories_scoped(&self, limit: usize, scope: MemoryScope) -> Option<String> {
         // D8 E5: the always-on leg filters recall-invisible rows (quarantined
         // ToolIngested — the agentmemory-#1057-class gap: the query path was
@@ -3537,8 +3576,11 @@ impl MemoryManager {
     /// Two-scope recall (T4 §3c, agentmemory #1057 lesson): the per-turn
     /// auto-inject path recalls at the DEFAULT scope (project unless
     /// `JCODE_MEMORY_RECALL_SCOPE` opts the process into global), not
-    /// `MemoryScope::All`. Callers needing explicit cross-project recall
-    /// use `memory_jev::recall` with an explicit scope.
+    /// `MemoryScope::All`. A7-5: capped via [`auto_inject_scope`] — under
+    /// `=global` this stays project-scoped (that env value excludes your
+    /// own project rows); `=all` still widens (bench/migration contract).
+    /// Callers needing explicit cross-project recall use
+    /// `memory_jev::recall` with an explicit scope.
     pub async fn get_relevant_for_context(
         &self,
         context: &str,
@@ -3548,7 +3590,7 @@ impl MemoryManager {
             self,
             context,
             max_candidates,
-            crate::memory_types::default_recall_scope(),
+            auto_inject_scope(),
         )
         .await?
         .into_iter()
@@ -3804,7 +3846,10 @@ impl MemoryManager {
         }
         pipeline_start();
         // Two-scope recall: the auto-inject collector runs at the DEFAULT
-        // scope (project unless opted into global), not All. Quarantine
+        // scope (project unless opted into global), not All. A7-5: capped
+        // via `auto_inject_scope` — under `=global` the pool stays
+        // project-scoped (that env value would otherwise exclude your own
+        // project rows while flooding cross-project ones). Quarantine
         // stays enforced in the filter below in BOTH scopes.
         // D8 E2: contradicted-unresolved ids for the same scope, computed
         // once (the `collect_scoped` helper in memory_jev owns collection;
@@ -3813,15 +3858,12 @@ impl MemoryManager {
         // global home-graph barred set joins the gate too (the global rows
         // in the pool were already withheld against it at collect; the
         // filter below re-checks by id for defense in depth).
-        let default_scope = crate::memory_types::default_recall_scope();
+        let default_scope = auto_inject_scope();
         let mut barred_parallel = self.contradicted_ids_scoped(default_scope);
         if default_scope.includes_project() && !default_scope.includes_global() {
             barred_parallel.extend(self.tier_crossing_global_barred());
         }
-        let entries = match crate::memory_jev::collect_scoped(
-            self,
-            crate::memory_types::default_recall_scope(),
-        ) {
+        let entries = match crate::memory_jev::collect_scoped(self, default_scope) {
             Ok(entries) => entries,
             Err(error) => {
                 clear_pending_memory(session_id);
