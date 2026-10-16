@@ -6289,6 +6289,42 @@ fn a611_dense_ineligible_counted_per_fuse() {
     }
 }
 
+/// A7-11 (N-P1-3): the A6-11 counter had no reader — `memory-prefilter-stats`
+/// never surfaced it. This pins the exact public reader symbol the CLI now
+/// prints (human `Dense-ineligible` line + `--json` `dense_ineligible` key):
+/// one fuse with a single vectorless row must move
+/// `hybrid_dense_ineligible_count` by >= 1. FAILS if the CLI is wired to a
+/// wrong/stale symbol (compile-RED) or the counter stops moving.
+/// Monotonic counter: `delta >= 1` (concurrent fuse tests only add).
+/// No env mutation, no I/O. $0.
+#[test]
+fn a711_dense_ineligible_reader_surfaced_for_stats_cli() {
+    let vectorless = MemoryEntry::new(
+        MemoryCategory::Fact,
+        "a711 stats cli probe quark plasma conduit",
+    )
+    .with_provenance(Provenance::User);
+    assert!(
+        vectorless.embedding.is_none(),
+        "fixture must be embedding-less"
+    );
+    let before = hybrid_dense_ineligible_count();
+    let ranked = MemoryManager::hybrid_prefilter_rank(
+        vec![vectorless],
+        "a711 quark plasma conduit probe",
+        &[1.0, 0.0],
+        1,
+        50,
+    );
+    assert_eq!(ranked.len(), 1, "ineligible row stays reachable via BM25");
+    let after = hybrid_dense_ineligible_count();
+    assert!(
+        after - before >= 1,
+        "one fuse with one dense-ineligible row must bump the stats-CLI reader by >= 1, got delta {}",
+        after - before
+    );
+}
+
 /// A6-7 remote-drift amnesia: a graph written while the dir had NO remote
 /// (realpath-keyed) must carry forward when a remote is added (canonical
 /// identity flips to git-remote-keyed). Pre-fix the new key resolves to an

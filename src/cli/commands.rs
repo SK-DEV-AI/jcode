@@ -1938,6 +1938,7 @@ pub fn run_memory_prefilter_stats_command(json: bool) -> Result<()> {
                 "persisted_window_probe": probe,
                 "flip_bar": verdict,
                 "revert_bar": revert_verdict,
+                "dense_ineligible": memory::hybrid_dense_ineligible_count(),
                 "config_load_warning": crate::config::Config::load_warning(),
             }))
             .unwrap_or_else(|_| "{}".to_string())
@@ -2012,6 +2013,10 @@ pub fn run_memory_prefilter_stats_command(json: bool) -> Result<()> {
         println!(
             "  Keyword fallback served: {}",
             memory::MemoryManager::keyword_fallback_served()
+        );
+        println!(
+            "  Dense-ineligible (BM25-only fuse): {}",
+            memory::hybrid_dense_ineligible_count()
         );
         println!(
             "  Re-judge skipped (no runtime): {} / no client: {} / select failed: {}",
