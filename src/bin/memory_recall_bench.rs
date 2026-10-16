@@ -350,12 +350,18 @@ fn focus_query(raw: &str) -> String {
     }
 }
 
-/// Reciprocal Rank Fusion of multiple ranked lists.
-fn rrf(lists: &[Vec<(String, f32)>], k: f32, limit: usize) -> Vec<(String, f32)> {
+/// Reciprocal Rank Fusion of dense + lexical ranked lists.
+///
+/// A7R-3: the dense (first) list carries the prod weight
+/// (`MemoryManager::rrf_dense_weight()`, default 3.0); the lexical list keeps
+/// weight 1.0 — the same arithmetic as the shipped `hybrid_prefilter_rank`
+/// fusion. The old 1.0/1.0 shape under-measured dense by construction.
+fn rrf(lists: &[Vec<(String, f32)>], k: f32, w_dense: f32, limit: usize) -> Vec<(String, f32)> {
     let mut fused: HashMap<String, f32> = HashMap::new();
-    for list in lists {
+    for (li, list) in lists.iter().enumerate() {
+        let w = if li == 0 { w_dense } else { 1.0 };
         for (rank, (id, _)) in list.iter().enumerate() {
-            *fused.entry(id.clone()).or_insert(0.0) += 1.0 / (k + rank as f32 + 1.0);
+            *fused.entry(id.clone()).or_insert(0.0) += w / (k + rank as f32 + 1.0);
         }
     }
     let mut out: Vec<(String, f32)> = fused.into_iter().collect();
@@ -363,6 +369,20 @@ fn rrf(lists: &[Vec<(String, f32)>], k: f32, limit: usize) -> Vec<(String, f32)>
     out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     out.truncate(limit);
     out
+}
+
+/// A7R-3: scaffold hybrid fusion with the shipped prod weights
+/// (`rrf_k` + `rrf_dense_weight`, dense-favoring default 3.0). Every
+/// hybrid-parity arm fuses through here so bench numbers stop understating
+/// dense by construction; call `rrf` directly only for explicit unweighted
+/// diagnostics.
+fn prod_rrf(dense: Vec<(String, f32)>, lex: Vec<(String, f32)>, limit: usize) -> Vec<(String, f32)> {
+    rrf(
+        &[dense, lex],
+        jcode::memory::MemoryManager::rrf_k(),
+        jcode::memory::MemoryManager::rrf_dense_weight(),
+        limit,
+    )
 }
 
 /// Dynamic variable-k gate over a ranked, score-descending candidate list.
@@ -627,7 +647,7 @@ fn cmd_pool(args: &[String]) -> Result<()> {
         // Multiple diverse retrievers widen the pool (reduces pooling bias).
         let dense = dense_retrieve(&q_emb, &corpus, 0.0, pool_n, false);
         let lexical = bm25.search(&q.query, pool_n);
-        let fused = rrf(&[dense.clone(), lexical.clone()], jcode::memory::MemoryManager::rrf_k(), pool_n);
+        let fused = prod_rrf(dense.clone(), lexical.clone(), pool_n);
 
         let mut retrievers_by_id: HashMap<String, Vec<String>> = HashMap::new();
         for (id, _) in &dense {
@@ -1454,7 +1474,7 @@ fn cmd_metrics(args: &[String]) -> Result<()> {
             let q_emb = embedding::embed(&q.query)?;
             let dense = dense_retrieve(&q_emb, &corpus, 0.0, rerank_pool, false);
             let lex = bm25.search(&q.query, rerank_pool);
-            let pool = rrf(&[dense, lex], jcode::memory::MemoryManager::rrf_k(), rerank_pool);
+            let pool = prod_rrf(dense, lex, rerank_pool);
             let cands: Vec<(String, String)> = pool
                 .into_iter()
                 .map(|(id, _)| {
@@ -1692,7 +1712,7 @@ fn cmd_metrics(args: &[String]) -> Result<()> {
             let q_emb = embedding::embed(&q.query)?;
             let dense = dense_retrieve(&q_emb, &corpus, 0.0, rerank_pool, false);
             let lex = bm25.search(&q.query, rerank_pool);
-            let pool = rrf(&[dense, lex], jcode::memory::MemoryManager::rrf_k(), rerank_pool);
+            let pool = prod_rrf(dense, lex, rerank_pool);
             let cands: Vec<(String, String)> = pool
                 .into_iter()
                 .map(|(id, _)| {
@@ -1824,7 +1844,7 @@ fn cmd_metrics(args: &[String]) -> Result<()> {
             let q_emb = embedding::embed(&q.query)?;
             let dense = dense_retrieve(&q_emb, &corpus, 0.0, rerank_pool, false);
             let lex = bm25.search(&q.query, rerank_pool);
-            let pool = rrf(&[dense, lex], jcode::memory::MemoryManager::rrf_k(), rerank_pool);
+            let pool = prod_rrf(dense, lex, rerank_pool);
             let cands: Vec<(String, String)> = pool
                 .into_iter()
                 .map(|(id, _)| {
@@ -1962,7 +1982,7 @@ fn cmd_metrics(args: &[String]) -> Result<()> {
                 "hybrid_dyn" => {
                     let dense = dense_retrieve(&q_emb, &corpus, 0.0, 50, false);
                     let lex = bm25.search(&q.query, 50);
-                    let pool = rrf(&[dense, lex], jcode::memory::MemoryManager::rrf_k(), 50);
+                    let pool = prod_rrf(dense, lex, 50);
                     dynamic_gate_abs(&pool, gate_floor, gate_drop, gate_max, gate_abs)
                 }
                 "oracle_dyn" => Vec::new(), // gold is empty -> oracle injects nothing
@@ -2055,7 +2075,7 @@ fn cmd_metrics(args: &[String]) -> Result<()> {
             "hybrid" => {
                 let dense = dense_retrieve(&q_emb, &corpus, 0.0, 50, false);
                 let lex = bm25.search(&q.query, 50);
-                rrf(&[dense, lex], jcode::memory::MemoryManager::rrf_k(), EMBEDDING_MAX_HITS)
+                prod_rrf(dense, lex, EMBEDDING_MAX_HITS)
                     .into_iter()
                     .map(|(id, _)| id)
                     .collect()
@@ -2069,7 +2089,7 @@ fn cmd_metrics(args: &[String]) -> Result<()> {
                     .expect("--reranker required for ce_rerank");
                 let dense = dense_retrieve(&q_emb, &corpus, 0.0, rerank_pool, false);
                 let lex = bm25.search(&q.query, rerank_pool);
-                let pool = rrf(&[dense, lex], jcode::memory::MemoryManager::rrf_k(), rerank_pool);
+                let pool = prod_rrf(dense, lex, rerank_pool);
                 let cands: Vec<(String, String)> = pool
                     .into_iter()
                     .map(|(id, _)| {
@@ -2092,7 +2112,7 @@ fn cmd_metrics(args: &[String]) -> Result<()> {
                     .expect("--reranker required for ce_rerank_focused");
                 let dense = dense_retrieve(&q_emb, &corpus, 0.0, rerank_pool, false);
                 let lex = bm25.search(&q.query, rerank_pool);
-                let pool = rrf(&[dense, lex], jcode::memory::MemoryManager::rrf_k(), rerank_pool);
+                let pool = prod_rrf(dense, lex, rerank_pool);
                 let cands: Vec<(String, String)> = pool
                     .into_iter()
                     .map(|(id, _)| {
@@ -2118,7 +2138,7 @@ fn cmd_metrics(args: &[String]) -> Result<()> {
                 // irrelevant filler up to N even when only 1-2 are relevant.
                 let dense = dense_retrieve(&q_emb, &corpus, 0.0, 50, false);
                 let lex = bm25.search(&q.query, 50);
-                let pool = rrf(&[dense, lex], jcode::memory::MemoryManager::rrf_k(), 50);
+                let pool = prod_rrf(dense, lex, 50);
                 let rel_set: HashSet<&String> = rel.iter().collect();
                 let mut ids: Vec<String> = pool.into_iter().map(|(id, _)| id).collect();
                 // Stable sort: relevant candidates first, original order otherwise.
@@ -2135,7 +2155,7 @@ fn cmd_metrics(args: &[String]) -> Result<()> {
                 // top-k structurally throws away.
                 let dense = dense_retrieve(&q_emb, &corpus, 0.0, 50, false);
                 let lex = bm25.search(&q.query, 50);
-                let pool = rrf(&[dense, lex], jcode::memory::MemoryManager::rrf_k(), 50);
+                let pool = prod_rrf(dense, lex, 50);
                 let rel_set: HashSet<&String> = rel.iter().collect();
                 pool.into_iter()
                     .map(|(id, _)| id)
@@ -2149,7 +2169,7 @@ fn cmd_metrics(args: &[String]) -> Result<()> {
                 // precision improvement. Tune via --gate_floor/--gate_drop/--gate_max.
                 let dense = dense_retrieve(&q_emb, &corpus, 0.0, 50, false);
                 let lex = bm25.search(&q.query, 50);
-                let pool = rrf(&[dense, lex], jcode::memory::MemoryManager::rrf_k(), 50);
+                let pool = prod_rrf(dense, lex, 50);
                 dynamic_gate_abs(&pool, gate_floor, gate_drop, gate_max, gate_abs)
             }
             "llm_rerank" | "llm_rerank_padded" | "llm_strict" | "llm_judge" | "llm_synth"
@@ -2183,7 +2203,7 @@ fn cmd_metrics(args: &[String]) -> Result<()> {
             "hybrid_priors" => {
                 let dense = dense_retrieve(&q_emb, &corpus, 0.0, 50, false);
                 let lex = bm25.search(&q.query, 50);
-                let fused = rrf(&[dense, lex], jcode::memory::MemoryManager::rrf_k(), 50);
+                let fused = prod_rrf(dense, lex, 50);
                 // Multiply fused RRF score by a gentle prior derived from
                 // confidence / strength / recency. Priors only re-order within
                 // the already-retrieved set; they never add/remove candidates.
@@ -2206,7 +2226,7 @@ fn cmd_metrics(args: &[String]) -> Result<()> {
             "hybrid_focused" => {
                 let dense = dense_retrieve(&q_emb_focused, &corpus, 0.0, 50, false);
                 let lex = bm25.search(&focused, 50);
-                rrf(&[dense, lex], jcode::memory::MemoryManager::rrf_k(), EMBEDDING_MAX_HITS)
+                prod_rrf(dense, lex, EMBEDDING_MAX_HITS)
                     .into_iter()
                     .map(|(id, _)| id)
                     .collect()
@@ -2216,7 +2236,7 @@ fn cmd_metrics(args: &[String]) -> Result<()> {
                 // contributes its graph neighbors with a decayed score, fused in.
                 let dense = dense_retrieve(&q_emb, &corpus, 0.0, 50, false);
                 let lex = bm25.search(&q.query, 50);
-                let base = rrf(&[dense, lex], jcode::memory::MemoryManager::rrf_k(), 50);
+                let base = prod_rrf(dense, lex, 50);
                 let mut scored: HashMap<String, f32> = base.iter().cloned().collect();
                 // Expansion: add neighbors of the top base hits with 0.5 decay.
                 for (id, score) in base.iter().take(10) {
@@ -2253,7 +2273,7 @@ fn cmd_metrics(args: &[String]) -> Result<()> {
                     .expect("--embedder required for bge_hybrid");
                 let dense = alt_dense_rank(qe, &alt_corpus_emb, 50);
                 let lex = bm25.search(&q.query, 50);
-                rrf(&[dense, lex], jcode::memory::MemoryManager::rrf_k(), EMBEDDING_MAX_HITS)
+                prod_rrf(dense, lex, EMBEDDING_MAX_HITS)
                     .into_iter()
                     .map(|(id, _)| id)
                     .collect()
@@ -2276,7 +2296,7 @@ fn cmd_metrics(args: &[String]) -> Result<()> {
                     .expect("openai_hybrid requires the OpenAI backend");
                 let dense = alt_dense_rank(qe, &openai_corpus_emb, 50);
                 let lex = bm25.search(&q.query, 50);
-                rrf(&[dense, lex], jcode::memory::MemoryManager::rrf_k(), EMBEDDING_MAX_HITS)
+                prod_rrf(dense, lex, EMBEDDING_MAX_HITS)
                     .into_iter()
                     .map(|(id, _)| id)
                     .collect()
@@ -2688,7 +2708,7 @@ fn cmd_gate(args: &[String]) -> Result<()> {
                 let query = format_context_for_relevance(window);
                 let dense = dense_retrieve(emb, corpus, 0.0, pool_k, false);
                 let lex = bm25.search(&query, pool_k);
-                let pool = rrf(&[dense, lex], jcode::memory::MemoryManager::rrf_k(), pool_k);
+                let pool = prod_rrf(dense, lex, pool_k);
                 let ids: std::collections::HashSet<String> =
                     pool.into_iter().map(|(id, _)| id).collect();
                 pool_total += 1;
@@ -2932,5 +2952,66 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod rrf_weight_tests {
+    use super::*;
+
+    fn ranked(ids: &[&str]) -> Vec<(String, f32)> {
+        ids.iter()
+            .map(|id| (id.to_string(), 0.0))
+            .collect()
+    }
+
+    #[test]
+    fn bench_rrf_is_byte_identical_to_prod_fusion_arithmetic() {
+        // A7R-3 gate: pinned pool, hand-computed prod scores. The dense half
+        // carries w_dense, ranks start at 0: score = w / (k + rank + 1).
+        let k = 60.0f32;
+        let w = 3.0f32;
+        let dense = ranked(&["a", "b"]);
+        let lex = ranked(&["b", "c"]);
+        let out = rrf(&[dense, lex], k, w, 10);
+        // a: 3/61. b: 3/62 + 1/61. c: 1/62. Order: b > a > c.
+        let ea: f32 = w / 61.0;
+        let eb: f32 = w / 62.0 + 1.0 / 61.0;
+        let ec: f32 = 1.0 / 62.0;
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].0, "b");
+        assert!(out[0].1.to_bits() == eb.to_bits(), "b: {} != {eb}", out[0].1);
+        assert_eq!(out[1].0, "a");
+        assert!(out[1].1.to_bits() == ea.to_bits(), "a: {} != {ea}", out[1].1);
+        assert_eq!(out[2].0, "c");
+        assert!(out[2].1.to_bits() == ec.to_bits(), "c: {} != {ec}", out[2].1);
+    }
+
+    #[test]
+    fn bench_rrf_weight_flips_dense_vs_lexical_order() {
+        // Discrimination proof: with the old 1.0/1.0 shape the lexical-only
+        // id wins on the id tiebreak; with the prod weight dense wins
+        // outright. If this fails, the weight is not applied.
+        let k = 60.0f32;
+        let dense = ranked(&["z"]);
+        let lex = ranked(&["a"]);
+        let unweighted = rrf(&[dense.clone(), lex.clone()], k, 1.0, 10);
+        assert_eq!(unweighted[0].0, "a", "1.0/1.0 must tiebreak to a: {unweighted:?}");
+        let weighted = rrf(&[dense, lex], k, 3.0, 10);
+        assert_eq!(weighted[0].0, "z", "w=3.0 must rank dense first: {weighted:?}");
+        assert!(weighted[0].1.to_bits() == (3.0f32 / 61.0).to_bits());
+    }
+
+    #[test]
+    fn prod_rrf_uses_live_prod_weights() {
+        // The scaffold entry point must fuse with the same k and dense weight
+        // the shipped runtime reads: recompute by hand from the live getters.
+        let k = jcode::memory::MemoryManager::rrf_k();
+        let w = jcode::memory::MemoryManager::rrf_dense_weight();
+        let out = prod_rrf(ranked(&["z"]), ranked(&["a"]), 10);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].0, "z", "prod weights must rank dense first: {out:?}");
+        assert!(out[0].1.to_bits() == (w / (k + 1.0)).to_bits());
+        assert!(out[1].1.to_bits() == (1.0 / (k + 1.0)).to_bits());
     }
 }
