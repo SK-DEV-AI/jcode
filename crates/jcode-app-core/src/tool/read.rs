@@ -21,6 +21,7 @@ impl ReadTool {
 
 #[derive(Deserialize)]
 struct ReadInput {
+    #[serde(alias = "path")]
     file_path: String,
     #[serde(default)]
     start_line: Option<usize>,

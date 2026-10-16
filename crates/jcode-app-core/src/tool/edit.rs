@@ -22,6 +22,7 @@ impl EditTool {
 struct EditInput {
     #[serde(default)]
     intent: Option<String>,
+    #[serde(alias = "path")]
     file_path: String,
     #[serde(default)]
     edits: Option<Vec<EditOperation>>,
@@ -472,6 +473,17 @@ fn generate_diff_summary(old: &str, new: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_alias_deserializes_as_file_path() {
+        let params: EditInput = serde_json::from_value(serde_json::json!({
+            "path": "a.txt",
+            "old_string": "x",
+            "new_string": "y"
+        }))
+        .expect("path alias must deserialize");
+        assert_eq!(params.file_path, "a.txt");
+    }
 
     #[test]
     fn test_generate_diff_single_line_change() {

@@ -15,6 +15,17 @@ fn make_ctx(working_dir: std::path::PathBuf) -> ToolContext {
 }
 
 #[test]
+fn path_alias_deserializes_as_file_path() {
+    // Schema-misalignment guard (2026-10-16): models guess `path` from
+    // pretraining priors; the alias keeps the call working either way.
+    let params: ReadInput = serde_json::from_value(json!({
+        "path": "src/lib.rs"
+    }))
+    .expect("path alias must deserialize");
+    assert_eq!(params.file_path, "src/lib.rs");
+}
+
+#[test]
 fn normalize_read_range_supports_start_and_end_lines() {
     let params: ReadInput = serde_json::from_value(json!({
         "file_path": "src/lib.rs",
