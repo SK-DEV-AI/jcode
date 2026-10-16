@@ -336,6 +336,77 @@ fn restore_sync_preserves_true_injection_ages() {
 }
 
 #[test]
+fn overlapping_subset_of_larger_last_set_is_suppressed() {
+    // N-P1-4/A7-12 regression: last injected {a,b,c,d,e,f}, new payload
+    // {a,b,c,d}. Injected marks backdated past the TTL (all-known passes
+    // over), reworded prompt (signature gate passes over), LAST set seconds
+    // old (inside the 180s window) — only the set suppressor decides.
+    // New-baseline: 4/4 = 1.0, suppresses. Old max-len: 4/6 = 0.667,
+    // re-injects. Strict separation, no at-threshold flake either side.
+    let _guard = PENDING_MEMORY_TEST_LOCK
+        .lock()
+        .expect("pending memory test lock poisoned");
+    clear_all_pending_memory();
+
+    let sid = "test-session-subset";
+    let ids = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    set_pending_memory_with_ids(
+        sid,
+        "six rows".to_string(),
+        6,
+        ids(&["a", "b", "c", "d", "e", "f"]),
+    );
+    assert!(take_pending_memory(sid).is_some());
+    // Keep the LAST set inside its 180s repeat window (no stamp backdate:
+    // seconds old) but push the injected MARKS past the 45-min TTL, so the
+    // all-known check passes over while the set suppressor still decides.
+    // Distinct prompt text defeats the 90s signature suppressor.
+    for id in ["a", "b", "c", "d", "e", "f"] {
+        backdate_injected_memory_for_test(sid, id, Duration::from_secs(46 * 60));
+    }
+    set_pending_memory_with_ids(
+        sid,
+        "four of the same six, reworded".to_string(),
+        4,
+        ids(&["a", "b", "c", "d"]),
+    );
+    assert!(
+        take_pending_memory(sid).is_none(),
+        "new payload fully covered by the last set must suppress"
+    );
+
+    clear_all_pending_memory();
+}
+
+#[test]
+fn growing_superset_still_injects_new_rows() {
+    // Companion pin: a growing set (new rows the model has never seen) must
+    // NOT suppress — this separates the new-baseline from min-len, which
+    // would score 2/2 = 1.0 here and hide c/d/e for up to 180s.
+    let _guard = PENDING_MEMORY_TEST_LOCK
+        .lock()
+        .expect("pending memory test lock poisoned");
+    clear_all_pending_memory();
+
+    let sid = "test-session-superset";
+    let ids = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    set_pending_memory_with_ids(sid, "two rows".to_string(), 2, ids(&["a", "b"]));
+    assert!(take_pending_memory(sid).is_some());
+    set_pending_memory_with_ids(
+        sid,
+        "five rows, three new".to_string(),
+        5,
+        ids(&["a", "b", "c", "d", "e"]),
+    );
+    assert!(
+        take_pending_memory(sid).is_some(),
+        "superset with genuinely-new rows must inject (2/5 < 0.8)"
+    );
+
+    clear_all_pending_memory();
+}
+
+#[test]
 fn mark_memories_known_blocks_reinjection_like_injection() {
     let _guard = PENDING_MEMORY_TEST_LOCK
         .lock()

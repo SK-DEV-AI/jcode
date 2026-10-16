@@ -110,14 +110,20 @@ fn memory_set(ids: &[String]) -> HashSet<String> {
     ids.iter().cloned().collect()
 }
 
+/// N-P1-4/A7-12: overlap as a fraction of the NEW (`right`) set — "how much
+/// of what I am about to (re-)publish is already covered". Both call sites
+/// pass (old, new) in this order, so one baseline serves both: the take-time
+/// suppressor (`:294`) fires on mostly-known new payloads, and the store-time
+/// queue guard (`:478`) replaces (rather than discards) a queued payload when
+/// the new publication is a real superset. A min-len baseline would additionally
+/// suppress growing sets and hide genuinely-new rows for up to 180s.
 fn memory_overlap_ratio(left: &HashSet<String>, right: &HashSet<String>) -> f32 {
     if left.is_empty() || right.is_empty() {
         return 0.0;
     }
 
     let intersection = left.intersection(right).count() as f32;
-    let baseline = left.len().max(right.len()) as f32;
-    intersection / baseline
+    intersection / right.len() as f32
 }
 
 /// Read the actual graph file, not the mtime cache, and never migrate/write or
@@ -291,7 +297,23 @@ fn take_pending_memory_inner(
         if let Ok(mut last_guard) = LAST_INJECTED_MEMORY_SET.lock() {
             let set_map = last_guard.get_or_insert_with(HashMap::new);
             if let Some((last_set, last_at)) = set_map.get(session_id) {
-                let overlap = memory_overlap_ratio(last_set, &pending_set);
+                // N-P1-4/A7-12: the set suppressor only fires while the last
+                // set is still inside its OWN repeat window (180s — the same
+                // bound as the suppression itself). A last set stamped before
+                // that window is OBLIVION: whatever it contained has long
+                // scrolled past, so it cannot make the new payload redundant.
+                // Without this, a backdated/expired last set still counts
+                // toward the overlap and near-repeat payloads suppress
+                // forever. (The 45-min injected-TTL governs per-id knowledge
+                // via the all-known check above, not this set stamp.)
+                let live_last: HashSet<String> = if last_at.elapsed().as_secs()
+                    < MEMORY_SET_REPEAT_SUPPRESSION_SECS
+                {
+                    last_set.clone()
+                } else {
+                    HashSet::new()
+                };
+                let overlap = memory_overlap_ratio(&live_last, &pending_set);
                 if overlap >= MEMORY_SET_OVERLAP_SUPPRESSION_RATIO
                     && last_at.elapsed().as_secs() < MEMORY_SET_REPEAT_SUPPRESSION_SECS
                 {
