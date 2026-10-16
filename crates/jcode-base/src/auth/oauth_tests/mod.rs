@@ -96,5 +96,6 @@ async fn mock_token_server(
 // ========================
 
 mod basic;
+mod claude_refresh_guard;
 mod flow;
 mod openai_refresh_deadline;

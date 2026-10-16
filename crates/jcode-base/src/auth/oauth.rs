@@ -1149,6 +1149,15 @@ pub async fn refresh_claude_tokens_for_account(
     refresh_token: &str,
     label: &str,
 ) -> Result<OAuthTokens> {
+    // A7-16: mirror the OpenAI pre-check — a token the provider already
+    // rejected as unrecoverable cannot start working again. Fail fast so sweep
+    // callers fall through to their fallback instead of paying a doomed
+    // round-trip per sweep.
+    crate::auth::refresh_state::ensure_refresh_allowed(
+        "claude",
+        refresh_token,
+        "Run `jcode login --provider claude` to mint a fresh token.",
+    )?;
     let observed_refresh = refresh_token.to_string();
     let label = label.to_string();
     let result = crate::auth::refresh_coordinator::single_flight(
