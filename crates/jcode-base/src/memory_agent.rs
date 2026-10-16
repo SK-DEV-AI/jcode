@@ -372,12 +372,30 @@ pub fn trigger_final_extraction(transcript: String, session_id: String) {
     trigger_final_extraction_with_dir(transcript, session_id, None);
 }
 
+/// A7-7: eligibility gate for final extraction. The old 200-char floor
+/// silently dropped exactly the short crash transcripts A6-2 was built to
+/// save (crashed-before-first-write stub, one user line + partial assistant
+/// line). Crash callers (`client_disconnect_cleanup` Crashed,
+/// `comm_session`, `debug_session_admin`, TUI save) arrive with no
+/// caller-side floor, so this gate is their only chance. Keep only the
+/// empty/whitespace guard (extraction on nothing is pure spend); every
+/// non-empty transcript proceeds. Spend stays bounded: `run_final_extraction`
+/// still no-ops without a judge, and drops are now logged (L7-2: the old
+/// floor dropped silently, disagreeing with the hook gate unobservably).
+pub fn transcript_eligible_for_extraction(transcript: &str) -> bool {
+    !transcript.trim().is_empty()
+}
+
 pub fn trigger_final_extraction_with_dir(
     transcript: String,
     session_id: String,
     working_dir: Option<String>,
 ) {
-    if transcript.len() < 200 {
+    if !transcript_eligible_for_extraction(&transcript) {
+        crate::logging::info(&format!(
+            "Final extraction skipped (empty transcript): {}",
+            session_id
+        ));
         return;
     }
 

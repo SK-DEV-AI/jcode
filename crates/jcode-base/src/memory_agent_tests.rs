@@ -1,6 +1,45 @@
 use super::*;
 use crate::memory::{MemoryCategory, MemoryEntry};
 
+/// A7-7 (L7-2): the old 200-char floor in `trigger_final_extraction_with_dir`
+/// silently dropped exactly the short crash transcripts A6-2 was built to
+/// save. A crashed-before-first-write stub / one-user-line + partial
+/// assistant line (the A6-2 target shape, well under 200 chars) must stay
+/// eligible; only empty/whitespace transcripts are dropped (and now logged).
+/// FAILS without the fix: the sub-200 crash transcript is ineligible.
+/// $0: pure predicate, no env, no I/O, no locks.
+#[test]
+fn a77_short_crash_transcript_survives_extraction_floor() {
+    // A6-2 target shape: one user line + partial assistant line, mid-turn
+    // crash. Deliberately well under the old 200-char floor.
+    let crash_transcript = "**User:**\ndeploy the fix\n**Assistant:**\nOn it, chec";
+    assert!(
+        crash_transcript.len() < 200,
+        "fixture must sit under the old 200-char floor, got {}",
+        crash_transcript.len()
+    );
+    assert!(
+        transcript_eligible_for_extraction(crash_transcript),
+        "sub-200-char crash transcript must survive the extraction floor"
+    );
+    // A realistic builder-produced short transcript survives too.
+    let built = build_transcript_for_extraction(&[
+        crate::message::Message::user("deploy the fix"),
+        crate::message::Message::assistant_text("On it, chec"),
+    ]);
+    assert!(built.len() < 200, "built fixture must stay short");
+    assert!(
+        transcript_eligible_for_extraction(&built),
+        "builder-produced short crash transcript must survive"
+    );
+    // Long transcripts stay eligible (no behavior change there).
+    let long = format!("**User:**\n{}\n", "x".repeat(500));
+    assert!(transcript_eligible_for_extraction(&long));
+    // Empty / whitespace-only transcripts are still dropped (pure spend).
+    assert!(!transcript_eligible_for_extraction(""));
+    assert!(!transcript_eligible_for_extraction("   \n\t  "));
+}
+
 #[test]
 fn extraction_transcript_omits_internal_system_reminders() {
     let messages = vec![
