@@ -6757,3 +6757,279 @@ fn a68_resolve_tool_action_clears_contradiction_and_lifts_l0() {
     });
 }
 
+
+/// S0 shape-router cue pin (research-judgealt section 3): the multihop cue
+/// scan fires on all 8 bridge-drop miss queries (identity/comparison/
+/// two-entity shape) and stays silent on all 18 single-fact N1 queries.
+/// M-003 "cage code" is linguistically single-fact (no bridge identity in
+/// the query text) and stays silent BY DESIGN — the pure-fn pin, no embed,
+/// no config. FAILS without `shape_route_has_multihop_cues`.
+#[test]
+fn s0_shape_cues_fire_on_bridge_misses_silent_on_single_fact() {
+    // All 8 bridge-drop misses (judge-quality-bridge section 2).
+    let multihop = [
+        "Who keeps the backup for the migration captain's status pages?",
+        "The welding workshop and the pottery workshop each have a date; on what date does the earlier workshop meet?",
+        "What is the staging passcode for the floor where the audit captain starts the sweep?",
+        "What visitor locker code did the newcomer's buddy arrange?",
+        "Who keeps the spare bulb for the Meridian screening captain's projector?",
+        "What token-box number serves the Lantern Row patrol's first round?",
+        "What locker number serves the darkroom's current chemistry block?",
+        "What padlock number did the rookie's mentor set on the tool shed?",
+        // Remaining multihop F2/E1 (non-miss, still multihop-shaped).
+        "The glasshouse club runs a moth-orchid day and a tree-fern day; which date falls later in April?",
+        "The compost plot and the rooftop apiary each charge a keeper fee; which fee is higher?",
+        "Who keeps a seed-rota slot and also stewards a March plot?",
+        "Who sits on the Rust review board and also buddies a December hire?",
+    ];
+    for q in multihop {
+        assert!(
+            MemoryManager::shape_route_has_multihop_cues(q),
+            "multihop-shaped query must fire cues: {q}"
+        );
+    }
+    // All 18 single-fact N1 queries (frozen pool text).
+    let single = [
+        "what firmware version is on the home router and how do I update it",
+        "how often should I feed my sourdough starter if it lives on the counter",
+        "what tyre pressure should I run on my road bike for wet roads",
+        "how often do I water my monstera in winter",
+        "how long does passport renewal take and can I expedite it",
+        "which grinder setting should I use for pour-over coffee",
+        "does the library have an amnesty week for overdue books",
+        "can I freeze my gym membership while I recover from an injury",
+        "what size cabin bag can I bring on the flight",
+        "what is the monthly page quota on the office copier",
+        "where do I get the certificate proving my dog's immunizations are current",
+        "at what mileage is the car's next oil service due",
+        "when is my root canal appointment at the dentist",
+        "is my repeat prescription ready for pickup at the pharmacy",
+        "what time window did the landlord give for the plumber visit",
+        "who is authorized to pick up my child from school",
+        "when will my replacement bank card arrive",
+        "when will my suit alteration be ready at the tailor",
+    ];
+    for q in single {
+        assert!(
+            !MemoryManager::shape_route_has_multihop_cues(q),
+            "single-fact query must stay silent: {q}"
+        );
+    }
+    // Word boundaries: "captaincy" / "eachother" must not fire.
+    assert!(!MemoryManager::shape_route_has_multihop_cues(
+        "notes on the captaincy and eachother"
+    ));
+}
+
+/// S0 shape-router drive (multihop arm): with the router ON, a
+/// multihop-cued query serves det full-cover WITHOUT consulting the
+/// judge — the bogus provider would force the judge Err arm, so a flat
+/// fallback counter proves the judge never fired, while the multihop +
+/// deterministic counters prove the shape rule decided. Follows the
+/// `d2_drive_recall_counted_full` drive shape (test-env then D2-router
+/// lock order, sandboxed model seed — the shape arm never embeds, but
+/// the D2 fallthrough below it does).
+#[test]
+fn s0_multihop_cues_serve_det_without_judge() {
+    let _env_guard = crate::storage::lock_test_env();
+    let _router_guard = D2_ROUTER_TEST_LOCK
+        .lock()
+        .expect("d2 router test lock poisoned");
+    crate::config::Config::invalidate_cache();
+    let env = [
+        ("JCODE_MEMORY_JEV_PROVIDER", "bogus-provider-s0"),
+        ("JCODE_MEMORY_JUDGE_ROUTER", "on"),
+    ];
+    let saved: Vec<(&str, Option<String>)> = env
+        .iter()
+        .map(|(k, _)| (*k, std::env::var(k).ok()))
+        .collect();
+    // SAFETY: serialized by D2_ROUTER_TEST_LOCK; restored below.
+    for (k, v) in &env {
+        unsafe { std::env::set_var(k, v) };
+    }
+    let multi_before = MemoryManager::shape_router_multihop();
+    let allowed_before = MemoryManager::shape_router_judge_allowed();
+    let routed_before = MemoryManager::judge_router_routed();
+    let fallback_before = MemoryManager::keyword_fallback_served();
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time went backwards")
+        .as_nanos();
+    let temp_home = std::env::temp_dir().join(format!("jcode-test-s0-multi-{unique}"));
+    std::fs::create_dir_all(&temp_home).expect("create s0 temp home");
+    let old_home = std::env::var("JCODE_HOME").ok();
+    // SAFETY: serialized by the test-env + D2-router hold above.
+    unsafe { crate::env::set_var("JCODE_HOME", &temp_home) };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        d2_seed_sandbox_model(&temp_home);
+        let manager = MemoryManager::new().with_project_dir("/s0-multihop");
+        manager
+            .remember_project(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "raul runs the payments migration as cutover captain",
+            ))
+            .expect("seed bridge row");
+        manager
+            .remember_project(MemoryEntry::new(
+                MemoryCategory::Fact,
+                "sofia keeps backups for the status pages",
+            ))
+            .expect("seed answer row");
+        let messages = vec![Message::user(
+            "Who keeps the backup for the migration captain's status pages?",
+        )];
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime")
+            .block_on(manager.get_relevant_parallel_enabled("s0-multi-session", &messages, None))
+            .expect("recall never errors")
+            .selected_entries
+    }));
+    let served = result.expect("s0 multihop test body panicked");
+    let multi_after = MemoryManager::shape_router_multihop();
+    let allowed_after = MemoryManager::shape_router_judge_allowed();
+    let routed_after = MemoryManager::judge_router_routed();
+    let fallback_after = MemoryManager::keyword_fallback_served();
+    // SAFETY: same serialization guard as the set above.
+    unsafe {
+        match old_home {
+            Some(value) => crate::env::set_var("JCODE_HOME", value),
+            None => crate::env::remove_var("JCODE_HOME"),
+        }
+        for (k, old) in saved {
+            match old {
+                Some(value) => std::env::set_var(k, value),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&temp_home);
+    crate::config::Config::invalidate_cache();
+    assert!(
+        served.iter().any(|e| e.content.contains("captain")),
+        "multihop arm must serve the bridge row: {:?}",
+        served.iter().map(|e| e.id.as_str()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        multi_after,
+        multi_before + 1,
+        "multihop-cued query must count exactly one shape-router multihop decision"
+    );
+    assert_eq!(
+        allowed_after, allowed_before,
+        "multihop arm must never touch the judge-allowed counter"
+    );
+    assert_eq!(
+        routed_after, routed_before,
+        "multihop arm must never route to the judge"
+    );
+    assert_eq!(
+        fallback_after, fallback_before,
+        "no judge call means no fallback on the multihop arm"
+    );
+}
+
+/// S0 shape-router drive (allowed arm, no-harm): with the router ON, a
+/// single-fact low-separation query flags judge-allowed but — no live
+/// judge route exists — serves det output identical to the router-OFF
+/// keyword fallback over the same narrowed pool. The bogus provider
+/// forces the judge Err arm on the OFF leg; the ON leg must serve the
+/// same rows (allowed-arm rows match det exactly while no judge exists).
+#[test]
+fn s0_allowed_arm_matches_det_output_exactly() {
+    let seed = [
+        "quokka ledger reconcile alpha",
+        "quokka ledger reconcile beta",
+    ];
+    // Router-OFF leg: classic judge-then-fallback arm.
+    let off_served = d2_drive_recall(
+        "/s0-allowed-off",
+        "s0-allowed-off-session",
+        "quokka ledger reconcile",
+        &seed,
+        &[
+            ("JCODE_MEMORY_JEV_PROVIDER", "bogus-provider-s0"),
+            ("JCODE_MEMORY_JUDGE_ROUTER", "off"),
+        ],
+    );
+    let mut off_ids: Vec<&str> = off_served.iter().map(|e| e.id.as_str()).collect();
+    off_ids.sort_unstable();
+    // Router-ON leg: allowed arm (no cues, low margin) flags + serves det.
+    let _env_guard = crate::storage::lock_test_env();
+    let _router_guard = D2_ROUTER_TEST_LOCK
+        .lock()
+        .expect("d2 router test lock poisoned");
+    crate::config::Config::invalidate_cache();
+    let env = [
+        ("JCODE_MEMORY_JEV_PROVIDER", "bogus-provider-s0"),
+        ("JCODE_MEMORY_JUDGE_ROUTER", "on"),
+    ];
+    let saved: Vec<(&str, Option<String>)> = env
+        .iter()
+        .map(|(k, _)| (*k, std::env::var(k).ok()))
+        .collect();
+    // SAFETY: serialized by D2_ROUTER_TEST_LOCK; restored below.
+    for (k, v) in &env {
+        unsafe { std::env::set_var(k, v) };
+    }
+    let allowed_before = MemoryManager::shape_router_judge_allowed();
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time went backwards")
+        .as_nanos();
+    let temp_home = std::env::temp_dir().join(format!("jcode-test-s0-allow-{unique}"));
+    std::fs::create_dir_all(&temp_home).expect("create s0 temp home");
+    let old_home = std::env::var("JCODE_HOME").ok();
+    // SAFETY: serialized by the test-env + D2-router hold above.
+    unsafe { crate::env::set_var("JCODE_HOME", &temp_home) };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        d2_seed_sandbox_model(&temp_home);
+        let manager = MemoryManager::new().with_project_dir("/s0-allowed-on");
+        for content in seed {
+            manager
+                .remember_project(MemoryEntry::new(MemoryCategory::Fact, content))
+                .expect("seed project memory");
+        }
+        let messages = vec![Message::user("quokka ledger reconcile")];
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime")
+            .block_on(manager.get_relevant_parallel_enabled("s0-allow-session", &messages, None))
+            .expect("recall never errors")
+            .selected_entries
+    }));
+    let on_served = result.expect("s0 allowed test body panicked");
+    let allowed_after = MemoryManager::shape_router_judge_allowed();
+    // SAFETY: same serialization guard as the set above.
+    unsafe {
+        match old_home {
+            Some(value) => crate::env::set_var("JCODE_HOME", value),
+            None => crate::env::remove_var("JCODE_HOME"),
+        }
+        for (k, old) in saved {
+            match old {
+                Some(value) => std::env::set_var(k, value),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&temp_home);
+    crate::config::Config::invalidate_cache();
+    let mut on_contents: Vec<&str> = on_served.iter().map(|e| e.content.as_str()).collect();
+    on_contents.sort_unstable();
+    let mut off_contents: Vec<&str> = off_served.iter().map(|e| e.content.as_str()).collect();
+    off_contents.sort_unstable();
+    assert_eq!(
+        allowed_after,
+        allowed_before + 1,
+        "single-fact low-margin query must count exactly one judge-allowed decision"
+    );
+    assert_eq!(
+        on_contents, off_contents,
+        "allowed-arm rows must match det output exactly while no judge route exists"
+    );
+    let _ = off_ids;
+}

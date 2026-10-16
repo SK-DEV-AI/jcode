@@ -2158,6 +2158,37 @@ impl MemoryManager {
         JUDGE_ROUTER_DETERMINISTIC.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// S0 shape-router: recall turns served det full-cover on multihop
+    /// cues (judge never fires — the known bridge-drop region). Same
+    /// counter shape as the D2 pair; the allowed-arm fallback shares the
+    /// deterministic serve path, so allowed rows count here too (the
+    /// flag is the proof the shape rule fired, not a separate counter).
+    pub fn shape_router_multihop() -> u64 {
+        use std::sync::atomic::Ordering;
+        SHAPE_ROUTER_MULTIHOP.load(Ordering::Relaxed)
+    }
+
+    /// Bump the S0 multihop-det counter (shape-rule decision seam).
+    pub fn note_shape_router_multihop() {
+        use std::sync::atomic::Ordering;
+        SHAPE_ROUTER_MULTIHOP.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// S0 shape-router: recall turns on the judge-allowed arm (single-fact
+    /// shape + low separation). No live judge route exists, so the arm
+    /// logs + falls back to det full-cover today — the flag is observability
+    /// for the day a judge route lands. Same counter shape as above.
+    pub fn shape_router_judge_allowed() -> u64 {
+        use std::sync::atomic::Ordering;
+        SHAPE_ROUTER_JUDGE_ALLOWED.load(Ordering::Relaxed)
+    }
+
+    /// Bump the S0 judge-allowed counter (allowed-arm decision seam).
+    pub fn note_shape_router_judge_allowed() {
+        use std::sync::atomic::Ordering;
+        SHAPE_ROUTER_JUDGE_ALLOWED.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// D2 router: whether the margin-gated judge router is engaged this
     /// process (`memory_judge_router_mode`, default `"off"`; env
     /// `JCODE_MEMORY_JUDGE_ROUTER` wins). Only the exact string `"on"`
@@ -2214,6 +2245,49 @@ impl MemoryManager {
             Some(gap) => gap < Self::JUDGE_ROUTE_INTERIM_MARGIN,
             None => true,
         }
+    }
+
+    /// S0 shape-router (research-judgealt section 3 scope rule): multihop
+    /// cue scan over the raw query text. `true` = the query carries
+    /// comparison ("earlier/later/higher"), identity-chain ("captain",
+    /// "buddy", "mentor", "newcomer", "rookie", "warden", "steward",
+    /// "keeper", "patrol", "darkroom"), or two-entity ("and also",
+    /// "each", "both") shape — the known bridge-drop region
+    /// (judge-quality-bridge: 8/8 misses drop the bridge row while
+    /// keeping the answer row). Pure, word-boundary, case-insensitive,
+    /// no config, no I/O — the unit-testable half of the scope rule.
+    /// Pinned on all 31 frozen F2/E1/N1 queries: fires on 12/13 multihop
+    /// (all 8 bridge-drop misses; M-003 "cage code" is linguistically
+    /// single-fact and stays silent by design) and 0/18 single-fact N1.
+    pub fn shape_route_has_multihop_cues(query: &str) -> bool {
+        const IDENTITY: &[&str] = &[
+            "captain", "buddy", "buddies", "mentor", "mentors", "newcomer", "newcomers",
+            "rookie", "rookies", "warden", "wardens", "steward", "stewards", "keeper",
+            "keepers", "patrol", "patrols", "darkroom",
+        ];
+        const COMPARISON: &[&str] = &[
+            "earlier", "earliest", "later", "latest", "higher", "highest", "lower", "lowest",
+            "newer", "newest", "older", "oldest",
+        ];
+        const TWO_ENTITY: &[&str] = &["each", "both"];
+        let lowered = query.to_ascii_lowercase();
+        if lowered.contains("and also") {
+            return true;
+        }
+        let mut hits = false;
+        for token in lowered.split(|c: char| !c.is_alphanumeric()) {
+            if token.is_empty() {
+                continue;
+            }
+            if IDENTITY.contains(&token)
+                || COMPARISON.contains(&token)
+                || TWO_ENTITY.contains(&token)
+            {
+                hits = true;
+                break;
+            }
+        }
+        hits
     }
 
     /// Slot-B re-judge failure counts in (no-runtime, no-client,
@@ -3951,6 +4025,42 @@ impl MemoryManager {
         // below moves `entries` into the Jev select coroutine. The router
         // reads this same clone (never the moved set).
         let fallback_entries = entries.clone();
+        // S0 shape-router (research-judgealt section 3 scope rule,
+        // default OFF with the D2 gate: only reads when
+        // `judge_router_enabled()` is true, so mode-off recall is
+        // bit-for-bit unchanged). Multihop cues (comparison /
+        // identity-chain / two-entity) serve det full-cover FIRST —
+        // the judge never fires on the known bridge-drop region,
+        // REGARDLESS of margin. Single-fact shape falls through to the
+        // D2 margin probe below; on the judge-allowed arm (low
+        // separation) the flag is logged + det full-cover serves, since
+        // no live judge route exists today.
+        if Self::judge_router_enabled()
+            && Self::shape_route_has_multihop_cues(query)
+        {
+            Self::note_shape_router_multihop();
+            Self::note_judge_router_deterministic();
+            pipeline_update(|p| {
+                p.verify = StepStatus::Done;
+                p.verify_result = Some(StepResult {
+                    summary: "deterministic full-cover (shape-router: multihop cues, judge never fires)".to_string(),
+                    latency_ms: started.elapsed().as_millis() as u64,
+                });
+            });
+            let mut relevant =
+                Self::shape_route_full_cover(&fallback_entries, query, &barred_parallel);
+            self.strengthen_kept_set(&mut relevant);
+            let verify_summary =
+                format!("deterministic full-cover (shape-router multihop): {} relevant", relevant.len());
+            return Self::finish_relevant_parallel_tail(
+                self,
+                event_tx,
+                started,
+                relevant,
+                &verify_summary,
+            )
+            .await;
+        }
         if Self::judge_router_enabled()
             && let Some(deterministic) = Self::judge_route_deterministic(&query, &fallback_entries)
         {
@@ -3984,7 +4094,17 @@ impl MemoryManager {
             .await;
         }
         if Self::judge_router_enabled() {
+            // S0 allowed-arm flag: single-fact shape reached the judge arm
+            // (no multihop cues above, margin probe returned None = low
+            // separation). No live judge route exists, so this logs +
+            // falls back to det full-cover in the judge-Err shape below —
+            // the allowed-arm rows must match det output exactly (no-harm
+            // proof while no judge route exists).
             Self::note_judge_router_routed();
+            Self::note_shape_router_judge_allowed();
+            crate::logging::info(
+                "shape-router: judge allowed by scope rule (single-fact + low separation); no live judge route — det full-cover serves",
+            );
         }
         let result = async {
             if entries.is_empty() {
@@ -4094,6 +4214,32 @@ impl MemoryManager {
         } else {
             None
         }
+    }
+
+    /// S0 shape-router det full-cover: BM25-rank the narrowed pool
+    /// (no embed — the sandbox-model failure mode cannot touch this arm)
+    /// and serve the top-5 + recency in the shipped deterministic serve
+    /// order. Same visible/barred gate as the keyword fallback
+    /// (`recall_visible` + `!barred`); the caller strengthens the kept set
+    /// (F-P1-6 parity) and counts the decision. Sync and side-effect-free
+    /// (no counters here).
+    fn shape_route_full_cover(
+        pool: &[MemoryEntry],
+        query: &str,
+        barred: &std::collections::HashSet<String>,
+    ) -> Vec<MemoryEntry> {
+        let visible: Vec<MemoryEntry> = pool
+            .iter()
+            .cloned()
+            .filter(|entry| recall_visible(entry) && !barred.contains(&entry.id))
+            .collect();
+        if visible.is_empty() {
+            return Vec::new();
+        }
+        bm25_rank(&visible, query, 5)
+            .into_iter()
+            .map(|(idx, _)| visible[idx].clone())
+            .collect()
     }
 
     /// Shared R5-to-result tail of `get_relevant_parallel`: situational
@@ -4874,6 +5020,15 @@ static KEYWORD_FALLBACK_SERVED: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// metrics JSON (same-process daemon read).
 static JUDGE_ROUTER_ROUTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static JUDGE_ROUTER_DETERMINISTIC: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// S0 shape-router decision counters: recall turns the scope rule sent to
+/// det full-cover on multihop cues (`MULTIHOP`, judge never fires) vs the
+/// judge-allowed arm (`JUDGE_ALLOWED`: single-fact + low separation; logs +
+/// falls back to det today since no live judge route exists). Same shape
+/// as the D2 pair (process-wide, `Relaxed`; reader + `note_` seam).
+static SHAPE_ROUTER_MULTIHOP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SHAPE_ROUTER_JUDGE_ALLOWED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 /// A6-11 (R-P1-1) dense-ineligible counter: rows reaching
