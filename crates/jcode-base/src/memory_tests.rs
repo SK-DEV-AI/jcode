@@ -5048,7 +5048,7 @@ fn a75_global_env_keeps_profile_leg_project_scoped() {
         // Raw env-widened leg: Global pool holds no project rows.
         let raw = manager.get_profile_memories_scoped(10, MemoryScope::Global);
         assert!(
-            raw.as_deref().unwrap_or("").contains("a75 profile prefers tabs") == false,
+            !raw.as_deref().unwrap_or("").contains("a75 profile prefers tabs"),
             "raw Global profile leg must NOT serve project rows (documents the hazard the cap fixes), got {raw:?}"
         );
     });
