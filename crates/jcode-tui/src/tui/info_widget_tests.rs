@@ -2232,3 +2232,25 @@ fn narrow_overview_background_row_keeps_progress_visible() {
         "progress must fit at overview width:\n{out}"
     );
 }
+
+/// A7-15 widget arm (T7-3): `ToolUnlinked` must render with its own icon +
+/// pair text, not the invisible `·` fallback. FAILS pre-fix (no arm —
+/// both resolve paths render `·`).
+#[test]
+fn tool_unlinked_renders_pair_not_fallback_dot() {
+    use super::format_event_for_expanded;
+    let event = MemoryEvent {
+        kind: MemoryEventKind::ToolUnlinked {
+            from: "mem-alpha".to_string(),
+            to: "mem-beta".to_string(),
+        },
+        timestamp: Instant::now(),
+        detail: None,
+    };
+    let (icon, text, _) = format_event_for_expanded(&event, 80);
+    assert_ne!(icon, "·", "ToolUnlinked must not fall into the catch-all");
+    assert!(
+        text.contains("mem-alpha") && text.contains("mem-beta"),
+        "unlinked pair must render, got {text:?}"
+    );
+}

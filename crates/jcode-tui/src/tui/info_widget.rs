@@ -2235,6 +2235,15 @@ fn format_event_for_expanded(
             truncate_with_ellipsis(&format!("{} → {}", from, to), max_width),
             rgb(200, 180, 255),
         ),
+        // A7-15: resolve is the only memory tool action that had zero
+        // widget visibility (both paths fell into `_`). Renders the
+        // unlinked pair; the tool arm emits this ONLY on resolved=true
+        // (false path renders no event at all).
+        MemoryEventKind::ToolUnlinked { from, to } => (
+            "🔓",
+            truncate_with_ellipsis(&format!("{} ✕ {}", from, to), max_width),
+            rgb(150, 220, 150),
+        ),
         MemoryEventKind::ToolListed { count } => {
             ("📋", format!("{} memories", count), rgb(140, 140, 150))
         }
