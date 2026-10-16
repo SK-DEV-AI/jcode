@@ -190,13 +190,25 @@ pub fn batch_cosine_similarity(query: &[f32], candidates: &[&[f32]]) -> Vec<f32>
         ));
         return vec![0.0; candidates.len()];
     }
+    // A7-2: divide by norms (matches `cosine_similarity` above); the old raw
+    // dot product only held by producer contract (both sides unit vectors).
+    let norm_q: f32 = query.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm_q == 0.0 {
+        return vec![0.0; candidates.len()];
+    }
     candidates
         .iter()
         .map(|c| {
             if c.len() != dim {
                 0.0
             } else {
-                c.iter().zip(query.iter()).map(|(a, b)| a * b).sum()
+                let dot: f32 = c.iter().zip(query.iter()).map(|(a, b)| a * b).sum();
+                let norm_c: f32 = c.iter().map(|x| x * x).sum::<f32>().sqrt();
+                if norm_c == 0.0 {
+                    0.0
+                } else {
+                    dot / (norm_q * norm_c)
+                }
             }
         })
         .collect()
@@ -230,4 +242,22 @@ pub fn is_model_available() -> bool {
 
 pub const fn embedding_dim() -> usize {
     384
+}
+
+#[cfg(test)]
+mod stub_tests {
+    use super::*;
+
+    #[test]
+    fn stub_batch_matches_singleton_cosine_on_non_unit_vectors() {
+        // A7-2 regression (stub mirror): batch_ must divide by norms.
+        let query = vec![2.0, 0.0, 0.0];
+        let candidates = vec![vec![3.0, 0.0, 0.0], vec![0.0, 4.0, 0.0]];
+        let refs: Vec<&[f32]> = candidates.iter().map(|v| v.as_slice()).collect();
+        let batched = batch_cosine_similarity(&query, &refs);
+        assert_eq!(batched.len(), 2);
+        assert!((batched[0] - 1.0).abs() < 1e-5, "got {}", batched[0]);
+        assert!(batched[1].abs() < 1e-5, "got {}", batched[1]);
+        assert!((batched[0] - cosine_similarity(&query, &candidates[0])).abs() < 1e-5);
+    }
 }

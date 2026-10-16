@@ -390,13 +390,26 @@ pub fn batch_cosine_similarity(query: &[f32], candidates: &[&[f32]]) -> Vec<f32>
         return vec![0.0; candidates.len()];
     }
 
+    // A7-2: divide by norms (matches `cosine_similarity`); the old raw dot
+    // product only held by producer contract (both sides unit vectors).
+    let norm_q: f32 = query.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm_q == 0.0 {
+        return vec![0.0; candidates.len()];
+    }
+
     candidates
         .iter()
         .map(|c| {
             if c.len() != dim {
                 0.0
             } else {
-                c.iter().zip(query.iter()).map(|(a, b)| a * b).sum()
+                let dot: f32 = c.iter().zip(query.iter()).map(|(a, b)| a * b).sum();
+                let norm_c: f32 = c.iter().map(|x| x * x).sum::<f32>().sqrt();
+                if norm_c == 0.0 {
+                    0.0
+                } else {
+                    dot / (norm_q * norm_c)
+                }
             }
         })
         .collect()
@@ -491,18 +504,59 @@ mod tests {
     }
 
     #[test]
+    fn batch_matches_singleton_cosine_on_non_unit_vectors() {
+        // A7-2 regression: batch_ must divide by norms, not return raw dots.
+        // Non-unit inputs separate the two: raw dot([2,0],[3,0]) = 6.0,
+        // cosine = 1.0.
+        let query = vec![2.0, 0.0, 0.0];
+        let candidates = vec![
+            vec![3.0, 0.0, 0.0],
+            vec![0.0, 4.0, 0.0],
+            vec![-5.0, 0.0, 0.0],
+            vec![1.0, 1.0, 0.0],
+        ];
+        let refs: Vec<&[f32]> = candidates.iter().map(|v| v.as_slice()).collect();
+        let batched = batch_cosine_similarity(&query, &refs);
+        assert_eq!(batched.len(), candidates.len());
+        for (score, cand) in batched.iter().zip(candidates.iter()) {
+            let single = cosine_similarity(&query, cand);
+            assert!(
+                (score - single).abs() < 1e-5,
+                "batch {score} != singleton {single} for {cand:?}"
+            );
+        }
+        assert!((batched[0] - 1.0).abs() < 1e-5);
+        assert!(batched[1].abs() < 1e-5);
+        assert!((batched[2] - (-1.0)).abs() < 1e-5);
+        // Zero-norm query and candidate arms return 0, never NaN.
+        let zero = vec![0.0, 0.0, 0.0];
+        let zrefs: Vec<&[f32]> = candidates.iter().map(|v| v.as_slice()).collect();
+        assert!(batch_cosine_similarity(&zero, &zrefs).iter().all(|s| *s == 0.0));
+        let qrefs: [&[f32]; 1] = [&zero];
+        assert_eq!(batch_cosine_similarity(&query, &qrefs), vec![0.0]);
+    }
+
+    #[test]
     fn find_similar_returns_only_top_k_sorted_hits() {
+        // A7-2: distinct directions so cosine (not raw dot) orders the hits.
+        // cos(q, [0.9, f]) = 0.9 with f = sqrt(1 - 0.81).
+        let f = (1.0f32 - 0.9 * 0.9).sqrt();
+        let g = (1.0f32 - 0.8 * 0.8).sqrt();
         let query = vec![1.0, 0.0, 0.0];
         let candidates = vec![
-            vec![0.2, 0.0, 0.0],
-            vec![0.9, 0.0, 0.0],
-            vec![0.7, 0.0, 0.0],
-            vec![0.8, 0.0, 0.0],
+            vec![0.2, (1.0f32 - 0.2 * 0.2).sqrt(), 0.0],
+            vec![0.9, f, 0.0],
+            vec![0.0, 1.0, 0.0],
+            vec![0.8, g, 0.0],
         ];
 
         let hits = find_similar(&query, &candidates, 0.1, 2);
 
-        assert_eq!(hits, vec![(1, 0.9), (3, 0.8)]);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].0, 1);
+        assert!((hits[0].1 - 0.9).abs() < 1e-5);
+        assert_eq!(hits[1].0, 3);
+        assert!((hits[1].1 - 0.8).abs() < 1e-5);
     }
 
     fn related_beats_unrelated(model_dir: &Path) {
