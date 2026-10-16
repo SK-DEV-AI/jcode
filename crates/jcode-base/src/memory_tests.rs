@@ -1402,10 +1402,7 @@ fn stale_writer_detect_update_catches_paraphrase_shapes() {
             "cache backend redis legacy",
             "cache backend dragonfly, deprecated in favor of dragonfly prod",
         ),
-        (
-            "server port 3000 local",
-            "port 8080, not 3000",
-        ),
+        ("server port 3000 local", "port 8080, not 3000"),
     ];
     for (old, new) in pairs {
         assert!(
@@ -1763,7 +1760,9 @@ fn b_p1_1_backfill_counts_exact_and_idempotent() {
                 format!("b-p1-1 backfill row {i:03}"),
             ));
         }
-        manager.save_project_graph(&graph).expect("seed vector-less rows");
+        manager
+            .save_project_graph(&graph)
+            .expect("seed vector-less rows");
         let (generated, failed) = manager.backfill_embeddings().expect("backfill runs");
         assert_eq!(
             generated + failed,
@@ -3098,8 +3097,7 @@ fn prefilter_tail_hit_snapshot_rates_and_bounds() {
             MemoryManager::wilson_upper_95(after.tail_hits, after.rejudged),
             "snapshot upper must match the pure Wilson helper"
         );
-        let value =
-            serde_json::to_value(&after).expect("tail-hit snapshot serializes");
+        let value = serde_json::to_value(&after).expect("tail-hit snapshot serializes");
         assert!(value.get("tail_hit").is_some());
         assert!(value.get("tail_hit_upper_95").is_some());
         // Split lives per log line (tail + rejudge), not in the aggregate:
@@ -3113,9 +3111,8 @@ fn prefilter_tail_hit_snapshot_rates_and_bounds() {
             "memory-events-{}.jsonl",
             chrono::Local::now().format("%Y-%m-%d")
         ));
-        let body = std::fs::read_to_string(&sandbox_today).expect(
-            "sandboxed seam lines must land in the temp-home log file, not the real one",
-        );
+        let body = std::fs::read_to_string(&sandbox_today)
+            .expect("sandboxed seam lines must land in the temp-home log file, not the real one");
         assert!(
             body.contains("hash-hit") && body.contains("hash-clean"),
             "both seam lines must be in the sandbox log"
@@ -3193,7 +3190,11 @@ fn prefilter_post_stage_over_budget_pairs_coarse_failopen() {
         );
         assert_eq!(
             failopen_after - failopen_before,
-            arms_after.iter().zip(arms_before.iter()).map(|(a, b)| a - b).sum::<u64>(),
+            arms_after
+                .iter()
+                .zip(arms_before.iter())
+                .map(|(a, b)| a - b)
+                .sum::<u64>(),
             "failopen delta must equal sum(arms) delta on the post-stage path"
         );
         // The exercised take path also preserves the invariant: an
@@ -3310,9 +3311,7 @@ fn a_p1_6_project_strengthen_leaves_global_file_untouched() {
                 "a-p1-6 global bystander quokka",
             ))
             .expect("seed global memory");
-        let global_path = manager
-            .global_memory_path()
-            .expect("global path resolves");
+        let global_path = manager.global_memory_path().expect("global path resolves");
         let mtime_before = std::fs::metadata(&global_path)
             .expect("global file exists")
             .modified()
@@ -3329,10 +3328,7 @@ fn a_p1_6_project_strengthen_leaves_global_file_untouched() {
             global_path.with_file_name(name)
         };
         let _ = std::fs::remove_file(&global_lock);
-        assert!(
-            !global_lock.exists(),
-            "global lock witness starts absent"
-        );
+        assert!(!global_lock.exists(), "global lock witness starts absent");
         let mut kept = vec![
             manager
                 .load_project_graph()
@@ -3349,7 +3345,10 @@ fn a_p1_6_project_strengthen_leaves_global_file_untouched() {
             .get_memory(&id)
             .expect("project row survives")
             .clone();
-        assert_eq!(stored_project.recall_count, 1, "durable project count exact");
+        assert_eq!(
+            stored_project.recall_count, 1,
+            "durable project count exact"
+        );
         assert!(
             !global_lock.exists(),
             "project-only strengthen must take NO global hold \
@@ -3409,10 +3408,7 @@ fn a_p1_6_global_strengthen_bumps_global_only() {
         };
         let project_lock = lock_for(&project_path);
         let _ = std::fs::remove_file(&project_lock);
-        assert!(
-            !project_lock.exists(),
-            "project lock witness starts absent"
-        );
+        assert!(!project_lock.exists(), "project lock witness starts absent");
         let mut kept = vec![
             manager
                 .load_global_graph()
@@ -3483,7 +3479,11 @@ fn recall_count_untouched_on_keyword_fallback() {
                 .enable_all()
                 .build()
                 .expect("build test runtime")
-                .block_on(manager.get_relevant_parallel_enabled("r4-fallback-session", &messages, None))
+                .block_on(manager.get_relevant_parallel_enabled(
+                    "r4-fallback-session",
+                    &messages,
+                    None,
+                ))
                 .expect("fallback recall never errors")
                 .selected_entries;
             assert!(
@@ -4047,7 +4047,8 @@ fn graphlock_interleaved_saves_keep_both_rows() {
         // Writer A: load, add row A, save through the locked path (the load
         // itself is intentionally the unlocked stale-prone read).
         let mut snapshot_a = manager.load_project_graph().expect("load A");
-        let id_a = snapshot_a.add_memory(MemoryEntry::new(MemoryCategory::Fact, "row from writer A"));
+        let id_a =
+            snapshot_a.add_memory(MemoryEntry::new(MemoryCategory::Fact, "row from writer A"));
         manager.save_project_graph(&snapshot_a).expect("save A");
         // Writer B's row arrives through the locked update path (fresh
         // re-read under the hold), so A's committed row is preserved.
@@ -4113,8 +4114,7 @@ fn graphlock_concurrent_threads_no_row_loss() {
             for thread in 0..THREADS {
                 let project_dir = project_dir.clone();
                 scope.spawn(move || {
-                    let manager =
-                        MemoryManager::new().with_project_dir(&project_dir);
+                    let manager = MemoryManager::new().with_project_dir(&project_dir);
                     for row in 0..PER_THREAD {
                         let mut entry = MemoryEntry::new(
                             MemoryCategory::Fact,
@@ -4221,10 +4221,7 @@ fn hybrid_fuse_keeps_embedding_less_rows_via_bm25() {
         MemoryCategory::Fact,
         "embeddingless fusion probe quark plasma conduit",
     );
-    assert!(
-        target.embedding.is_none(),
-        "fixture must be embedding-less"
-    );
+    assert!(target.embedding.is_none(), "fixture must be embedding-less");
     let target_id = target.id.clone();
     let distractor = MemoryEntry::new(
         MemoryCategory::Fact,
@@ -4241,7 +4238,10 @@ fn hybrid_fuse_keeps_embedding_less_rows_via_bm25() {
     assert!(
         ranked.iter().any(|(e, _)| e.id == target_id),
         "embedding-less row survives fusion ranking: {:?}",
-        ranked.iter().map(|(e, s)| (e.id.as_str(), s)).collect::<Vec<_>>()
+        ranked
+            .iter()
+            .map(|(e, s)| (e.id.as_str(), s))
+            .collect::<Vec<_>>()
     );
 }
 
@@ -4468,20 +4468,27 @@ fn d2_router_off_by_default_judge_path_unchanged() {
 /// routed-to-judge counter proves the router sent the query judge-ward.
 #[test]
 fn d2_low_margin_pool_routes_to_judge_and_fallback_counted() {
-    let (served, routed_before, det_before, routed_after, det_after, fallback_before, fallback_after) =
-        d2_drive_recall_counted_full(
-            "/d2-low-margin",
-            "d2-low-margin-session",
-            "quokka ledger reconcile",
-            &[
-                "quokka ledger reconcile alpha",
-                "quokka ledger reconcile beta",
-            ],
-            &[
-                ("JCODE_MEMORY_JEV_PROVIDER", "bogus-provider-d2"),
-                ("JCODE_MEMORY_JUDGE_ROUTER", "on"),
-            ],
-        );
+    let (
+        served,
+        routed_before,
+        det_before,
+        routed_after,
+        det_after,
+        fallback_before,
+        fallback_after,
+    ) = d2_drive_recall_counted_full(
+        "/d2-low-margin",
+        "d2-low-margin-session",
+        "quokka ledger reconcile",
+        &[
+            "quokka ledger reconcile alpha",
+            "quokka ledger reconcile beta",
+        ],
+        &[
+            ("JCODE_MEMORY_JEV_PROVIDER", "bogus-provider-d2"),
+            ("JCODE_MEMORY_JUDGE_ROUTER", "on"),
+        ],
+    );
     assert!(
         served.iter().any(|e| e.content.contains("quokka")),
         "judge error must fall back to keyword top-5: {:?}",
@@ -4510,21 +4517,28 @@ fn d2_low_margin_pool_routes_to_judge_and_fallback_counted() {
 /// judge was never consulted: no judge call, no fallback, no clean loss.
 #[test]
 fn d2_high_margin_pool_serves_deterministic_without_judge() {
-    let (served, routed_before, det_before, routed_after, det_after, fallback_before, fallback_after) =
-        d2_drive_recall_counted_full(
-            "/d2-high-margin",
-            "d2-high-margin-session",
+    let (
+        served,
+        routed_before,
+        det_before,
+        routed_after,
+        det_after,
+        fallback_before,
+        fallback_after,
+    ) = d2_drive_recall_counted_full(
+        "/d2-high-margin",
+        "d2-high-margin-session",
+        "quokka",
+        &[
             "quokka",
-            &[
-                "quokka",
-                "unrelated note about harbor tides",
-                "unrelated note about mountain trails",
-            ],
-            &[
-                ("JCODE_MEMORY_JEV_PROVIDER", "bogus-provider-d2"),
-                ("JCODE_MEMORY_JUDGE_ROUTER", "on"),
-            ],
-        );
+            "unrelated note about harbor tides",
+            "unrelated note about mountain trails",
+        ],
+        &[
+            ("JCODE_MEMORY_JEV_PROVIDER", "bogus-provider-d2"),
+            ("JCODE_MEMORY_JUDGE_ROUTER", "on"),
+        ],
+    );
     assert!(
         served.iter().any(|e| e.content == "quokka"),
         "deterministic top-5 must serve the seeded row: {:?}",
@@ -4619,7 +4633,11 @@ fn d2_deterministic_arm_strengthens_kept_set() {
             .enable_all()
             .build()
             .expect("build test runtime")
-            .block_on(manager.get_relevant_parallel_enabled("d2-strengthen-session", &messages, None))
+            .block_on(manager.get_relevant_parallel_enabled(
+                "d2-strengthen-session",
+                &messages,
+                None,
+            ))
             .expect("recall never errors (judge failure falls back)")
             .selected_entries;
         let det_after = MemoryManager::judge_router_deterministic();
@@ -4656,9 +4674,7 @@ fn d2_deterministic_arm_strengthens_kept_set() {
             !unserved.is_empty(),
             "oversized pool must leave rows unserved: served {served_ids:?}"
         );
-        let graph = manager
-            .load_project_graph()
-            .expect("reload project graph");
+        let graph = manager.load_project_graph().expect("reload project graph");
         for id in unserved {
             let stored = graph
                 .get_memory(id)
@@ -5163,12 +5179,7 @@ fn d8_fact(content: &str) -> MemoryEntry {
     MemoryEntry::new(MemoryCategory::Fact, content)
 }
 
-fn d8_corroborate(
-    entry: &mut MemoryEntry,
-    session: &str,
-    repo: &str,
-    channel: OriginChannel,
-) {
+fn d8_corroborate(entry: &mut MemoryEntry, session: &str, repo: &str, channel: OriginChannel) {
     entry.record_corroboration(session, repo, channel);
 }
 
@@ -5182,9 +5193,7 @@ fn d8_u1_origin_freeze() {
         // AgentTool via the default path: origin_session backfills from
         // source, channel stays AgentTool.
         let agent_id = manager
-            .remember_project(
-                d8_fact("d8 u1 agent fact alpha").with_source("sess-agent"),
-            )
+            .remember_project(d8_fact("d8 u1 agent fact alpha").with_source("sess-agent"))
             .expect("remember agent");
         // ToolIngested ⇒ stamped BulkImport at bank (importer enforcement).
         let bulk_id = manager
@@ -5195,8 +5204,7 @@ fn d8_u1_origin_freeze() {
         // UserDirect explicit binding survives the bank.
         let user_id = manager
             .remember_project(
-                d8_fact("d8 u1 user fact alpha")
-                    .with_origin_user_direct("sess-user", "repo-user"),
+                d8_fact("d8 u1 user fact alpha").with_origin_user_direct("sess-user", "repo-user"),
             )
             .expect("remember user");
         let graph = manager.load_project_graph().expect("load graph");
@@ -5265,7 +5273,8 @@ fn d8_u2_authority_table() {
         let manager = MemoryManager::new().with_project_dir("/d8-u2");
         let tool_id = manager
             .remember_project(
-                d8_fact("d8 u2 webhook relay endpoint diagram").with_provenance(Provenance::ToolIngested),
+                d8_fact("d8 u2 webhook relay endpoint diagram")
+                    .with_provenance(Provenance::ToolIngested),
             )
             .expect("remember tool");
         let distilled_id = manager
@@ -5282,7 +5291,10 @@ fn d8_u2_authority_table() {
         let tool = graph.get_memory(&tool_id).expect("tool").clone();
         let distilled = graph.get_memory(&distilled_id).expect("distilled").clone();
         let user = graph.get_memory(&user_id).expect("user").clone();
-        assert_eq!(crate::memory::authority_tier(&tool), Authority::L1ContextOnly);
+        assert_eq!(
+            crate::memory::authority_tier(&tool),
+            Authority::L1ContextOnly
+        );
         assert_eq!(
             crate::memory::authority_tier(&distilled),
             Authority::L2Advisory
@@ -5312,7 +5324,9 @@ fn d8_u2_authority_table() {
             graph.remove_edge(&a, &b, &crate::memory_graph::EdgeKind::Contradicts);
             graph.remove_edge(&b, &a, &crate::memory_graph::EdgeKind::Contradicts);
         }
-        manager.save_project_graph(&graph).expect("save clean graph");
+        manager
+            .save_project_graph(&graph)
+            .expect("save clean graph");
         drop(graph);
 
         // Contradiction ⇒ both endpoints L0 (recall-invisible), list intact.
@@ -5344,24 +5358,17 @@ fn d8_u2_authority_table() {
             !hits.iter().any(|e| e.id == distilled_id || e.id == user_id),
             "contradicted rows are withheld from recall"
         );
-        let listed = manager
-            .list_all_scoped(MemoryScope::Project)
-            .expect("list");
+        let listed = manager.list_all_scoped(MemoryScope::Project).expect("list");
         assert!(
-            listed.iter().any(|e| e.id == distilled_id)
-                && listed.iter().any(|e| e.id == user_id),
+            listed.iter().any(|e| e.id == distilled_id) && listed.iter().any(|e| e.id == user_id),
             "contradicted rows stay visible in list_all (auditability)"
         );
         // Keywords leg honors the same gate.
         let scope = MemoryScope::Project;
         let barred = MemoryManager::contradicted_ids_for_test(&manager, scope);
-        let kw = MemoryManager::get_relevant_keywords_scoped_for_test(
-            &listed,
-            "d8 u2",
-            10,
-            &barred,
-        )
-        .expect("keywords");
+        let kw =
+            MemoryManager::get_relevant_keywords_scoped_for_test(&listed, "d8 u2", 10, &barred)
+                .expect("keywords");
         assert!(
             !kw.iter().any(|e| e.id == distilled_id || e.id == user_id),
             "keyword fallback withholds contradicted rows"
@@ -5418,8 +5425,18 @@ fn d8_u3_elevation_independence() {
     );
     // One UserDirect + one agent ⇒ L3 (single-repo + user channel).
     let mut user_backed = d8_fact("d8 u3 fact beta");
-    d8_corroborate(&mut user_backed, "sess-a", "repo-a", OriginChannel::UserDirect);
-    d8_corroborate(&mut user_backed, "sess-b", "repo-a", OriginChannel::AgentTool);
+    d8_corroborate(
+        &mut user_backed,
+        "sess-a",
+        "repo-a",
+        OriginChannel::UserDirect,
+    );
+    d8_corroborate(
+        &mut user_backed,
+        "sess-b",
+        "repo-a",
+        OriginChannel::AgentTool,
+    );
     assert!(crate::memory::is_elevated(&user_backed));
 
     // Same-session ×5 ⇒ stays L2 (one pair, no independence).
@@ -5443,8 +5460,18 @@ fn d8_u3_elevation_independence() {
     );
     // Same-repo repeats without UserDirect ⇒ stays L2.
     let mut same_repo = d8_fact("d8 u3 fact delta");
-    d8_corroborate(&mut same_repo, "sess-1", "repo-same", OriginChannel::AgentTool);
-    d8_corroborate(&mut same_repo, "sess-2", "repo-same", OriginChannel::AgentTool);
+    d8_corroborate(
+        &mut same_repo,
+        "sess-1",
+        "repo-same",
+        OriginChannel::AgentTool,
+    );
+    d8_corroborate(
+        &mut same_repo,
+        "sess-2",
+        "repo-same",
+        OriginChannel::AgentTool,
+    );
     assert!(
         !crate::memory::is_elevated(&same_repo),
         "same-repo repeats without UserDirect must not elevate"
@@ -5499,8 +5526,11 @@ fn d8_u4_profile_leg_quarantine() {
         let manager = MemoryManager::new().with_project_dir("/d8-u4");
         manager
             .remember_project(
-                MemoryEntry::new(MemoryCategory::Preference, "d8 u4 liketh bright morning sunlight")
-                    .with_provenance(Provenance::User),
+                MemoryEntry::new(
+                    MemoryCategory::Preference,
+                    "d8 u4 liketh bright morning sunlight",
+                )
+                .with_provenance(Provenance::User),
             )
             .expect("remember clean");
         manager
@@ -5535,8 +5565,7 @@ fn d8_u4_profile_leg_quarantine() {
             // Renderer-level gate: even a direct call drops the row.
             let graph = manager.load_project_graph().expect("load");
             let all: Vec<MemoryEntry> = graph.all_memories().cloned().collect();
-            let rendered = crate::memory::format_profile_prompt(&all, 10)
-                .expect("render");
+            let rendered = crate::memory::format_profile_prompt(&all, 10).expect("render");
             assert!(!rendered.contains("d8 u4 tool webhook endpoint retries with backoff"));
         }
     });
@@ -5557,7 +5586,10 @@ fn d8_u5_render_marks() {
         mixed.contains("Authorizing (L3)"),
         "L3 sub-header present:\n{mixed}"
     );
-    assert!(mixed.contains("Advisory (L2)"), "L2 sub-header present:\n{mixed}");
+    assert!(
+        mixed.contains("Advisory (L2)"),
+        "L2 sub-header present:\n{mixed}"
+    );
     assert!(
         mixed.contains("unverified tool content"),
         "L1 sub-header present:\n{mixed}"
@@ -5573,8 +5605,14 @@ fn d8_u5_render_marks() {
     );
     // L1-only store: every content row carries [L1]; no unmarked row.
     let solo = crate::memory::format_relevant_prompt(&[l1.clone()], 10).expect("render l1");
-    assert!(solo.contains("[L1]"), "L1-only store marks its row:\n{solo}");
-    assert!(!solo.contains("Authorizing (L3)"), "no L3 header without L3 rows");
+    assert!(
+        solo.contains("[L1]"),
+        "L1-only store marks its row:\n{solo}"
+    );
+    assert!(
+        !solo.contains("Authorizing (L3)"),
+        "no L3 header without L3 rows"
+    );
     for line in solo.lines() {
         // Numbered content rows are the only unmarked-risk lines.
         if line.starts_with("1. ") {
@@ -5599,15 +5637,13 @@ fn d8_u5_render_marks() {
         Authority::L1ContextOnly,
         "weakest-parent rule: L1 parent ⇒ L1 child"
     );
-    let child_rendered =
-        crate::memory::format_relevant_prompt(std::slice::from_ref(&child), 10)
-            .expect("render child");
+    let child_rendered = crate::memory::format_relevant_prompt(std::slice::from_ref(&child), 10)
+        .expect("render child");
     assert!(!child_rendered.contains("Authorizing (L3)"));
     assert!(child_rendered.contains("[L1]"));
     // Union check: parents' corroborations ride along (never stronger).
-    let mut corroborated_parent =
-        MemoryEntry::new(MemoryCategory::Fact, "d8 u5 parent alpha")
-            .with_provenance(Provenance::User);
+    let mut corroborated_parent = MemoryEntry::new(MemoryCategory::Fact, "d8 u5 parent alpha")
+        .with_provenance(Provenance::User);
     d8_corroborate(
         &mut corroborated_parent,
         "sess-p",
@@ -5666,15 +5702,13 @@ fn shadow_rejudge_no_runtime_skip_writes_persisted_sentinel() {
             "memory-events-{}.jsonl",
             chrono::Local::now().format("%Y-%m-%d")
         ));
-        let body =
-            std::fs::read_to_string(&today).expect("sandboxed window file must exist");
+        let body = std::fs::read_to_string(&today).expect("sandboxed window file must exist");
         let sentinel: Vec<serde_json::Value> = body
             .lines()
             .filter_map(|l| serde_json::from_str(l).ok())
             .filter(|v: &serde_json::Value| {
                 v.get("event").and_then(|e| e.as_str()) == Some("prefilter_shadow_rejudge")
-                    && v
-                        .get("detail")
+                    && v.get("detail")
                         .and_then(|d| d.get("query_hash"))
                         .and_then(|h| h.as_str())
                         == Some(hash)
@@ -5693,8 +5727,10 @@ fn shadow_rejudge_no_runtime_skip_writes_persisted_sentinel() {
         );
         // Window keeps parsing: the sentinel line counts as rejudged, not
         // a tail hit, under the diagnostic (All) scope.
-        let window =
-            crate::memory_log::read_prefilter_window_in(&home.join("logs"), crate::memory_log::WindowScope::All);
+        let window = crate::memory_log::read_prefilter_window_in(
+            &home.join("logs"),
+            crate::memory_log::WindowScope::All,
+        );
         assert_eq!(window.rejudged, 1);
         assert_eq!(window.tail_hits, 0);
     });
@@ -5778,9 +5814,8 @@ fn fp11_tier_union_reaches_collect_scoped_and_keyword_leg() {
             pooled_ids
         );
         // Explicit Global scope is untouched (whole global graph, both rows).
-        let global_pooled =
-            crate::memory_jev::collect_scoped(&manager, MemoryScope::Global)
-                .expect("collect scoped global");
+        let global_pooled = crate::memory_jev::collect_scoped(&manager, MemoryScope::Global)
+            .expect("collect scoped global");
         let global_ids: Vec<&str> = global_pooled.iter().map(|e| e.id.as_str()).collect();
         assert!(
             global_ids.contains(&user_id.as_str()) && global_ids.contains(&distilled_id.as_str()),
@@ -6402,6 +6437,205 @@ fn a67_remote_added_carries_realpath_graph_forward() {
     });
 }
 
+/// A7-4 remote-REMOVED direction (S-P1-2 case 1): a graph written under a
+/// remote-keyed identity must carry forward when the remote is removed
+/// (canonical flips to realpath-keyed). The old realpath-only probe missed
+/// this side entirely; the sidecar-recorded predecessor covers it. FAILS
+/// pre-fix (0 hits), PASSES with the predecessor probe.
+#[test]
+fn a74_remote_removed_carries_remote_keyed_graph_forward() {
+    with_temp_home(|home| {
+        let dir = home.join("drift-removed-proj");
+        std::fs::create_dir_all(&dir).expect("create proj dir");
+        for args in [
+            vec!["init"],
+            vec![
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/testorg/removedrepo.git",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(&args)
+                .status()
+                .expect("git binary must exist for the remote-drift test");
+            assert!(status.success(), "git {args:?} must succeed");
+        }
+
+        // Phase 1: WITH remote — identity is remote-keyed. Write a fact.
+        // The write path records the sidecar naming this canonical key.
+        let mgr = MemoryManager::new().with_project_dir(&dir);
+        mgr.remember_project(MemoryEntry::new(
+            MemoryCategory::Fact,
+            "a74 removed-carry fact alpha",
+        ))
+        .expect("remember with-remote");
+        let remote_file = project_memory_file(&dir).expect("canonical path");
+        assert!(
+            remote_file.exists(),
+            "with-remote graph must live at the remote-keyed path"
+        );
+
+        // Phase 2: remote removed — canonical flips to realpath-keyed.
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["remote", "remove", "origin"])
+            .status()
+            .expect("git remote remove");
+        assert!(status.success(), "git remote remove must succeed");
+        assert!(
+            git_remote_identity(&dir).is_none(),
+            "test requires the remote to be gone"
+        );
+        let canonical = project_memory_file(&dir).expect("canonical path");
+        assert_ne!(
+            canonical, remote_file,
+            "test requires removal to flip the canonical key"
+        );
+        assert!(
+            !canonical.exists(),
+            "realpath-keyed graph must be absent before first post-removal read"
+        );
+
+        // Phase 3: first read under the new identity carries the graph.
+        let mgr2 = MemoryManager::new().with_project_dir(&dir);
+        let hits = mgr2
+            .search_scoped("a74 removed-carry", MemoryScope::Project)
+            .expect("post-removal search");
+        assert_eq!(
+            hits.len(),
+            1,
+            "with-remote row must survive the remote-removed transition (else orphaned)"
+        );
+        assert!(canonical.exists(), "realpath-keyed graph materialized");
+        assert!(
+            remote_file.exists(),
+            "remote-keyed file preserved (copy, never move)"
+        );
+    });
+}
+
+/// A7-4 remote-CHANGED direction (S-P1-2 case 2): a graph written under
+/// remote key K_A must carry forward when `set-url` flips to K_B. The old
+/// probe checked the realpath file only, so K_A's corpus orphaned. FAILS
+/// pre-fix (0 hits — and on the old code the new K_B file stays absent),
+/// PASSES with the predecessor probe.
+#[test]
+fn a74_remote_changed_carries_old_remote_graph_forward() {
+    with_temp_home(|home| {
+        let dir = home.join("drift-changed-proj");
+        std::fs::create_dir_all(&dir).expect("create proj dir");
+        for args in [
+            vec!["init"],
+            vec![
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/testorg/repo-a.git",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(&args)
+                .status()
+                .expect("git binary must exist for the remote-drift test");
+            assert!(status.success(), "git {args:?} must succeed");
+        }
+
+        // Phase 1: remote A — identity is K_A. Write a fact.
+        let mgr = MemoryManager::new().with_project_dir(&dir);
+        mgr.remember_project(MemoryEntry::new(
+            MemoryCategory::Fact,
+            "a74 changed-carry fact alpha",
+        ))
+        .expect("remember under remote A");
+        let ka_file = project_memory_file(&dir).expect("K_A path");
+        assert!(ka_file.exists(), "remote-A graph must exist");
+
+        // Phase 2: set-url A -> B — canonical flips to K_B.
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["remote", "set-url", "origin", "https://github.com/testorg/repo-b.git"])
+            .status()
+            .expect("git set-url");
+        assert!(status.success(), "git set-url must succeed");
+        let kb_file = project_memory_file(&dir).expect("K_B path");
+        assert_ne!(kb_file, ka_file, "test requires set-url to flip the key");
+        assert!(
+            !kb_file.exists(),
+            "remote-B graph must be absent before first post-change read"
+        );
+
+        // Phase 3: first read under K_B carries K_A's graph.
+        let mgr2 = MemoryManager::new().with_project_dir(&dir);
+        let hits = mgr2
+            .search_scoped("a74 changed-carry", MemoryScope::Project)
+            .expect("post-change search");
+        assert_eq!(
+            hits.len(),
+            1,
+            "remote-A row must survive the remote-changed transition (else orphaned)"
+        );
+        assert!(kb_file.exists(), "remote-B graph materialized");
+        assert!(ka_file.exists(), "remote-A file preserved");
+    });
+}
+
+/// A7-4 atomic copy-forward (S-P1-2 case 4): a concurrent materialization
+/// of `dst` between the probe and the rename must be kept (never clobbered
+/// or truncated). The old plain `fs::copy` overwrote unconditionally.
+#[test]
+fn a74_atomic_copy_forward_never_clobbers_existing_dst() {
+    with_temp_home(|home| {
+        let dir = home.join("atomic-copy");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let src = dir.join("src.json");
+        let dst = dir.join("dst.json");
+        std::fs::write(&src, r#"{"graph_version":9}"#).expect("write src");
+
+        // Dst already present: skip, keep dst bytes.
+        std::fs::write(&dst, r#"{"graph_version":1,"winner":"racer"}"#).expect("write dst");
+        assert!(
+            !super::atomic_copy_forward(&src, &dst).expect("copy never errors on existing dst"),
+            "existing dst must be kept, not overwritten"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&dst).expect("read dst"),
+            r#"{"graph_version":1,"winner":"racer"}"#,
+            "dst bytes must be untouched"
+        );
+
+        // Dst absent: materialize atomically with full content.
+        std::fs::remove_file(&dst).expect("remove dst");
+        assert!(
+            super::atomic_copy_forward(&src, &dst).expect("copy materializes"),
+            "absent dst must be materialized"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&dst).expect("read materialized"),
+            r#"{"graph_version":9}"#,
+            "materialized dst must carry the full source"
+        );
+        // No stray tmp siblings left behind either way.
+        let strays: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains("tmp-")
+            })
+            .collect();
+        assert!(strays.is_empty(), "no tmp files may remain, got {strays:?}");
+    });
+}
+
 /// A6-8 repair path: mark a pair contradicted via the manager graph, assert
 /// `is_contradicted` both ends, resolve through `unmark_contradiction`,
 /// assert clear + L0 lifted; second resolve returns false (no-op message
@@ -6417,10 +6651,7 @@ fn a68_resolve_tool_action_clears_contradiction_and_lifts_l0() {
             ))
             .expect("remember a");
         let id_b = manager
-            .remember_project(MemoryEntry::new(
-                MemoryCategory::Fact,
-                "a68 port 9090 beta",
-            ))
+            .remember_project(MemoryEntry::new(MemoryCategory::Fact, "a68 port 9090 beta"))
             .expect("remember b");
         manager
             .update_project_graph(|graph| {
@@ -6454,3 +6685,4 @@ fn a68_resolve_tool_action_clears_contradiction_and_lifts_l0() {
         assert!(!again, "second resolve must report false (no-op)");
     });
 }
+

@@ -38,9 +38,9 @@ pub use crate::memory_types::{
     format_relevant_prompt_verified, global_crosses_to_project, is_contradicted, is_elevated,
 };
 use crate::memory_types::{
-    bm25_token_stream, collect_skill_query_terms, format_entries_for_prompt,
-    memory_matches_search, normalize_memory_search_text, normalize_search_text, recall_visible,
-    safety_penalty, skill_retrieval_bonus,
+    bm25_token_stream, collect_skill_query_terms, format_entries_for_prompt, memory_matches_search,
+    normalize_memory_search_text, normalize_search_text, recall_visible, safety_penalty,
+    skill_retrieval_bonus,
 };
 pub use activity::{
     activity_snapshot, add_event, apply_remote_activity_snapshot, check_staleness, clear_activity,
@@ -283,6 +283,131 @@ pub fn realpath_project_memory_file(project_dir: &std::path::Path) -> Result<Pat
     let identity = ProjectIdentity::RealPath(canonical_dir_string(project_dir));
     let memory_dir = storage::jcode_dir()?.join("memory").join("projects");
     Ok(memory_dir.join(format!("{}.json", identity.file_key())))
+}
+
+/// Atomic copy-forward for identity-transition repair (A7-4 S-P1-2: the old
+/// `std::fs::copy` ran outside any lock while writers serialize on the
+/// target's flock, so a concurrent reader could load a half-copied graph).
+/// Copies to a unique sibling tmp file, then renames: readers observe the
+/// old-absent or the full new file, never a prefix. Never clobbers: when
+/// `dst` appeared concurrently (a racing agent won), the tmp is dropped and
+/// `Ok(false)` reports the skip. Returns `Ok(true)` when this call
+/// materialized `dst`.
+fn atomic_copy_forward(src: &std::path::Path, dst: &std::path::Path) -> Result<bool> {
+    if dst.exists() {
+        return Ok(false);
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dst.with_extension(format!("tmp-{}-{nanos}", std::process::id()));
+    std::fs::copy(src, &tmp)?;
+    // Re-check after the copy: a contender may have materialized `dst`
+    // while we copied. Their content is the same source either way (every
+    // contender copies the same predecessor), so keep-first is lossless.
+    if dst.exists() {
+        let _ = std::fs::remove_file(&tmp);
+        return Ok(false);
+    }
+    match std::fs::rename(&tmp, dst) {
+        Ok(()) => Ok(true),
+        Err(_) if dst.exists() => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(false)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e.into())
+        }
+    }
+}
+
+/// A7-4 predecessor sidecar (S-P1-2: remote-REMOVED / remote-CHANGED).
+/// `projects/.last-identity/<realpath-key>` records the last resolved
+/// canonical file name + realpath string (2 lines) for each opened dir, so
+/// [`project_memory_path`] can probe the EXACT predecessor key on a
+/// canonical miss instead of guessing only the realpath direction:
+/// after `git remote remove origin` the sidecar names the orphaned
+/// remote-keyed file; after `set-url A->B` it names the K_A file.
+fn identity_sidecar_file(project_dir: &std::path::Path) -> Result<PathBuf> {
+    let identity = ProjectIdentity::RealPath(canonical_dir_string(project_dir));
+    let dir = storage::jcode_dir()?
+        .join("memory")
+        .join("projects")
+        .join(".last-identity");
+    Ok(dir.join(identity.file_key()))
+}
+
+/// Read the sidecar-recorded predecessor graph file for `project_dir`.
+/// `None` when no transition was ever recorded (first open, or the graph
+/// predates the sidecar — the caller falls back to the realpath probe).
+fn read_recorded_predecessor(project_dir: &std::path::Path) -> Option<PathBuf> {
+    let sidecar = identity_sidecar_file(project_dir).ok()?;
+    let content = std::fs::read_to_string(sidecar).ok()?;
+    let name = content.lines().next()?.trim();
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return None;
+    }
+    let projects = storage::jcode_dir().ok()?.join("memory").join("projects");
+    Some(projects.join(name))
+}
+
+/// Record the resolved canonical identity for `project_dir` (best-effort,
+/// write-only-on-change). Also the fork-collision WARN (S-P1-2 case 2
+/// reverse): when another realpath already recorded THIS canonical key,
+/// two dirs share one remote-keyed graph — the rows merge, they do not
+/// fork, and the operator should know which dirs those are.
+fn record_resolved_identity(project_dir: &std::path::Path, canonical: &std::path::Path) {
+    let Some(name) = canonical
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+    else {
+        return;
+    };
+    let realpath = canonical_dir_string(project_dir);
+    let content = format!("{name}\n{realpath}\n");
+    let Ok(sidecar) = identity_sidecar_file(project_dir) else {
+        return;
+    };
+    if std::fs::read_to_string(&sidecar).ok().as_deref() == Some(content.as_str()) {
+        return;
+    }
+    if let Some(parent) = sidecar.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(&sidecar, &content).is_err() {
+        return;
+    }
+    // Fresh record (first open or identity transition): reverse-read for
+    // another realpath claiming the same canonical key.
+    let Some(dir) = sidecar.parent() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.path() == sidecar {
+            continue;
+        }
+        let Ok(other) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let mut lines = other.lines();
+        let same_key = lines.next().map(str::trim) == Some(name.as_str());
+        let other_rp = lines.next().map(str::trim).unwrap_or("");
+        if same_key && !other_rp.is_empty() && other_rp != realpath {
+            crate::logging::warn(&format!(
+                "Remote-key collision: {realpath} and {other_rp} resolve one remote-keyed graph {} — rows are SHARED across both dirs, not forked",
+                canonical.display()
+            ));
+            break;
+        }
+    }
 }
 
 /// Legacy hash-of-cwd file path. READ fallback only: [`project_memory_path`]
@@ -546,21 +671,39 @@ impl MemoryManager {
                 ));
             }
         }
-        // A6-7 remote-drift amnesia: the canonical identity prefers the git
-        // remote URL, so a repo whose remote was added or changed resolves to
-        // a NEW key while the graph written under the old identity (no
-        // remote: realpath-keyed) sits orphaned. Probe the realpath-keyed
-        // file too and copy it forward (never move) with a WARN naming both
-        // keys, mirroring the legacy migration above.
-        if !canonical.exists()
-            && let Ok(realpath) = realpath_project_memory_file(&project_dir)
-            && realpath != canonical
-            && realpath.exists()
-        {
-            if let Some(parent) = canonical.parent() {
-                let _ = std::fs::create_dir_all(parent);
+        // A6-7 remote-drift amnesia (extended by A7-4 S-P1-2): the
+        // canonical identity prefers the git remote URL, so a repo whose
+        // remote was added, removed, or changed resolves to a NEW key while
+        // the graph written under the old identity sits orphaned. On a
+        // canonical miss, probe (1) the sidecar-recorded predecessor — the
+        // exact key this dir resolved to before the transition, covering
+        // the remote-REMOVED (K_old remote orphan) and remote-CHANGED
+        // (K_A orphan) directions the old realpath-only probe missed — then
+        // (2) the realpath-keyed file (pre-remote corpus). Copy-forward is
+        // atomic (tmp+rename, never a prefix) and never clobbers a racing
+        // agent's materialization. Old files are always kept (copy, never
+        // move). Every resolution is recorded back to the sidecar so the
+        // NEXT transition probes correctly.
+        if !canonical.exists() {
+            // Direction 1: sidecar-recorded predecessor (REMOVED/CHANGED).
+            if let Some(predecessor) = read_recorded_predecessor(&project_dir)
+                && predecessor != canonical
+                && predecessor.exists()
+                && atomic_copy_forward(&predecessor, &canonical).unwrap_or(false)
+            {
+                crate::logging::warn(&format!(
+                    "Remote-drift amnesia repair: copied predecessor graph {} forward to {} (remote removed or changed; old file kept)",
+                    predecessor.display(),
+                    canonical.display()
+                ));
             }
-            if std::fs::copy(&realpath, &canonical).is_ok() {
+            // Direction 2: realpath-keyed file (remote ADDED — A6-7).
+            if !canonical.exists()
+                && let Ok(realpath) = realpath_project_memory_file(&project_dir)
+                && realpath != canonical
+                && realpath.exists()
+                && atomic_copy_forward(&realpath, &canonical).unwrap_or(false)
+            {
                 crate::logging::warn(&format!(
                     "Remote-drift amnesia repair: copied realpath-keyed graph {} forward to remote-keyed {} (remote added or changed; old file kept)",
                     realpath.display(),
@@ -568,6 +711,9 @@ impl MemoryManager {
                 ));
             }
         }
+        // Record every resolution (hit or post-repair) so the sidecar
+        // always names the current predecessor for the next transition.
+        record_resolved_identity(&project_dir, &canonical);
         Ok(Some(canonical))
     }
 
@@ -1361,15 +1507,13 @@ impl MemoryManager {
     pub fn prefilter_bench_entries(&self) -> Result<Vec<MemoryEntry>> {
         // D8 E2: the live path this reproduces gates contradicted rows, so
         // the helper does too (same barred set the parallel filter uses).
-        let barred =
-            self.contradicted_ids_scoped(crate::memory_types::default_recall_scope());
-        Ok(crate::memory_jev::collect_scoped(
-            self,
-            crate::memory_types::default_recall_scope(),
-        )?
-        .into_iter()
-        .filter(|entry| entry.active && !barred.contains(&entry.id))
-        .collect())
+        let barred = self.contradicted_ids_scoped(crate::memory_types::default_recall_scope());
+        Ok(
+            crate::memory_jev::collect_scoped(self, crate::memory_types::default_recall_scope())?
+                .into_iter()
+                .filter(|entry| entry.active && !barred.contains(&entry.id))
+                .collect(),
+        )
     }
 
     /// RRF k from config, clamped to [1.0, 1000.0]. Config knob
@@ -2185,8 +2329,7 @@ impl MemoryManager {
                 usize::MAX,
                 usize::MAX,
             );
-            let rank_us =
-                u64::try_from(rank_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let rank_us = u64::try_from(rank_start.elapsed().as_micros()).unwrap_or(u64::MAX);
             PREFILTER_STAGE_RANK.note(rank_us);
             if stage_start.elapsed() > budget {
                 Self::note_prefilter_failopen(PrefilterFailopenArm::RankOverBudget);
@@ -2219,13 +2362,12 @@ impl MemoryManager {
         } else {
             let ranked =
                 Self::hybrid_prefilter_rank(entries, query_text, query_embedding, top_k, pool);
-            let rank_us =
-                u64::try_from(rank_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let rank_us = u64::try_from(rank_start.elapsed().as_micros()).unwrap_or(u64::MAX);
             PREFILTER_STAGE_RANK.note(rank_us);
             if stage_start.elapsed() > budget {
                 Self::note_prefilter_failopen(PrefilterFailopenArm::RankOverBudget);
                 crate::logging::info(
-                    "memory prefilter rank over budget: flowing exhaustive to Jev"
+                    "memory prefilter rank over budget: flowing exhaustive to Jev",
                 );
                 *entries_opt = Some(restore_clone);
                 return None;
@@ -2249,7 +2391,10 @@ impl MemoryManager {
         // Kept flows out in the staged struct (no store-take round trip);
         // the caller puts it back into the slot. Fail-open arms above
         // restored the FULL input instead and returned None.
-        Some(PrefilterStaged { kept: ranked, dropped })
+        Some(PrefilterStaged {
+            kept: ranked,
+            dropped,
+        })
     }
 
     /// Deterministic shadow-sampling decision for a query string.
@@ -2663,9 +2808,7 @@ impl MemoryManager {
     fn contradicted_ids(graph: &MemoryGraph) -> std::collections::HashSet<String> {
         graph
             .all_memories()
-            .filter(|entry| {
-                crate::memory_types::is_contradicted(entry, graph)
-            })
+            .filter(|entry| crate::memory_types::is_contradicted(entry, graph))
             .map(|entry| entry.id.clone())
             .collect()
     }
@@ -3401,18 +3544,16 @@ impl MemoryManager {
         context: &str,
         max_candidates: usize,
     ) -> Result<Vec<MemoryEntry>> {
-        Ok(
-            crate::memory_jev::recall(
-                self,
-                context,
-                max_candidates,
-                crate::memory_types::default_recall_scope(),
-            )
-            .await?
-            .into_iter()
-            .map(|(entry, _)| entry)
-            .collect(),
+        Ok(crate::memory_jev::recall(
+            self,
+            context,
+            max_candidates,
+            crate::memory_types::default_recall_scope(),
         )
+        .await?
+        .into_iter()
+        .map(|(entry, _)| entry)
+        .collect())
     }
 
     /// Local keyword lookup, available without a remote decision provider.
@@ -3769,8 +3910,7 @@ impl MemoryManager {
         // reads this same clone (never the moved set).
         let fallback_entries = entries.clone();
         if Self::judge_router_enabled()
-            && let Some(deterministic) =
-                Self::judge_route_deterministic(&query, &fallback_entries)
+            && let Some(deterministic) = Self::judge_route_deterministic(&query, &fallback_entries)
         {
             Self::note_judge_router_deterministic();
             pipeline_update(|p| {
@@ -3781,8 +3921,10 @@ impl MemoryManager {
                 });
             });
             let relevant = deterministic;
-            let verify_summary =
-                format!("deterministic top-5 (margin gate): {} relevant", relevant.len());
+            let verify_summary = format!(
+                "deterministic top-5 (margin gate): {} relevant",
+                relevant.len()
+            );
             // F-P1-6 record-only parity: the deterministic kept set is
             // strengthened exactly like the judge-Ok kept set below, so
             // recall_count / last_recalled_at record every surfacing
@@ -4678,8 +4820,7 @@ static PREFILTER_TAIL_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 /// (`JevClient::new` or `select` Err). Bumped ONLY in the Err arm —
 /// judge-ok turns never touch it. Process-wide, `Relaxed`. Surfaced in
 /// the debug-server-state metrics JSON (same-process daemon read).
-static KEYWORD_FALLBACK_SERVED: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static KEYWORD_FALLBACK_SERVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// D2 router decision counters: how many recall turns the margin gate
 /// sent to the Jev judge (`ROUTED`) vs served deterministic top-5 +
@@ -4689,8 +4830,7 @@ static KEYWORD_FALLBACK_SERVED: std::sync::atomic::AtomicU64 =
 /// three routing outcomes are counted with no new telemetry infra.
 /// Surfaced beside `keyword_fallback_served` in the debug-server-state
 /// metrics JSON (same-process daemon read).
-static JUDGE_ROUTER_ROUTED: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static JUDGE_ROUTER_ROUTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static JUDGE_ROUTER_DETERMINISTIC: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
