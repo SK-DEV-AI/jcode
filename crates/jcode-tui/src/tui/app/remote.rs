@@ -194,6 +194,12 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
                     app.pending_automatic_failover_request_id = Some(id);
                     app.pending_automatic_failover_route = Some(selection);
                     app.remote_model_switch_in_flight = true;
+                    // A7-14: stamp the send so the ack watchdog can time out a
+                    // `ModelChanged` that never arrives (see
+                    // `detect_unacknowledged_failover_switch`).
+                    if let Ok(mut slot) = AUTOMATIC_FAILOVER_SENT_AT.lock() {
+                        *slot = Some(Instant::now());
+                    }
                     forward_pending_reasoning_effort(app, remote).await;
                 }
                 Err(error) => {
@@ -406,6 +412,7 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
     detect_and_cancel_stall(app, remote).await;
     needs_redraw |= recover_stuck_remote_history(app, remote).await;
     needs_redraw |= detect_starved_queued_followup(app);
+    needs_redraw |= detect_unacknowledged_failover_switch(app);
     needs_redraw |= app.maybe_finish_background_client_reload();
     needs_redraw
 }
@@ -1772,6 +1779,87 @@ fn detect_starved_queued_followup(app: &mut App) -> bool {
     ));
     app.queued_followup_starved_since = None;
     app.pending_queued_dispatch = true;
+    true
+}
+
+/// Client-side ack budget for an automatic failover route switch.
+///
+/// The server answers `SetRoute{automatic_failover:true}` with `ModelChanged`
+/// carrying the request id; if that ack never arrives, `process_remote_followups`
+/// and the tick hold `in_flight` forever and the payload wedges (A7-14).
+/// Past the timeout the watchdog below restores the payload and clears the
+/// in-flight state so the user can retry manually.
+const AUTOMATIC_FAILOVER_ACK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Process-wide timestamp of the last automatic-failover `SetRoute` send.
+///
+/// Per-turn state would live beside `pending_automatic_failover_request_id`
+/// in `app.rs` (outside this lane), and there is exactly one `App` per TUI
+/// process, so a module static is behaviorally equivalent. Stamped at the
+/// `:194` staging site below; the `ModelChanged` ack handler already clears
+/// `request_id`, which drives the reset arm of the watchdog — no ack-site
+/// change needed. Upgrade path (coordinator): move to a per-App
+/// `pending_automatic_failover_sent_at: Option<Instant>` field; see REPORT.
+static AUTOMATIC_FAILOVER_SENT_AT: std::sync::Mutex<Option<Instant>> =
+    std::sync::Mutex::new(None);
+
+/// Recover a failover route switch whose `ModelChanged` ack never arrived.
+///
+/// Without this, `pending_automatic_failover_request_id` + `in_flight` stay set
+/// forever: the staged resend never fires, queued prompts pile behind the
+/// in-flight gate, and only Esc or a manual `/model` clears it (A7-14).
+/// The timeout path mirrors the `ModelChanged{error}` arm: drop the staged
+/// route, put the failed turn's payload back in the input box, and announce
+/// the unacknowledged switch so the user retries explicitly.
+///
+/// NOTE on placement: this runs in the tick, not `process_remote_followups` —
+/// that function early-returns while `in_flight && pending_fallback_resend`
+/// (the exact wedged state), so a check inside it could never fire.
+fn detect_unacknowledged_failover_switch(app: &mut App) -> bool {
+    // Acked (or never staged): the ack handler cleared `request_id`, so drop
+    // any stale stamp and stay out.
+    if app.pending_automatic_failover_request_id.is_none() {
+        if let Ok(mut slot) = AUTOMATIC_FAILOVER_SENT_AT.lock() {
+            *slot = None;
+        }
+        return false;
+    }
+    let sent_at = {
+        let mut slot = match AUTOMATIC_FAILOVER_SENT_AT.lock() {
+            Ok(slot) => slot,
+            Err(_) => return false,
+        };
+        match *slot {
+            Some(sent_at) => sent_at,
+            None => {
+                // Staged without a stamp (switch already in flight across an
+                // upgrade): start the clock on first observation.
+                let now = Instant::now();
+                *slot = Some(now);
+                now
+            }
+        }
+    };
+    if sent_at.elapsed() < AUTOMATIC_FAILOVER_ACK_TIMEOUT {
+        return false;
+    }
+    crate::logging::warn(&format!(
+        "AUTOMATIC_FAILOVER_UNACKED idle_for_secs={} clearing in-flight switch",
+        sent_at.elapsed().as_secs(),
+    ));
+    if let Ok(mut slot) = AUTOMATIC_FAILOVER_SENT_AT.lock() {
+        *slot = None;
+    }
+    app.pending_automatic_failover_request_id = None;
+    app.pending_automatic_failover_route = None;
+    app.remote_model_switch_in_flight = false;
+    if let Some(payload) = app.pending_fallback_resend.take() {
+        app.restore_failover_payload(payload);
+    }
+    app.push_display_message(DisplayMessage::error(
+        "Model auto-switch unacknowledged: the server never confirmed the route change. The failed prompt was restored to the input box; use /model to switch manually and retry.".to_string(),
+    ));
+    app.set_status_notice("Switch unacknowledged");
     true
 }
 

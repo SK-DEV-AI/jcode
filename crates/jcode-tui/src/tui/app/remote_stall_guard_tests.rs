@@ -93,3 +93,70 @@ fn starvation_watchdog_ignores_healthy_states() {
     assert!(!detect_starved_queued_followup(&mut app));
     assert!(app.queued_followup_starved_since.is_none());
 }
+
+/// A7-14: a failover switch whose `ModelChanged` ack never arrives must not
+/// wedge the prompt forever. Past the ack timeout the watchdog clears the
+/// in-flight state and restores the staged payload to the input box.
+#[test]
+fn unacknowledged_failover_switch_recovers_after_timeout() {
+    let mut app = App::new_for_remote(None);
+    app.is_remote = true;
+    app.pending_automatic_failover_request_id = Some(7);
+    app.remote_model_switch_in_flight = true;
+    app.pending_fallback_resend = Some(crate::tui::app::FallbackResendPayload {
+        content: "hi".to_string(),
+        images: vec![],
+        is_system: false,
+        auto_retry: false,
+        system_reminder: None,
+        raw_input: Some("hi".to_string()),
+    });
+    // Backdate the send stamp past the timeout (advanced clock).
+    *AUTOMATIC_FAILOVER_SENT_AT.lock().unwrap() = Some(
+        Instant::now() - AUTOMATIC_FAILOVER_ACK_TIMEOUT - Duration::from_secs(1),
+    );
+
+    assert!(detect_unacknowledged_failover_switch(&mut app));
+
+    assert!(app.pending_automatic_failover_request_id.is_none());
+    assert!(app.pending_automatic_failover_route.is_none());
+    assert!(!app.remote_model_switch_in_flight);
+    assert!(app.pending_fallback_resend.is_none());
+    assert_eq!(
+        app.input, "hi",
+        "staged payload must be restored to the input box"
+    );
+    assert!(
+        app.display_messages().iter().any(|message| {
+            message.content.contains("unacknowledged")
+        }),
+        "recovery must announce the unacknowledged switch: {:?}",
+        app.display_messages()
+            .iter()
+            .map(|message| message.content.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A7-14 companion: a fresh (unacked but within budget) switch must NOT be
+/// disturbed, and an acked switch must reset a stale stamp.
+#[test]
+fn acknowledged_or_fresh_failover_switch_is_untouched() {
+    // Fresh: stamp just taken, ack still legitimately in flight.
+    let mut app = App::new_for_remote(None);
+    app.pending_automatic_failover_request_id = Some(9);
+    app.remote_model_switch_in_flight = true;
+    *AUTOMATIC_FAILOVER_SENT_AT.lock().unwrap() = Some(Instant::now());
+    assert!(!detect_unacknowledged_failover_switch(&mut app));
+    assert!(app.pending_automatic_failover_request_id.is_some());
+    assert!(app.remote_model_switch_in_flight);
+
+    // Acked: request id already cleared by the `ModelChanged` handler while a
+    // stale stamp lingers; the watchdog must reset the stamp and stay out.
+    let mut acked = App::new_for_remote(None);
+    *AUTOMATIC_FAILOVER_SENT_AT.lock().unwrap() = Some(
+        Instant::now() - AUTOMATIC_FAILOVER_ACK_TIMEOUT - Duration::from_secs(60),
+    );
+    assert!(!detect_unacknowledged_failover_switch(&mut acked));
+    assert!(AUTOMATIC_FAILOVER_SENT_AT.lock().unwrap().is_none());
+}
