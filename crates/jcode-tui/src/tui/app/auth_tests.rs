@@ -368,3 +368,48 @@ fn switch_saved_oauth_account_allows_healthy_account() {
         );
     })
 }
+
+#[test]
+fn switch_saved_oauth_account_defers_under_live_turn() {
+    // A7-13: switching accounts mid-turn must not swap the provider under the
+    // live stream (`finalize_model_switch` clears session ids). The switch is
+    // refused with a retry-after-turn notice; no "Switched to" toast fires and
+    // the active account override is untouched.
+    with_temp_jcode_home(|| {
+        let mut seed = crate::auth::claude::JcodeAuthFile::default();
+        seed.anthropic_accounts = vec![crate::auth::claude::AnthropicAccount {
+            label: "busy".to_string(),
+            access: "live-access".to_string(),
+            refresh: "healthy-refresh-token-a713".to_string(),
+            expires: 0,
+            email: None,
+            subscription_type: None,
+            scopes: vec![],
+        }];
+        crate::auth::claude::save_auth_file(&seed).expect("seed busy account");
+        crate::auth::claude::set_active_account_override(None);
+
+        let mut app = crate::tui::app::tests::create_test_app();
+        app.is_processing = true;
+        app.switch_saved_oauth_account("claude", "busy");
+
+        assert!(
+            app.display_messages().iter().any(|message| {
+                message.content.contains("deferred")
+                    && message.content.contains("turn is in progress")
+            }),
+            "mid-turn switch must defer with a retry notice: {:?}",
+            app.display_messages()
+                .iter()
+                .map(|message| message.content.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !app.display_messages().iter().any(|message| {
+                message.content.contains("Switched to")
+            }),
+            "mid-turn switch must not toast a successful switch"
+        );
+        assert!(crate::auth::claude::get_active_account_override().is_none());
+    })
+}

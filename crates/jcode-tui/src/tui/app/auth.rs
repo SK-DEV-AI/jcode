@@ -960,6 +960,23 @@ impl App {
     }
 
     fn switch_saved_oauth_account(&mut self, provider_id: &str, label: &str) {
+        // A7-13: never swap the provider under a live turn. `finalize_model_switch`
+        // clears `provider_session_id`/`upstream_provider` mid-stream, corrupting
+        // the in-flight response. Defer with a notice; the user retries after
+        // the turn (same shape as "queued after current turn" elsewhere).
+        if self.is_processing {
+            let provider_label = if provider_id == "claude" {
+                "Claude"
+            } else {
+                "OpenAI"
+            };
+            self.push_display_message(DisplayMessage::system(format!(
+                "Account switch to {} {} deferred: a turn is in progress. Retry after the turn completes.",
+                provider_label, label
+            )));
+            self.set_status_notice("Account switch queued after turn");
+            return;
+        }
         // A6-14: refuse to switch onto a saved account whose refresh token
         // the provider already rejected (recorded by
         // `record_permanent_rejection` under provider ids "claude"/"openai").
