@@ -1423,8 +1423,289 @@ fn apply_path_records_summarizer_and_trigger() {
     assert_eq!(state.summarizer.as_deref(), Some("custom"));
 }
 
-// ---------- Harness C3 unit test (02-harness-spec §5.2) ----------
+// ── Budget-shrink rescue (2026-10-17 1336-message drop incident) ─────────
+//
+// A model switch that SHRINKS the context window can leave the transcript far
+// above the critical threshold before any threshold had a chance to fire. The
+// critical path only knew one response: hard-drop without summarizing
+// (`duration_ms = 0`, verified live on session_ant_1789317667267 — 1336
+// messages gone from chat context). These tests pin the summary-instead-of-drop
+// contract.
 
+// `max_context_tokens` is read from the process config on every
+// `ensure_context_fits`, so these need an isolated home/config.
+fn with_isolated_compaction_config<F: FnOnce()>(test: F) {
+    let _lock = crate::storage::lock_test_env();
+    struct RestoreHome(Option<std::ffi::OsString>);
+    impl Drop for RestoreHome {
+        fn drop(&mut self) {
+            if let Some(home) = &self.0 {
+                crate::env::set_var("JCODE_HOME", home);
+            } else {
+                crate::env::remove_var("JCODE_HOME");
+            }
+            crate::config::Config::invalidate_cache();
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let _restore = RestoreHome(std::env::var_os("JCODE_HOME"));
+    crate::env::set_var("JCODE_HOME", home.path());
+    let mut cfg = crate::config::Config::default();
+    cfg.compaction.max_context_tokens = 0;
+    cfg.save().unwrap();
+    test();
+}
+
+/// Provider that claims compaction support (required by the rescue) and returns
+/// a bounded summary, so a chained pass makes measurable progress.
+struct MockSummarizingProvider;
+
+#[async_trait::async_trait]
+impl Provider for MockSummarizingProvider {
+    async fn complete(
+        &self,
+        _messages: &[Message],
+        _tools: &[crate::message::ToolDefinition],
+        _system: &str,
+        _resume_session_id: Option<&str>,
+    ) -> Result<EventStream> {
+        Ok(Box::pin(futures::stream::empty()))
+    }
+
+    fn name(&self) -> &str {
+        "mock-summarizing"
+    }
+
+    fn fork(&self) -> Arc<dyn Provider> {
+        Arc::new(MockSummarizingProvider)
+    }
+
+    fn supports_compaction(&self) -> bool {
+        true
+    }
+
+    async fn complete_simple_with_usage(
+        &self,
+        _prompt: &str,
+        _system: &str,
+    ) -> Result<(String, jcode_provider_core::SimpleCompletionUsage)> {
+        Ok((
+            "RESCUE SUMMARY of prior work".to_string(),
+            jcode_provider_core::SimpleCompletionUsage::default(),
+        ))
+    }
+}
+
+/// A transcript already over the (new) budget, sized so the shrink strands it
+/// far above the critical threshold.
+fn oversized_transcript(manager: &mut CompactionManager, turns: usize, pad: usize) -> Vec<Message> {
+    (0..turns)
+        .map(|index| {
+            let message = make_text_message(
+                Role::User,
+                &format!("turn {index} {}", "x".repeat(pad)),
+            );
+            manager.notify_message_added();
+            message
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn budget_shrink_summarizes_instead_of_dropping_messages() {
+    with_isolated_compaction_config(|| {
+        // 250 messages of 20k chars ~= 1.25M tokens of char-estimated
+        // transcript. Start it under a 1M budget (so it would sit above the
+        // 80% trigger but not be dropped mid-growth), then shrink to a 100k
+        // budget. This is the 2026-10-17 shape: a transcript built under a
+        // large window, then a much smaller model.
+        let mut manager = CompactionManager::new().with_budget(1_000_000);
+        let messages = oversized_transcript(&mut manager, 250, 20_000);
+        manager.update_observed_input_tokens(900_000);
+        assert!(
+            manager.context_usage_with(&messages) >= COMPACTION_THRESHOLD,
+            "precondition: at 1M the transcript should be over the 80% soft trigger"
+        );
+
+        // The switch: a much smaller window.
+        manager.set_budget(100_000);
+        let pre_usage = manager.context_usage_with(&messages);
+        assert!(
+            pre_usage >= CRITICAL_THRESHOLD,
+            "precondition: the shrink must strand us above critical, got {pre_usage}"
+        );
+
+        let provider: Arc<dyn Provider> = Arc::new(MockSummarizingProvider);
+        let action = manager.ensure_context_fits(&messages, provider);
+
+        // THE contract: a real summary, not a drop.
+        assert_eq!(
+            action,
+            CompactionAction::BackgroundStarted {
+                trigger: SHRINK_RESCUE_TRIGGER.to_string()
+            },
+            "a budget shrink must summarize, not hard-drop"
+        );
+        assert!(
+            manager.compacted_count() > 0,
+            "messages must be summarized into the summary"
+        );
+        assert!(
+            !manager.active_summary.as_ref().unwrap().text.is_empty(),
+            "a real summary must exist"
+        );
+
+        let api_messages = manager.messages_for_api_with(&messages);
+        match &api_messages[0].content[0] {
+            ContentBlock::Text { text, .. } => {
+                assert!(
+                    text.contains("RESCUE SUMMARY of prior work"),
+                    "the summary must be the provider's real summary, not an emergency drop marker: {text}"
+                );
+                assert!(
+                    !text.contains("Emergency compaction"),
+                    "no drop-only emergency marker may be emitted"
+                );
+            }
+            other => panic!("expected a text summary block, got {other:?}"),
+        }
+        assert!(
+            manager.context_usage_with(&messages) < CRITICAL_THRESHOLD,
+            "the summary must bring the context back under the critical threshold"
+        );
+    });
+}
+
+/// The coordinator's explicit demand: when the shrink is so large that the
+/// retained suffix STILL cannot fit, the second escalation must drop only the
+/// excess — and must keep the real summary of everything older.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn budget_shrink_drops_only_excess_and_keeps_the_summary() {
+    with_isolated_compaction_config(|| {
+        // 60 turns of 40k chars: the RETAINED tail alone (RECENT_TURNS_TO_KEEP
+        // = 10 turns = 100k estimated tokens, plus the 18k overhead) still
+        // exceeds the 100k budget, so no number of summarize passes can make
+        // this fit. `ensure_context_fits` must therefore still drop — but the
+        // drop must only take the excess, and the real summary must survive it.
+        let mut manager = CompactionManager::new().with_budget(1_000_000);
+        let messages = oversized_transcript(&mut manager, 60, 40_000);
+        manager.update_observed_input_tokens(600_000);
+
+        let provider: Arc<dyn Provider> = Arc::new(MockSummarizingProvider);
+        manager.set_budget(100_000);
+        let action = manager.ensure_context_fits(&messages, provider);
+
+        // Still over budget, so a drop is unavoidable — assert on what survived.
+        assert!(
+            matches!(action, CompactionAction::HardCompacted(_)),
+            "an unrecoverable overage must still drop, got {action:?}"
+        );
+        assert!(
+            manager.compacted_count() > 0,
+            "the drop must happen on top of the summarize passes"
+        );
+
+        let api_messages = manager.messages_for_api_with(&messages);
+        match &api_messages[0].content[0] {
+            ContentBlock::Text { text, .. } => {
+                assert!(
+                    text.contains("RESCUE SUMMARY of prior work"),
+                    "the real summary must survive the excess drop: {text}"
+                );
+            }
+            other => panic!("expected a text summary block, got {other:?}"),
+        }
+    });
+}
+
+/// The normal (non-shrink) case must be untouched: ordinary critical pressure
+/// still hard-compacts, because the fix must never be worse than today there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_critical_pressure_still_hard_compacts() {
+    with_isolated_compaction_config(|| {
+        let mut manager = CompactionManager::new().with_budget(200_000);
+        let messages = oversized_transcript(&mut manager, 40, 5_000);
+        manager.update_observed_input_tokens(195_000);
+
+        let provider: Arc<dyn Provider> = Arc::new(MockSummarizingProvider);
+        let action = manager.ensure_context_fits(&messages, provider);
+        assert!(
+            matches!(action, CompactionAction::HardCompacted(_)),
+            "no shrink recorded → today's behaviour must be unchanged, got {action:?}"
+        );
+    });
+}
+
+/// A provider that cannot summarize must fall back to the drop, never hang or
+/// leave the session over budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn budget_shrink_falls_back_when_provider_cannot_summarize() {
+    with_isolated_compaction_config(|| {
+        let mut manager = CompactionManager::new().with_budget(1_000_000);
+        let messages = oversized_transcript(&mut manager, 250, 20_000);
+        manager.update_observed_input_tokens(900_000);
+        manager.set_budget(100_000);
+
+        // MockSummaryProvider does not claim compaction support.
+        let provider: Arc<dyn Provider> = Arc::new(MockSummaryProvider);
+        let action = manager.ensure_context_fits(&messages, provider);
+        assert!(
+            matches!(action, CompactionAction::HardCompacted(_)),
+            "an unsummarizable shrink must fall back to the drop, got {action:?}"
+        );
+    });
+}
+
+/// Regression for the token-accounting bug the shrink rescue exposed: the apply
+/// path subtracted the compacted span from a TRUSTED char cache twice, so the
+/// estimate sank toward zero and the manager believed it was under budget while
+/// the request was far over it. This pins the estimate against an independent
+/// measurement of the actual active slice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn applied_compaction_leaves_the_active_char_estimate_exact() {
+    let mut manager = CompactionManager::new().with_budget(200_000);
+    // `notify_message_added` keeps the cache TRUSTED (append-only fast path),
+    // which is the state in which the double subtraction was invisible.
+    let messages: Vec<Message> = (0..40)
+        .map(|index| {
+            let message = make_text_message(Role::User, &format!("turn {index} {}", "y".repeat(1_000)));
+            manager.notify_message_added();
+            message
+        })
+        .collect();
+
+    let provider: Arc<dyn Provider> = Arc::new(MockSummaryProvider);
+    manager
+        .force_compact_with(&messages, provider)
+        .expect("manual compaction should start");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        manager.check_and_apply_compaction_with(&messages);
+        if !manager.is_compacting() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!manager.is_compacting(), "compaction must have been applied");
+
+    let expected: usize = manager
+        .active_messages(&messages)
+        .iter()
+        .map(message_char_count)
+        .sum();
+    assert_eq!(
+        manager.active_chars.value(),
+        expected,
+        "the cached char estimate must equal the real active slice after a compaction is applied"
+    );
+    assert!(manager.compacted_count() > 0, "compaction must have advanced");
+    assert!(
+        manager.active_chars.value() > 0,
+        "the active slice must not be accounted as zero"
+    );
+}
+
+/// ---------- Harness C3 unit test (02-harness-spec §5.2) ----------
 /// C3 mechanics at unit scale (spec §4.3): protected span survives
 /// byte-identical through the retention-marker path, the clearable wall is
 /// replaced by a cue+ref (never verbatim), and expanding the ref returns
