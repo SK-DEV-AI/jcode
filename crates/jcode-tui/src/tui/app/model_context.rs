@@ -331,9 +331,21 @@ impl App {
                     deadline: Instant::now() + Duration::from_secs(3),
                     remote_resend,
                 });
+                // One line for the cause, one line for the switch. Nothing else.
+                // Callers that already printed the provider error skip the cause.
+                if !self
+                    .display_messages
+                    .last()
+                    .is_some_and(|message| message.role == "error")
+                {
+                    self.push_display_message(DisplayMessage::error(format!(
+                        "{}: {}",
+                        prompt.from_label, reason
+                    )));
+                }
                 self.push_display_message(DisplayMessage::system(format!(
-                    "{} unavailable: {}\nSwitching to {} and retrying in 3s. Esc to cancel.",
-                    prompt.from_label, reason, prompt.to_label,
+                    "↪ Switching to {} in 3s. Esc to cancel.",
+                    prompt.to_label,
                 )));
                 self.set_status_notice(format!(
                     "Provider auto-switch → {} in 3s (Esc to cancel)",
@@ -554,13 +566,33 @@ impl App {
         }
         let pool = crate::auth::account_pool::AccountPool::load();
         let source_identity = Self::fallback_pool_identity(&current_api_method);
-        let source_is_pooled = source_identity.as_ref().is_some_and(|(key, api_key)| {
-            !pool.excluded.contains(key)
-                && pool.is_member(
-                    key,
-                    crate::auth::account_pool::default_member(key, *api_key),
-                )
-        });
+        let source_is_pooled = match source_identity.as_ref() {
+            Some((key, api_key)) => {
+                !pool.excluded.contains(key)
+                    && pool.is_member(
+                        key,
+                        crate::auth::account_pool::default_member(key, *api_key),
+                    )
+            }
+            // An unlabeled OAuth source (e.g. a remote session that does not
+            // know the account label) is still a subscription login, which is
+            // pooled by default. Treat it as pooled unless every account of
+            // that provider was excluded, so failover is automatic instead of
+            // falling back to a manual Ctrl+Y offer.
+            None => {
+                let prefix = match current_api_method.as_str() {
+                    "claude-oauth" => Some("claude:"),
+                    "openai-oauth" => Some("openai:"),
+                    _ => None,
+                };
+                prefix.is_some_and(|prefix| {
+                    let excluded_all = !pool.excluded.is_empty()
+                        && pool.excluded.iter().any(|key| key.starts_with(prefix))
+                        && !pool.members.iter().any(|key| key.starts_with(prefix));
+                    !excluded_all
+                })
+            }
+        };
         let automatic = crate::provider::parse_failover_prompt_message(error).is_none()
             && (options.credential_failure || failover_decision.should_failover())
             && source_is_pooled
@@ -584,10 +616,14 @@ impl App {
                         && identity != source_identity
                 })
                 .collect();
+            // Within one account, always prefer the newest-generation model.
             approved.sort_by_key(|route| {
-                Self::fallback_pool_identity(&route.api_method)
-                    .and_then(|(key, _)| pool.members.iter().position(|member| member == &key))
-                    .unwrap_or(usize::MAX)
+                (
+                    Self::fallback_pool_identity(&route.api_method)
+                        .and_then(|(key, _)| pool.members.iter().position(|member| member == &key))
+                        .unwrap_or(usize::MAX),
+                    jcode_provider_core::model_generation_rank(&route.model),
+                )
             });
             if let Some(route) = approved.first() {
                 let target_route =
@@ -634,8 +670,8 @@ impl App {
         // a second time.
         let key_label = crate::tui::keybind::fallback_switch_key_label();
         self.push_display_message(DisplayMessage::system(format!(
-            "↪ {} failed. Fallback available: press {} to switch to {} and resend.",
-            from_label, key_label, target_label,
+            "↪ Press {} to switch to {} and resend.",
+            key_label, target_label,
         )));
         self.set_status_notice(format!("Press {} to switch to {}", key_label, route.model));
         self.pending_fallback_offer = Some(super::PendingFallbackOffer {
@@ -1647,8 +1683,33 @@ impl App {
                 lines.push("  hard limit reached".to_string());
             }
 
+            if let Some(credits) = &provider.openai_reset_credits {
+                lines.push(format!(
+                    "  Banked resets: {} available",
+                    credits.available_count
+                ));
+            }
+            if let Some(offer) = &provider.anthropic_limit_reset {
+                let next = offer
+                    .next_available_at
+                    .as_deref()
+                    .filter(|_| !offer.available)
+                    .map(crate::usage::format_reset_time)
+                    .map(|time| format!(" · next in {}", time))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "  Session resets: {} available{}",
+                    u64::from(offer.available),
+                    next
+                ));
+            }
+
             if provider.limits.is_empty() && provider.extra_info.is_empty() {
-                lines.push("  no usage data available".to_string());
+                if provider.openai_reset_credits.is_none()
+                    && provider.anthropic_limit_reset.is_none()
+                {
+                    lines.push("  no usage data available".to_string());
+                }
                 continue;
             }
 
@@ -1693,7 +1754,11 @@ impl App {
             format!("! {} - {:.0}% used", provider.provider_name, max_percent)
         } else if max_percent >= 70.0 {
             format!("~ {} - {:.0}% used", provider.provider_name, max_percent)
-        } else if provider.limits.is_empty() && provider.extra_info.is_empty() {
+        } else if provider.limits.is_empty()
+            && provider.extra_info.is_empty()
+            && provider.openai_reset_credits.is_none()
+            && provider.anthropic_limit_reset.is_none()
+        {
             format!("{} - no data", provider.provider_name)
         } else if max_percent > 0.0 {
             format!("+ {} - {:.0}% used", provider.provider_name, max_percent)

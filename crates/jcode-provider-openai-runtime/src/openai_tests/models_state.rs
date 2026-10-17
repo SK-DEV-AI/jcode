@@ -1,18 +1,12 @@
 #[test]
 fn test_openai_supports_codex_models() {
     let _guard = jcode_base::storage::lock_test_env();
-    jcode_base::auth::codex::set_active_account_override(Some(
-        "openai-supports-codex-models".to_string(),
-    ));
-    jcode_base::provider::populate_account_models(vec![
-        "gpt-5.6-sol".to_string(),
-        "gpt-5.1-codex".to_string(),
-        "gpt-5.1-codex-mini".to_string(),
-        "gpt-5.2-codex".to_string(),
-    ]);
+    let home = tempfile::TempDir::new().unwrap();
+    let _home = EnvVarGuard::set_path("JCODE_HOME", home.path());
+    let _model = EnvVarGuard::remove("JCODE_OPENAI_MODEL");
 
     let creds = CodexCredentials {
-        access_token: "test".to_string(),
+        access_token: "catalog-codex-models-test".to_string(),
         refresh_token: String::new(),
         id_token: None,
         account_id: None,
@@ -20,6 +14,17 @@ fn test_openai_supports_codex_models() {
     };
 
     let provider = OpenAIProvider::new(creds);
+    // Model validation uses the loaded credential's catalog, not the active
+    // account's generic slot. Seed exactly that scope under an isolated home.
+    jcode_base::provider::populate_account_models_for_scope(
+        &provider.catalog_scope(),
+        vec![
+            "gpt-5.6-sol".to_string(),
+            "gpt-5.1-codex".to_string(),
+            "gpt-5.1-codex-mini".to_string(),
+            "gpt-5.2-codex".to_string(),
+        ],
+    );
     assert!(provider.available_models().contains(&"gpt-5.2-codex"));
     assert!(provider.available_models().contains(&"gpt-5.1-codex-mini"));
     assert!(provider.available_models().contains(&"gpt-5.6-sol"));
@@ -32,8 +37,6 @@ fn test_openai_supports_codex_models() {
 
     provider.set_model("gpt-5.1-codex-mini").unwrap();
     assert_eq!(provider.model(), "gpt-5.1-codex-mini");
-
-    jcode_base::auth::codex::set_active_account_override(None);
 }
 
 #[test]
@@ -65,18 +68,22 @@ fn test_openai_switching_models_include_dynamic_catalog_entries() {
 #[test]
 fn test_chatgpt_web_model_bypasses_live_api_catalog() {
     let _guard = jcode_base::storage::lock_test_env();
-    jcode_base::auth::codex::set_active_account_override(Some("web-model-test".to_string()));
-    jcode_base::provider::populate_account_models(vec!["gpt-5.6-sol".to_string()]);
+    let home = tempfile::TempDir::new().unwrap();
+    let _home = EnvVarGuard::set_path("JCODE_HOME", home.path());
     let _model = EnvVarGuard::set("JCODE_OPENAI_MODEL", CHATGPT_WEB_MODEL);
 
     let provider = OpenAIProvider::new(CodexCredentials {
-        access_token: "test".to_string(),
+        access_token: "catalog-web-model-test".to_string(),
         refresh_token: String::new(),
         id_token: None,
         account_id: None,
         expires_at: None,
     });
 
+    jcode_base::provider::populate_account_models_for_scope(
+        &provider.catalog_scope(),
+        vec!["gpt-5.6-sol".to_string()],
+    );
     assert_eq!(provider.model(), CHATGPT_WEB_MODEL);
     assert_eq!(provider.transport().as_deref(), Some("browser"));
     assert!(
@@ -87,8 +94,6 @@ fn test_chatgpt_web_model_bypasses_live_api_catalog() {
     provider.set_model("gpt-5.6-sol").unwrap();
     provider.set_model(CHATGPT_WEB_MODEL).unwrap();
     assert_eq!(provider.model(), CHATGPT_WEB_MODEL);
-
-    jcode_base::auth::codex::set_active_account_override(None);
 }
 
 #[test]
@@ -491,35 +496,71 @@ fn resolve_api_base_precedence_and_validation() {
 
 #[test]
 fn test_ultrafast_service_tier_round_trips_into_request_payload() {
-    let provider = OpenAIProvider::new(CodexCredentials {
-        access_token: "test".to_string(),
-        refresh_token: String::new(),
-        id_token: None,
-        account_id: None,
-        expires_at: None,
-    });
-    // Write the model directly: set_model validates against the machine's
-    // cached account catalog, which is not what this test is about.
-    *provider.model.try_write().unwrap() = "gpt-6-astra".to_string();
-    assert_eq!(
-        provider.available_service_tiers(),
-        vec!["priority", "ultrafast", "flex"]
-    );
-
-    for alias in ["ultrafast", "ultra", "Ultra-Fast"] {
-        provider.set_service_tier(alias).unwrap();
-        assert_eq!(provider.service_tier().as_deref(), Some("ultrafast"));
+    let _guard = jcode_base::storage::lock_test_env();
+    for credentials in [api_key_creds("sk-ultrafast-test"), oauth_creds()] {
+        let provider = OpenAIProvider::new(credentials);
+        for model in ["gpt-6-astra", "gpt-6.1-sol", "gpt-5.6-sol"] {
+            // Avoid depending on the machine's cached account catalog.
+            *provider.model.try_write().unwrap() = model.to_string();
+            assert_eq!(
+                provider.available_service_tiers(),
+                vec!["priority", "ultrafast", "flex"]
+            );
+            for alias in ["ultrafast", "ultra", "Ultra-Fast"] {
+                provider.set_service_tier(alias).unwrap();
+                assert_eq!(provider.service_tier().as_deref(), Some("ultrafast"));
+            }
+            for is_chatgpt_mode in [false, true] {
+                let request = provider.response_request_for_model(model, &[], &[], "sys", is_chatgpt_mode);
+                assert_eq!(request["service_tier"], serde_json::json!("ultrafast"));
+            }
+            let fork = provider.fork();
+            assert_eq!(fork.service_tier().as_deref(), Some("ultrafast"));
+            provider.set_service_tier("off").unwrap();
+            assert_eq!(provider.service_tier(), None);
+            assert_eq!(fork.service_tier().as_deref(), Some("ultrafast"));
+            let request = provider.response_request_for_model(model, &[], &[], "sys", true);
+            assert!(request.get("service_tier").is_none());
+        }
+        *provider.model.try_write().unwrap() = "gpt-5.5".to_string();
+        assert_eq!(provider.available_service_tiers(), vec!["priority", "flex"]);
     }
-    let request = provider.response_request_for_model("gpt-6-astra", &[], &[], "sys", true);
-    assert_eq!(request["service_tier"], serde_json::json!("ultrafast"));
+}
 
-    provider.set_service_tier("off").unwrap();
-    assert_eq!(provider.service_tier(), None);
-    let request = provider.response_request_for_model("gpt-6-astra", &[], &[], "sys", true);
-    assert!(request.get("service_tier").is_none());
+#[test]
+fn test_ultrafast_rejects_unsupported_models_and_filters_saved_or_retained_tiers() {
+    let _guard = jcode_base::storage::lock_test_env();
+    for credentials in [api_key_creds("sk-ultrafast-test"), oauth_creds()] {
+        let provider = OpenAIProvider::new(credentials);
+        *provider.model.try_write().unwrap() = "gpt-5.5".to_string();
+        provider.set_service_tier("priority").unwrap();
+        for alias in ["ultrafast", "ultra", "ultra-fast"] {
+            assert!(provider.set_service_tier(alias).is_err());
+            assert_eq!(provider.service_tier().as_deref(), Some("priority"));
+        }
 
-    *provider.model.try_write().unwrap() = "gpt-5.5".to_string();
-    assert_eq!(provider.available_service_tiers(), vec!["priority", "flex"]);
+        // Exercise exactly the normalized state a saved config override loads.
+        *provider.service_tier.write().unwrap() = OpenAIProvider::load_service_tier(Some("ultra"));
+        assert_eq!(provider.service_tier(), None);
+        for is_chatgpt_mode in [false, true] {
+            let request = provider.response_request_for_model("gpt-5.5", &[], &[], "sys", is_chatgpt_mode);
+            assert!(request.get("service_tier").is_none());
+        }
+
+        *provider.model.try_write().unwrap() = "gpt-6.1-sol".to_string();
+        assert_eq!(provider.service_tier().as_deref(), Some("ultrafast"));
+        provider.set_service_tier("ultrafast").unwrap();
+        // Gate against the actual request model, not only the selected model.
+        let request = provider.response_request_for_model("gpt-5.5", &[], &[], "sys", false);
+        assert!(request.get("service_tier").is_none());
+        *provider.model.try_write().unwrap() = "gpt-5.5".to_string();
+        assert_eq!(provider.service_tier(), None);
+        *provider.model.try_write().unwrap() = "gpt-6.1-sol".to_string();
+        let request = provider.response_request_for_model("gpt-6.1-sol", &[], &[], "sys", false);
+        assert_eq!(request["service_tier"], "ultrafast");
+        provider.set_service_tier("off").unwrap();
+        assert_eq!(provider.service_tier(), None);
+    }
 }
 
 fn api_key_creds(key: &str) -> CodexCredentials {

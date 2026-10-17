@@ -444,6 +444,30 @@ pub(in crate::tui::app) fn handle_server_event(
     event: ServerEvent,
     remote: &mut impl RemoteEventState,
 ) -> bool {
+    // Pure presence/catalog/telemetry traffic must not defeat a 30-minute idle
+    // period. Every other event may mutate the transcript or start active work.
+    if !matches!(
+        &event,
+        ServerEvent::Pong { .. }
+            | ServerEvent::Ack { .. }
+            | ServerEvent::SwarmStatus { .. }
+            | ServerEvent::SidePanelState { .. }
+            | ServerEvent::ModelUsageUpdated { .. }
+            | ServerEvent::AvailableModelsUpdated { .. }
+            | ServerEvent::MemoryActivity { .. }
+            | ServerEvent::McpStatus { .. }
+    ) {
+        let reason = match &event {
+            ServerEvent::History { .. } => "server_history",
+            ServerEvent::SidePaneImages { .. } => "server_images",
+            ServerEvent::SwarmPlan { .. } => "server_swarm_plan",
+            ServerEvent::Notification { .. } => "server_notification",
+            ServerEvent::ModelChanged { .. } => "server_model_changed",
+            ServerEvent::AgentModelsChanged { .. } => "server_agent_models_changed",
+            _ => "server_event",
+        };
+        app.wake_idle_hibernation_for(reason);
+    }
     if let ServerEvent::Done { id } = &event
         && app.usage_reset.invalidate_requests.remove(id).is_some()
     {
@@ -919,6 +943,49 @@ pub(in crate::tui::app) fn handle_server_event(
             app.status_detail = Some(detail);
             eager_stream_redraw
         }
+        ServerEvent::ServiceTierReported { requested, tier } => {
+            // `auto` is an unresolved routing policy, not the tier ultimately
+            // used for a response. It can precede a resolved `default` report
+            // on every request. Do not turn that into a mismatch, replace a
+            // resolved report, or consume an explicit confirmation request.
+            if tier == "auto" {
+                return false;
+            }
+            // An older in-flight response must not confirm a newly requested tier.
+            if app_mod::service_tier_display_label(requested.as_deref().unwrap_or("default"))
+                != app_mod::service_tier_display_label(
+                    app.remote_service_tier.as_deref().unwrap_or("default"),
+                )
+            {
+                return false;
+            }
+            let report = (requested.clone(), tier.clone());
+            let pending = std::mem::take(&mut app.remote_service_tier_confirmation_pending);
+            if app.remote_reported_service_tier.as_ref() == Some(&report) && !pending {
+                return false;
+            }
+            app.remote_reported_service_tier = Some(report);
+            let requested_label = requested.as_deref().unwrap_or("default");
+            let matches = requested_label == tier
+                || (matches!(requested_label, "priority" | "fast")
+                    && matches!(tier.as_str(), "priority" | "fast"))
+                || (matches!(requested_label, "off" | "auto" | "default")
+                    && matches!(tier.as_str(), "default" | "standard"));
+            // Keep the badge current on every report, but only interrupt the
+            // transcript when confirming an explicit speed change.
+            if pending {
+                let message = if matches {
+                    format!("Provider confirmed service tier: {tier}.")
+                } else {
+                    format!(
+                        "Requested {requested_label}, but provider reports {tier}. Requested speed is not confirmed."
+                    )
+                };
+                app.push_display_message(DisplayMessage::system(message.clone()));
+                app.set_status_notice(message);
+            }
+            true
+        }
         ServerEvent::TextDone => false,
         ServerEvent::MessageEnd { .. } => {
             app.pause_streaming_tps(true);
@@ -1318,6 +1385,27 @@ pub(in crate::tui::app) fn handle_server_event(
             }
             remote.clear_pending();
             remote.reset_call_output_tokens_seen();
+            // Account quota exhaustion (e.g. OpenAI `usage_limit_reached`):
+            // the error line above is the whole explanation. Offer the next
+            // pool account as one line and skip retry/poke chatter, since
+            // resending to the spent account can never succeed.
+            if !is_failover_prompt
+                && jcode_provider_core::classify_failover_error_message(&message)
+                    .should_mark_provider_unavailable()
+                && !crate::tui::app::commands::is_auto_poke_connectivity_error(&message)
+                && app.offer_fallback_after_error_with_payload(
+                    &message,
+                    failed_fallback_payload.clone(),
+                )
+            {
+                app.clear_pending_remote_retry();
+                crate::tui::app::commands::disable_auto_poke(app);
+                app.overnight_auto_poke = None;
+                if app.pending_provider_failover.is_none() {
+                    app.restore_failed_input_to_box();
+                }
+                return false;
+            }
             if crate::provider::parse_failover_prompt_message(&message).is_some() {
                 // The server already exhausted the same-provider account pool.
                 // Decode the control payload instead of printing its JSON, and
@@ -2541,30 +2629,45 @@ pub(in crate::tui::app) fn handle_server_event(
         ServerEvent::ServiceTierChanged {
             service_tier,
             error,
+            pending,
             ..
         } => {
-            if let Some(err) = error {
+            if pending {
+                app.push_display_message(DisplayMessage::system(
+                    "Speed change requested. Waiting for session configuration access.",
+                ));
+                app.set_status_notice("Speed: change requested (waiting)");
+            } else if let Some(err) = error {
                 app.push_display_message(DisplayMessage::error(format!(
                     "Failed to set fast mode: {}",
                     err
                 )));
             } else {
+                let tier_changed = app.remote_service_tier != service_tier;
                 app.remote_service_tier = service_tier.clone();
+                if tier_changed {
+                    app.remote_reported_service_tier = None;
+                    app.remote_service_tier_confirmation_pending = true;
+                }
                 let enabled = app_mod::service_tier_is_fast(service_tier.as_deref());
                 let label = service_tier
                     .as_deref()
                     .map(app_mod::service_tier_display_label)
                     .unwrap_or("Standard");
                 let applies_next_request = app.is_processing;
-                app.push_display_message(DisplayMessage::system(
-                    app_mod::fast_mode_success_message(enabled, label, applies_next_request),
-                ));
+                // Duplicate acknowledgements should not flood the transcript or
+                // discard a provider confirmation for the unchanged tier.
+                if tier_changed {
+                    app.push_display_message(DisplayMessage::system(
+                        app_mod::fast_mode_success_message(enabled, label, applies_next_request),
+                    ));
+                }
                 app.set_status_notice(app_mod::fast_mode_status_notice(
                     service_tier.as_deref(),
                     applies_next_request,
                 ));
             }
-            false
+            true
         }
         ServerEvent::TransportChanged {
             transport, error, ..

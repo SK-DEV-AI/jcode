@@ -156,6 +156,10 @@ impl<P> Default for ResetState<P> {
 }
 
 impl<P> ResetState<P> {
+    pub(super) fn is_running(&self) -> bool {
+        self.receiver.is_some() || self.quota_refresh.is_some()
+    }
+
     fn finish(&mut self, reply: Reply<P>) -> String {
         self.receiver = None;
         self.redeeming = false;
@@ -389,8 +393,9 @@ impl App {
                 Err(oneshot::error::TryRecvError::Empty)
             )
         {
+            // Only the cached snapshot is refreshed. Never pop an unrequested
+            // usage card into the transcript after a quota error.
             self.usage_reset.quota_refresh = None;
-            self.usage_reset.refresh_usage = true;
         }
         // A report already in flight may have read pre-reset state. Queue a fresh
         // report after it completes instead of silently dropping the refresh.

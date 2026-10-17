@@ -566,6 +566,17 @@ impl App {
 }
 
 impl crate::tui::TuiState for App {
+    fn hibernation_frame(&self) -> Option<&ratatui::buffer::Buffer> {
+        self.idle_hibernation.frame.as_ref()
+    }
+
+    fn hibernation_notice(&self) -> Option<&str> {
+        self.idle_hibernation
+            .frame
+            .as_ref()
+            .map(|_| self.idle_hibernation.notice.as_str())
+    }
+
     fn display_messages(&self) -> &[DisplayMessage] {
         &self.display_messages
     }
@@ -976,6 +987,9 @@ impl crate::tui::TuiState for App {
     }
 
     fn status_notice(&self) -> Option<String> {
+        if self.idle_hibernation.frame.is_some() {
+            return Some(self.idle_hibernation.notice.clone());
+        }
         // This priority notice is owned by the telemetry handshake, not the
         // expiring general status slot. Other notices cannot clobber it.
         if crate::telemetry::pending_oauth_account_notice().is_some()
@@ -1664,7 +1678,38 @@ impl crate::tui::TuiState for App {
             context_limit: Some(self.context_limit as usize),
             model,
             reasoning_effort,
-            service_tier,
+            service_tier: if !self.is_remote {
+                service_tier
+            } else {
+                service_tier
+                    .or_else(|| {
+                        (self.remote_service_tier_confirmation_pending
+                            || self.remote_reported_service_tier.as_ref().is_some_and(
+                                |(sent, tier)| {
+                                    sent.is_none()
+                                        && super::service_tier_display_label(tier) != "Standard"
+                                },
+                            ))
+                        .then(|| "default".to_string())
+                    })
+                    .map(|requested| {
+                        let label = super::service_tier_display_label(&requested);
+                        match self.remote_reported_service_tier.as_ref() {
+                            Some((sent, applied))
+                                if super::service_tier_display_label(
+                                    sent.as_deref().unwrap_or("default"),
+                                ) == label =>
+                            {
+                                if super::service_tier_display_label(applied) == label {
+                                    requested
+                                } else {
+                                    format!("{label} requested, {applied} applied")
+                                }
+                            }
+                            _ => format!("{label} requested (unconfirmed)"),
+                        }
+                    })
+            },
             native_compaction_mode,
             native_compaction_threshold_tokens,
             session_count,
