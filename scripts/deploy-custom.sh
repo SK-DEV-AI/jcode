@@ -51,10 +51,20 @@ log "deploying HEAD ${HEAD_FULL} (short ${HEAD_SHORT}) from ${REPO_ROOT}"
 # on it (build.rs:174), so this both refreshes the stamp and forces the
 # metadata rebuild without `cargo clean`. Full (not short) hash: the short
 # form is a prefix of it, so the short-hash verify in step 5 still matches.
-# Mirrors DEV-GUIDE section 10 exactly: --profile selfdev -p jcode --bin jcode.
+# Mirrors DEV-GUIDE section 10 exactly: --profile selfdev -p jcode --bin jcode
+# --features embeddings is LOAD-BEARING, not optional (2026-10-17, lesson 37).
+# Without it crate::embedding resolves to embedding_stub.rs, every embed call
+# returns Err, and ensure_embedding is FAIL-OPEN (memory.rs:193-196) — so rows
+# are written with no vector, silently, forever. Every custom binary deployed
+# before this fix was stubbed: the live one had 0 occurrences of
+# "all-MiniLM-L6-v2" and 0 of "model.onnx" while stub markers were present.
+# The fork's whole reason to exist is the memory system, whose heaviest
+# ranking term is dense (rrf_dense_weight = 3.0), so the product must never
+# ship without local embeddings. A stub build also makes backfill_embeddings a
+# guaranteed no-op -- verify with the strings check in step 5b.
 (
   cd "$REPO_ROOT"
-  JCODE_BUILD_GIT_HASH="$HEAD_FULL" cargo build --profile selfdev -p jcode --bin jcode
+  JCODE_BUILD_GIT_HASH="$HEAD_FULL" cargo build --profile selfdev -p jcode --bin jcode --features embeddings
 )
 FRESH_BIN="${REPO_ROOT}/target/selfdev/jcode"
 [[ -x "$FRESH_BIN" ]] || die "fresh binary missing or not executable: ${FRESH_BIN}"
@@ -85,6 +95,24 @@ log "swapped ${CUSTOM_BIN} (swap recorded in ${SWAPPED_AT})"
 file_version="$("$CUSTOM_BIN" --version 2>&1)" || die "--version failed on deployed file"
 [[ "$file_version" == *"$HEAD_SHORT"* ]] || die "version '${file_version}' does not contain short hash ${HEAD_SHORT} — stamp lagged, refusing to bless this binary"
 log "file version OK: ${file_version}"
+
+# (5b) GATING FEATURE GATE. The --version stamp above proves the binary is
+# built from HEAD, but NOT which FEATURES it was built with — and a stub build
+# carries a perfectly correct stamp. This exact gap shipped 2026-10-16/17: the
+# version said v0.98.147-dev (e9deddf81) and was nonetheless embedding-less,
+# so 85.3% of the corpus silently carried no vector. A missing feature and a
+# broken feature are indistinguishable from the data, so assert on the binary
+# itself: the real model name MUST be present and the stub marker MUST NOT be.
+# Refuse to bless a stubbed binary. (lesson 37)
+stub_count="$(strings -a "$CUSTOM_BIN" 2>/dev/null | grep -c 'Embeddings feature not compiled in this build' || true)"
+model_count="$(strings -a "$CUSTOM_BIN" 2>/dev/null | grep -c 'all-MiniLM-L6-v2' || true)"
+if [[ "${model_count:-0}" -eq 0 ]]; then
+  die "deployed binary carries NO local embedding model (all-MiniLM-L6-v2 count=0) — built without --features embeddings; memory dense ranking would be silently inert. Refusing to bless."
+fi
+if [[ "${stub_count:-0}" -ne 0 ]]; then
+  die "deployed binary contains the embedding STUB marker (count=${stub_count}) despite the real model being present — mixed build, refusing to bless."
+fi
+log "feature gate OK: local embeddings present (model markers=${model_count}, stub markers=0)"
 
 # Advisory-only wrapper check (never gating, never boots anything): only
 # when a listener is already live on the custom socket. A mismatch here
