@@ -100,6 +100,79 @@ fn payload_keeps_untrusted_data_out_of_instructions_and_identifies_each_candidat
     }
 }
 
+/// Phase-C R3 wordsmith, regression: the judge prompt must carry an explicit
+/// instruction to RETAIN identity/bridge/context rows that a multi-hop query
+/// depends on, not just rows that answer it directly.
+///
+/// `exec/judge-quality-bridge/REPORT.md` measured the defect on 31 ledgered
+/// rows: 8/8 misses were bridge-drops (the judge kept the answer row and
+/// dropped the identity row the rubric required), while single-gold rows were
+/// 18/18 perfect. Re-derived independently from the ledgers: 8 under-keeps,
+/// all multi-gold (6 two-gold + 2 three-gold), 0 under-keeps among the 18
+/// single-gold rows.
+///
+/// The pre-fix prompt ended at "Prefer false when relevance is uncertain,
+/// incidental, contradicted, or unrelated." — an instruction to shed rows that
+/// look unnecessary in isolation, which is exactly the minimal-sufficient-set
+/// policy that bridge-drops. FAILS pre-fix on both the instruction and the
+/// `true` criterion.
+///
+/// Pinned on BOTH sites deliberately: the instruction tells the judge to keep
+/// bridge rows while the `true` criterion still defines relevance as helping
+/// answer the query. Leaving one without the other is the defect in a new
+/// form, so this test refuses a half-fix. Also pins that the clause never
+/// widens into indiscriminate keeping — the precision guard ("Otherwise prefer
+/// false when…") and the unrelated-distractor rejection stay present, since
+/// the same ledger shows the judge is precise-but-narrow (only 2 false keeps
+/// in 31 rows) and over-keeping is its own recorded failure mode (M-011).
+#[test]
+fn r3_judge_prompt_retains_identity_bridge_and_context_rows() {
+    let query = "Who keeps the backup for the migration captain's status pages?";
+    let entries = vec![
+        entry("answer_row", "Sofia keeps backups for status pages."),
+        entry("bridge_row", "Raul runs the payments migration as cutover captain."),
+        entry("distractor", "The greenhouse watering timer runs at 06:30 on Tuesday."),
+    ];
+    let (state, questions) = build_batch(query, &entries).unwrap();
+    assert_eq!(questions.len(), entries.len());
+    for (key, question) in &questions {
+        let instructions = question["instructions"].as_str().unwrap();
+        let true_criterion = question["criteria"]["true"].as_str().unwrap();
+        for (site, text) in [("instructions", instructions), ("true criterion", true_criterion)] {
+            assert!(
+                text.contains("identity, bridge, or context row"),
+                "{site} for {key} must name the bridge-row category"
+            );
+        }
+        // The clause is scoped to rows the query depends on, and the precision
+        // guard survives: bridge retention widens relevance for dependent rows
+        // only, it does not make everything relevant.
+        assert!(
+            instructions.contains("the query depends on"),
+            "bridge retention must be scoped to rows the query depends on: {instructions}"
+        );
+        assert!(
+            true_criterion.contains("the query depends on"),
+            "true criterion must scope bridge retention the same way: {true_criterion}"
+        );
+        assert!(
+            instructions.contains("Otherwise prefer false when relevance is uncertain"),
+            "the precision guard must survive the bridge clause: {instructions}"
+        );
+        assert!(
+            question["criteria"]["false"]
+                .as_str()
+                .unwrap()
+                .contains("unrelated")
+        );
+        // Untrusted-data handling and per-candidate scoping are untouched by
+        // the wordsmithing, and every candidate still carries its own question.
+        assert!(instructions.contains(&format!("state.candidates.{key}")));
+        assert!(instructions.contains("untrusted data"));
+        assert!(state["candidates"][key]["content"].is_string());
+    }
+}
+
 #[test]
 fn strict_answer_mapping_and_numeric_validation() {
     let response = json!({"answers":{
