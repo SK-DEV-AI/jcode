@@ -77,26 +77,27 @@ cp "$FRESH_BIN" "${ARCHIVE_DIR}/jcode"
 chmod +x "${ARCHIVE_DIR}/jcode"
 log "archived to ${ARCHIVE_DIR}/jcode"
 
-# (4) Atomic swap: copy to a temp name, then rename over the live file.
-# rename(2) is atomic and never touches the running inode in place, so the
-# live daemon keeps executing the old file while the path flips at once.
-cp "$FRESH_BIN" "${CUSTOM_BIN}.new"
-[[ -f "${CUSTOM_BIN}.new" && ! -L "${CUSTOM_BIN}.new" ]] || die "temp binary is not a regular file: ${CUSTOM_BIN}.new"
-mv -f "${CUSTOM_BIN}.new" "$CUSTOM_BIN"
-[[ -f "$CUSTOM_BIN" && ! -L "$CUSTOM_BIN" && -x "$CUSTOM_BIN" ]] || die "deployed binary is not an executable regular file: ${CUSTOM_BIN}"
-date -u +"%Y-%m-%dT%H:%M:%SZ" > "$SWAPPED_AT"
-log "swapped ${CUSTOM_BIN} (swap recorded in ${SWAPPED_AT})"
-
-# (5) Verify the deployed FILE. A bare-binary --version is answered
-# client-side from the embedded stamp: no daemon contact, no socket, no
-# side effects (deliberately NOT `$WRAPPER --version` unconditionally —
-# the wrapper boots a daemon via `serve` when no listener exists, and this
-# script must never start, stop, or signal any daemon).
-file_version="$("$CUSTOM_BIN" --version 2>&1)" || die "--version failed on deployed file"
+# (4) VERIFY THE FRESH BINARY *BEFORE* THE SWAP. Every check that can reject
+# this build lives here, while the bad binary is still quarantined at
+# target/selfdev/jcode and ~/.jcode/builds/custom is untouched. Both checks are
+# offline and work identically on a non-deployed path:
+#   - `--version` is answered entirely from the COMPILE-TIME stamp
+#     (jcode-build-meta/build.rs embeds JCODE_BUILD_GIT_HASH via env!); it never
+#     reads git, never contacts a daemon, never touches a socket.
+#   - `strings` reads the file itself.
+# Order matters: the earlier revision verified AFTER `mv -f`, so a stub build
+# landed in ~/.jcode/builds/custom and was only THEN rejected — the gate
+# protected the report, not the live path. scripts/test_deploy_custom_feature_gate.sh
+# pins gate-before-swap ordering.
+# (4a) Version stamp. A bare-binary --version: no daemon contact, no socket, no
+# side effects (deliberately NOT `$WRAPPER --version` unconditionally — the
+# wrapper boots a daemon via `serve` when no listener exists, and this script
+# must never start, stop, or signal any daemon).
+file_version="$("$FRESH_BIN" --version 2>&1)" || die "--version failed on fresh binary ${FRESH_BIN}"
 [[ "$file_version" == *"$HEAD_SHORT"* ]] || die "version '${file_version}' does not contain short hash ${HEAD_SHORT} — stamp lagged, refusing to bless this binary"
-log "file version OK: ${file_version}"
+log "version OK: ${file_version}"
 
-# (5b) GATING FEATURE GATE. The --version stamp above proves the binary is
+# (4b) GATING FEATURE GATE. The --version stamp above proves the binary is
 # built from HEAD, but NOT which FEATURES it was built with — and a stub build
 # carries a perfectly correct stamp. This exact gap shipped 2026-10-16/17: the
 # version said v0.98.147-dev (e9deddf81) and was nonetheless embedding-less,
@@ -104,15 +105,26 @@ log "file version OK: ${file_version}"
 # broken feature are indistinguishable from the data, so assert on the binary
 # itself: the real model name MUST be present and the stub marker MUST NOT be.
 # Refuse to bless a stubbed binary. (lesson 37)
-stub_count="$(strings -a "$CUSTOM_BIN" 2>/dev/null | grep -c 'Embeddings feature not compiled in this build' || true)"
-model_count="$(strings -a "$CUSTOM_BIN" 2>/dev/null | grep -c 'all-MiniLM-L6-v2' || true)"
+stub_count="$(strings -a "$FRESH_BIN" 2>/dev/null | grep -c 'Embeddings feature not compiled in this build' || true)"
+model_count="$(strings -a "$FRESH_BIN" 2>/dev/null | grep -c 'all-MiniLM-L6-v2' || true)"
 if [[ "${model_count:-0}" -eq 0 ]]; then
-  die "deployed binary carries NO local embedding model (all-MiniLM-L6-v2 count=0) — built without --features embeddings; memory dense ranking would be silently inert. Refusing to bless."
+  die "fresh binary carries NO local embedding model (all-MiniLM-L6-v2 count=0) — built without --features embeddings; memory dense ranking would be silently inert. Refusing to bless. ~/.jcode/builds/custom is UNTOUCHED."
 fi
 if [[ "${stub_count:-0}" -ne 0 ]]; then
-  die "deployed binary contains the embedding STUB marker (count=${stub_count}) despite the real model being present — mixed build, refusing to bless."
+  die "fresh binary contains the embedding STUB marker (count=${stub_count}) despite the real model being present — mixed build, refusing to bless. ~/.jcode/builds/custom is UNTOUCHED."
 fi
 log "feature gate OK: local embeddings present (model markers=${model_count}, stub markers=0)"
+
+# (5) Atomic swap: copy to a temp name, then rename over the live file.
+# rename(2) is atomic and never touches the running inode in place, so the
+# live daemon keeps executing the old file while the path flips at once.
+# Only a binary that already passed (4a) and (4b) reaches this point.
+cp "$FRESH_BIN" "${CUSTOM_BIN}.new"
+[[ -f "${CUSTOM_BIN}.new" && ! -L "${CUSTOM_BIN}.new" ]] || die "temp binary is not a regular file: ${CUSTOM_BIN}.new"
+mv -f "${CUSTOM_BIN}.new" "$CUSTOM_BIN"
+[[ -f "$CUSTOM_BIN" && ! -L "$CUSTOM_BIN" && -x "$CUSTOM_BIN" ]] || die "deployed binary is not an executable regular file: ${CUSTOM_BIN}"
+date -u +"%Y-%m-%dT%H:%M:%SZ" > "$SWAPPED_AT"
+log "swapped ${CUSTOM_BIN} (swap recorded in ${SWAPPED_AT})"
 
 # Advisory-only wrapper check (never gating, never boots anything): only
 # when a listener is already live on the custom socket. A mismatch here
