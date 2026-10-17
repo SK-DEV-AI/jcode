@@ -125,6 +125,16 @@ name = "memory_recall_bench"
 path = "src/bin/memory_recall_bench.rs"
 required-features = ["dev-bins"]
 
+# Reach `MemoryManager::backfill_embeddings` against the REAL
+# ~/.jcode/memory store. A dev-bin rather than a CLI subcommand because the
+# production entry point resolves ONE project graph from a one-way hash of the
+# cwd (memory.rs:239), so it cannot reach the store's other project scopes; this
+# bin addresses the graph files directly. See src/bin/memory_backfill.rs.
+[[bin]]
+name = "memory_backfill"
+path = "src/bin/memory_backfill.rs"
+required-features = ["dev-bins"]
+
 [[bin]]
 name = "stale_rank"
 path = "src/bin/stale_rank.rs"
