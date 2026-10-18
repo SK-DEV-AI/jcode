@@ -1064,6 +1064,209 @@ mod batch_crash_tests {
         Ok(())
     }
 
+    /// REGRESSION (2026-10-19, session data loss CRITICAL): a clean load that
+    /// replays a journal entry carrying REAL MESSAGES must not leave those
+    /// messages existing only in RAM.
+    ///
+    /// `load_from_path` ran `reset_persist_state` BEFORE discarding the
+    /// journal, which stamped `persist_state.messages_len = messages.len()` —
+    /// so the replayed messages were marked ALREADY DURABLE while the journal
+    /// holding them was truncated. The next save's delta
+    /// (`self.messages[messages_len..]`) was therefore EMPTY, so nothing wrote
+    /// them back to the snapshot. A crash after that save lost the messages
+    /// permanently and silently.
+    ///
+    /// This test asserts the DURABLE artefact, not the in-memory one: it reads
+    /// the snapshot back off disk with a FRESH session id so nothing can serve
+    /// the answer from memory. It fails without the `mark_messages_full_dirty()`
+    /// that `discard_replayed_journal` now performs.
+    #[test]
+    fn replayed_journal_messages_survive_into_the_snapshot() -> anyhow::Result<()> {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir()?;
+        crate::env::set_var("JCODE_HOME", temp.path());
+        std::fs::create_dir_all(temp.path().join("sessions"))?;
+
+        let session_id = "session_replay_durability_1";
+        let mut session = Session::create_with_id(
+            session_id.to_string(),
+            None,
+            Some("replay durability".to_string()),
+        );
+        session.status = SessionStatus::Active;
+        session.add_message(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "the first durable message".to_string(),
+                cache_control: None,
+            }],
+        );
+        session.save().expect("initial snapshot");
+
+        // Now append a SECOND message directly to the journal, exactly as a
+        // crashed-then-restarted process would have left it: in the journal,
+        // not yet in any snapshot.
+        let jpath = crate::session::session_journal_path(session_id).expect("journal path");
+        let replayed_message = serde_json::json!({
+            "id": "msg-journal-only-1",
+            "role": "user",
+            "content": [{"type": "text", "text": "THE JOURNAL-ONLY MESSAGE"}]
+        });
+        let entry = serde_json::json!({
+            "meta": {
+                "parent_id": null,
+                "title": "replay durability",
+                "updated_at": "2099-01-01T00:00:00Z",
+                "compaction": null,
+                "provider_session_id": null,
+                "provider_key": null,
+                "model": null,
+                "subagent_model": null,
+                "improve_mode": null,
+                "autoreview_enabled": null,
+                "autojudge_enabled": null,
+                "is_canary": false,
+                "testing_build": null,
+                "working_dir": null,
+                "short_name": null,
+                "status": "Active",
+                "last_pid": null,
+                "last_active_at": null,
+                "is_debug": false,
+                "saved": false,
+                "save_label": null
+            },
+            "append_messages": [replayed_message]
+        });
+        std::fs::write(&jpath, format!("{entry}\n")).expect("write journal entry");
+
+        // Load: this replays the entry, then discards the journal. That is the
+        // exact sequence that used to strand the message in RAM.
+        let mut loaded = Session::load(session_id).expect("clean load replays");
+        assert!(
+            loaded
+                .messages
+                .iter()
+                .any(|m| m.content.iter().any(|b| matches!(
+                    b,
+                    ContentBlock::Text { text, .. } if text.contains("THE JOURNAL-ONLY MESSAGE")
+                ))),
+            "precondition: the journal message was replayed into memory"
+        );
+        assert_eq!(
+            std::fs::metadata(&jpath).expect("journal still present").len(),
+            0,
+            "the replayed journal is still truncated on clean load (the L-P2-1(b) intent is kept)"
+        );
+
+        // The ordinary next save — the one an idle session does constantly.
+        loaded.save().expect("post-replay save");
+
+        // THE ASSERTION: read the snapshot back OFF DISK. A fresh handle means
+        // nothing can answer from memory.
+        let reread = Session::load(session_id).expect("reload from snapshot");
+        assert!(
+            reread.messages.iter().any(|m| m.content.iter().any(|b| matches!(
+                b,
+                ContentBlock::Text { text, .. } if text.contains("THE JOURNAL-ONLY MESSAGE")
+            ))),
+            "REGRESSION: the journal-replayed message never reached the snapshot. \
+It existed only in RAM because the replay was marked durable and the journal was \
+then truncated — a crash here loses the message permanently."
+        );
+
+        crate::env::remove_var("JCODE_HOME");
+        Ok(())
+    }
+
+    /// The replayed journal is also backed up before truncation, so the only
+    /// copy of the replayed bytes survives even if the durability flag were
+    /// ever bypassed.
+    #[test]
+    fn replayed_journal_is_backed_up_before_truncation() -> anyhow::Result<()> {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir()?;
+        crate::env::set_var("JCODE_HOME", temp.path());
+        std::fs::create_dir_all(temp.path().join("sessions"))?;
+
+        let session_id = "session_replay_backup_1";
+        let mut session = Session::create_with_id(
+            session_id.to_string(),
+            None,
+            Some("replay backup".to_string()),
+        );
+        session.status = SessionStatus::Active;
+        session.add_message(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "seed".to_string(),
+                cache_control: None,
+            }],
+        );
+        session.save().expect("initial snapshot");
+
+        let jpath = crate::session::session_journal_path(session_id).expect("journal path");
+        // MUST carry a real message: the guard deliberately skips META-ONLY
+        // journals (nothing is at risk, and backing those up would litter a
+        // `.bak` per resume for no recovery value). This test pins the
+        // at-risk case.
+        let entry = serde_json::json!({
+            "meta": {
+                "parent_id": null,
+                "title": "replay backup",
+                "updated_at": "2099-01-01T00:00:00Z",
+                "compaction": null,
+                "provider_session_id": null,
+                "provider_key": null,
+                "model": null,
+                "subagent_model": null,
+                "improve_mode": null,
+                "autoreview_enabled": null,
+                "autojudge_enabled": null,
+                "is_canary": false,
+                "testing_build": null,
+                "working_dir": null,
+                "short_name": null,
+                "status": "Active",
+                "last_pid": null,
+                "last_active_at": null,
+                "is_debug": false,
+                "saved": false,
+                "save_label": null
+            },
+            "append_messages": [{
+                "id": "msg-backup-1",
+                "role": "user",
+                "content": [{"type": "text", "text": "MESSAGE REQUIRING A BACKUP"}]
+            }]
+        });
+        std::fs::write(&jpath, format!("{entry}\n")).expect("write journal entry");
+
+        Session::load(session_id).expect("clean load replays");
+
+        assert_eq!(
+            std::fs::metadata(&jpath).expect("journal present").len(),
+            0,
+            "journal is truncated"
+        );
+        let backups: Vec<_> = std::fs::read_dir(temp.path().join("sessions"))
+            .expect("sessions dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with(session_id) && name.contains(".pre-wipe-"))
+            .collect();
+        assert!(
+            !backups.is_empty(),
+            "the replayed journal must be backed up to a .pre-wipe-<ts>.bak BEFORE truncation; \
+found no backup in {:?}",
+            std::fs::read_dir(temp.path().join("sessions"))
+                .map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name()).collect::<Vec<_>>())
+        );
+
+        crate::env::remove_var("JCODE_HOME");
+        Ok(())
+    }
+
     /// L-P2-1(b) closer: a clean load that replays journal entries must
     /// discard the journal, so a later clean quit cannot misread the same
     /// bytes as work-in-flight.

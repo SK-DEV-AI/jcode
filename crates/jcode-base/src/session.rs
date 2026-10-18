@@ -1274,10 +1274,106 @@ request in this new forked session, using the inherited conversation only as con
     /// Truncate (not delete: keeps the path stable for concurrent appends)
     /// the journal once replay applied cleanly. Best-effort, std only.
     /// `pub(super)` for the `persistence` load path.
-    pub(super) fn discard_replayed_journal(&self) {
+    ///
+    /// CRITICAL (2026-10-19, session data loss, ~1,001 messages across 12
+    /// sessions): this used to be a bare `fs::write(path, "")`. The caller had
+    /// ALREADY run `reset_persist_state`, which stamps
+    /// `persist_state.messages_len = self.messages.len()` — so every message
+    /// that came out of the journal was marked ALREADY DURABLE. Truncating then
+    /// left those messages existing only in RAM: the next save's delta is
+    /// `self.messages[messages_len..]`, which is EMPTY, so nothing wrote them
+    /// back to disk. The transcript was lost on the next crash/restart, with no
+    /// error anywhere.
+    ///
+    /// The truncation itself was never the bug and is still correct for its
+    /// purpose (L-P2-1(b): a clean replay must not leave a stale journal that a
+    /// later clean quit misreads as work-in-flight). The bug was the ORDERING —
+    /// discard without first arranging for the replayed messages to become
+    /// durable.
+    ///
+    /// So this now does three things, in this order, before truncating:
+    ///   1. `mark_messages_full_dirty()` — forces the next save to checkpoint a
+    ///      COMPLETE snapshot instead of an empty delta. This is the fix.
+    ///   2. Copy the journal to `.pre-wipe-<ts>.bak` — so the only copy of the
+    ///      replayed bytes survives the truncate even if (1) somehow fails.
+    ///   3. Log the discard with byte + entry counts — a silent truncate is what
+    ///      made this a two-day diagnosis instead of a five-minute one.
+    ///
+    /// Ordering between (1) and (2) is deliberate: the backup is worthless if the
+    /// durability flag is not set, and the flag is worthless if the process dies
+    /// between flag and truncate. Doing both makes each failure mode recoverable
+    /// by the other.
+    pub(super) fn discard_replayed_journal(&mut self, replayed_messages: usize) {
         let Ok(journal_path) = session_journal_path(&self.id) else {
             return;
         };
+        let bytes_before = std::fs::metadata(&journal_path).map(|m| m.len()).unwrap_or(0);
+        if bytes_before == 0 {
+            return;
+        }
+        let entries_before = std::fs::read_to_string(&journal_path)
+            .map(|body| body.lines().filter(|line| !line.trim().is_empty()).count())
+            .unwrap_or(0);
+
+        // (1) Make the replayed messages durable on the next save. This is the
+        // actual fix: without it the next delta is empty and the messages are
+        // never written back to the snapshot.
+        //
+        // ONLY when this journal actually carried messages. A META-ONLY entry
+        // (title/status/compaction churn, no `append_messages`) replays into
+        // `last_meta`, not into `self.messages`, so it is already covered by
+        // the metadata journal path and forcing a full snapshot there would
+        // defeat the `compaction_unchanged` elision optimisation that
+        // `metadata_needs_snapshot` exists to protect — the three
+        // `*_journal_*` tests in `session::tests::cases` fail if it fires
+        // unconditionally.
+        //
+        // So the condition is "did replay grow the message list", not "was
+        // there a journal at all". That is the precise set of entries whose
+        // bytes the truncate below is about to destroy. The count is passed IN
+        // by the load path, which is the only place that knows it: the caller's
+        // `reset_persist_state` overwrites `messages_len`, so by now
+        // `self.messages.len()` can no longer tell what replay contributed.
+        if replayed_messages > 0 {
+            self.mark_messages_full_dirty();
+        }
+
+        // (2) Preserve the only remaining copy of the replayed bytes, but ONLY when
+        // there were messages in it. A meta-only journal is regenerated from
+        // `last_meta` on the next save, so backing it up on every clean load
+        // would litter a `.bak` per session per resume for no recovery value —
+        // and for a 10-hour session that is thousands of files.
+        if replayed_messages > 0 {
+            // The backup helper lives beside the other snapshot/journal guards
+            // in the `persistence` sibling module.
+            let backup_path = crate::session::persistence::pre_wipe_backup_path_for_journal(
+                &journal_path,
+                Utc::now().timestamp_millis(),
+            );
+            match std::fs::copy(&journal_path, &backup_path) {
+                Ok(_) => {}
+                Err(error) => crate::logging::warn(&format!(
+                    "failed to back up replayed journal for session {} to {} before discard: {error:#}",
+                    self.id,
+                    backup_path.display()
+                )),
+            }
+
+            // (3) Say so, loudly, with the numbers needed to spot a regression.
+            crate::logging::event_info(
+                "SESSION_PERSISTENCE",
+                vec![
+                    ("phase", "replayed_journal_discarded".to_string()),
+                    ("session_id", self.id.clone()),
+                    ("journal_bytes", bytes_before.to_string()),
+                    ("journal_entries", entries_before.to_string()),
+                    ("replayed_messages", replayed_messages.to_string()),
+                    ("messages_now_marked_full_dirty", "true".to_string()),
+                    ("backup_path", backup_path.display().to_string()),
+                ],
+            );
+        }
+
         if let Err(error) = std::fs::write(&journal_path, "") {
             crate::logging::warn(&format!(
                 "failed to discard replayed journal for session {}: {error:#}",

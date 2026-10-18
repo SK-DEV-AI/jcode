@@ -264,6 +264,18 @@ fn replay_journal_lines(
     Ok(stats)
 }
 
+/// Module-level accessor for the ONE backup-naming convention.
+///
+/// `pre_wipe_backup_path` is an associated fn on `Session`, and `Session` is
+/// not nameable from the `session` module's own scope (E0603 — the `session.rs`
+/// `use` of the type is private to that module). The journal guard
+/// `discard_replayed_journal` in `session.rs` therefore reaches it through here.
+/// One definition means one naming scheme AND one prune/retention path
+/// (`prune_old_session_backups`) rather than two that can drift.
+pub(super) fn pre_wipe_backup_path_for_journal(path: &Path, timestamp: i64) -> PathBuf {
+    Session::pre_wipe_backup_path(path, timestamp)
+}
+
 impl Session {
     /// Replace every stored inline image with a text note, after a provider
     /// deterministically rejected an image (#1712). Persisted on next save.
@@ -278,7 +290,7 @@ impl Session {
         stripped
     }
 
-    fn pre_wipe_backup_path(path: &Path, timestamp: i64) -> PathBuf {
+    pub(crate) fn pre_wipe_backup_path(path: &Path, timestamp: i64) -> PathBuf {
         let file_name = path
             .file_name()
             .map(|name| name.to_string_lossy())
@@ -398,6 +410,12 @@ impl Session {
         let journal_bytes = file_len_or_zero(&journal_path);
         let journal_start = Instant::now();
         let mut dedupe = JournalReplayDedupe::new(&session);
+        // Captured BEFORE `reset_persist_state` below overwrites `messages_len`
+        // with the post-replay length. After that stamp the session can no
+        // longer tell how many messages the journal contributed — and that is
+        // exactly the number the discard guard needs to decide whether the
+        // replayed messages are at risk.
+        let messages_before_replay = session.messages.len();
         let replay_stats = replay_journal_lines(&journal_path, |entry| {
             if let Some(entry) = dedupe.filter(entry) {
                 session.apply_journal_entry(entry);
@@ -436,7 +454,14 @@ impl Session {
             // Duplicate-filtered loads skip the truncate: their repair save
             // below owns reconciling the stale bytes, not this load.
             if !dedupe.found_duplicates() && snapshot_duplicates == 0 {
-                session.discard_replayed_journal();
+                // Safe ONLY because `discard_replayed_journal` first marks the
+                // replayed messages full-dirty. The `reset_persist_state` above
+                // already stamped them durable, so without that flag the next
+                // save's delta would be empty and the replayed messages would
+                // never reach the snapshot — silent, total transcript loss on
+                // the next crash. See the CRITICAL note on the callee.
+                let replayed_messages = session.messages.len().saturating_sub(messages_before_replay);
+                session.discard_replayed_journal(replayed_messages);
             }
         }
         if snapshot_duplicates > 0 || dedupe.found_duplicates() {
