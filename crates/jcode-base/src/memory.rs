@@ -2798,16 +2798,28 @@ impl MemoryManager {
         }
 
         // Dense ranking (no hard threshold; just take the top by cosine).
-        // Vector-space gate: only entries embedded by the ACTIVE backend share a
-        // comparable space, so dense scores are computed over those only. Other
-        // entries (different model, e.g. not-yet-re-embedded local memories when
-        // OpenAI is active) still participate via the BM25 lexical half below, so
-        // they remain reachable rather than disappearing on a backend switch.
         let active_model = crate::embedding_backend::active_model_id();
+        // Vector-space gate: only entries that HAVE a vector AND whose vector was
+        // produced by the ACTIVE backend share a comparable space. Checking the
+        // model id alone is NOT sufficient: `effective_embedding_model()` returns
+        // LEGACY_EMBEDDING_MODEL for an untagged (`None`) entry without consulting
+        // `embedding`, and LocalOnnxBackend::model_id() IS that constant — so an
+        // embedding-less row passes a model-only filter. `emb_refs` below then
+        // drops it via `filter_map(embedding.as_deref())`, leaving `dense_eligible`
+        // LONGER than the score vector, and the subsequent `zip` attached every
+        // cosine to the WRONG entry. Fixed 2026-10-18 (audit lane A1): with the
+        // corpus 85.3% unembedded at the time, the dense half of nearly every
+        // hybrid/RRF score was misattributed by position. `embedding_matches_model`
+        // is the honest predicate (it checks presence first); it was defined and
+        // unused while this call site used the weaker one.
+        //
+        // Entries without a same-space vector (foreign model, or not yet
+        // embedded) still participate via the BM25 lexical half below, so they
+        // remain reachable rather than disappearing on a backend switch.
         let dense_eligible: Vec<usize> = entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.effective_embedding_model() == active_model)
+            .filter(|(_, e)| e.embedding_matches_model(&active_model))
             .map(|(i, _)| i)
             .collect();
         // A6-11 (R-P1-1): rows reaching fusion without a same-space vector
@@ -2827,6 +2839,19 @@ impl MemoryManager {
             .iter()
             .filter_map(|&i| entries[i].embedding.as_deref())
             .collect();
+        // Structural invariant: `dense_eligible` and `emb_refs` are two views of
+        // the SAME set, built independently, and `zip` below pairs them by
+        // POSITION. If they ever disagree in length the scores are silently
+        // attached to the wrong entries — which is exactly the bug this fixed.
+        // `embedding_matches_model` already guarantees one-to-one, so this holds;
+        // asserting it makes that guarantee explicit and catches any future
+        // weakening of the filter. Debug-only: zero release cost.
+        debug_assert_eq!(
+            dense_eligible.len(),
+            emb_refs.len(),
+            "dense_eligible and emb_refs must be the same length: they are zipped by \
+             position, so a length mismatch misattributes every dense score"
+        );
         let dense_scores = crate::embedding::batch_cosine_similarity(query_embedding, &emb_refs);
         let mut dense: Vec<(usize, f32)> =
             dense_eligible.iter().copied().zip(dense_scores).collect();

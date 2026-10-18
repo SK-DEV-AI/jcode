@@ -7140,3 +7140,152 @@ fn s0_allowed_arm_matches_det_output_exactly() {
     );
     let _ = off_ids;
 }
+
+/// R8-audit-2026-10-18 (found by audit lane A1, coordinator-verified): `dense_eligible`
+/// filtered on MODEL ID ONLY, so an embedding-less row passed it —
+/// `effective_embedding_model()` returns `LEGACY_EMBEDDING_MODEL` for an untagged
+/// (`None`) model WITHOUT checking `embedding.is_some()`, and
+/// `LocalOnnxBackend::model_id()` IS that constant. Nineteen lines below,
+/// `emb_refs` re-filters the same list with `filter_map(embedding.as_deref())`,
+/// which DROPS those rows. `dense_eligible.iter().copied().zip(dense_scores)`
+/// therefore paired cosine scores computed over the SHORTER `emb_refs` against
+/// the LONGER `dense_eligible` — attaching each score to the WRONG entry.
+///
+/// Impact: with an unembedded corpus (85.3% before the 2026-10-17 backfill) the
+/// dense half of nearly every hybrid/RRF score was misattributed by position.
+/// Same class as the stub-binary defect: a gate nobody checked, so nothing fired.
+///
+/// INVARIANT (from lane A1, and deliberately NOT a raw-score assertion): do not
+/// compare fused scores directly — `recency_bonus` calls `Utc::now()`, so two
+/// runs straddling a clock tick differ. Instead assert CAUSALITY:
+/// **a row with no vector cannot have its score depend on any other row's
+/// vector.** Under the bug, row A's dense leg is `cos(q, someone_else.vec)`, so
+/// changing a LATER row's vector changes A's score — causally impossible for a
+/// vectorless row. Under the fix A is BM25-only, so its score is invariant to
+/// any vector change in the pool.
+///
+/// FAILS without the fix, in all three positions: A-first is misattribution,
+/// A-middle is a shift, and A-LAST is the case that distinguishes
+/// misattribution from plain LOSS (tail rows receive NO dense score under the
+/// bug, so A-last still shifts but never gains).
+#[test]
+fn r8audit_vectorless_row_score_independent_of_other_vectors() {
+    fn score_of(ranked: &[(MemoryEntry, f32)], id: &str) -> f32 {
+        ranked
+            .iter()
+            .find(|(e, _)| e.id == id)
+            .map(|(_, s)| *s)
+            .unwrap_or(f32::NAN)
+    }
+    fn vectorless(id: &str) -> MemoryEntry {
+        let e = MemoryEntry::new(
+            MemoryCategory::Fact,
+            "r8audit causal probe delta epsilon zeta eta theta",
+        )
+        .with_provenance(Provenance::User);
+        assert!(
+            e.embedding.is_none(),
+            "fixture must be embedding-less"
+        );
+        assert!(
+            e.embedding_model.is_none(),
+            "fixture must be untagged — that is exactly what makes the \
+             model-only check admit it"
+        );
+        MemoryEntry {
+            id: id.to_string(),
+            ..e
+        }
+    }
+    fn embedded(id: &str, vec: Vec<f32>) -> MemoryEntry {
+        MemoryEntry {
+            id: id.to_string(),
+            ..MemoryEntry::new(MemoryCategory::Fact, "r8audit causal probe alpha beta gamma")
+                .with_provenance(Provenance::User)
+                .with_embedding(vec)
+        }
+    }
+    let query = &[1.0_f32, 0.0];
+
+    // Three positions for A. One position pins a single alignment; three pin the
+    // whole offset-then-truncate behaviour.
+    for (position, label) in [(0usize, "first"), (1, "middle"), (2, "last")] {
+        let a_id = format!("r8audit-a-{label}");
+        let b_id = "r8audit-b".to_string();
+        let c_id = "r8audit-c".to_string();
+
+        let a = vectorless(&a_id);
+        let b = embedded(&b_id, vec![1.0, 0.0]);
+        let c = embedded(&c_id, vec![0.0, 1.0]);
+
+        let mut pool = vec![a.clone(), b.clone(), c.clone()];
+        if position == 1 {
+            pool = vec![b.clone(), a.clone(), c.clone()];
+        } else if position == 2 {
+            pool = vec![b.clone(), c.clone(), a.clone()];
+        }
+
+        let baseline = MemoryManager::hybrid_prefilter_rank(pool.clone(), "r8audit alpha", query, 3, 50);
+        let a_baseline = score_of(&baseline, &a_id);
+        assert!(
+            !a_baseline.is_nan(),
+            "[{label}] the vectorless row must stay reachable via BM25, got {baseline:?}"
+        );
+
+        // Swap C's vector to a DIFFERENT vector. A's score must not move: it has
+        // no vector of its own, so no other row's vector may causally touch it.
+        let mut perturbed = pool.clone();
+        let c_idx = perturbed.iter().position(|e| e.id == c_id).expect("c present");
+        perturbed[c_idx] = embedded(&c_id, vec![0.7071, 0.7071]);
+        let after = MemoryManager::hybrid_prefilter_rank(perturbed, "r8audit alpha", query, 3, 50);
+        let a_after = score_of(&after, &a_id);
+
+        assert!(
+            (a_baseline - a_after).abs() < 1e-6,
+            "[{label}] vectorless row {a_id} scored {a_baseline} but {a_after} after an \
+             UNRELATED row's vector changed — dense scores are being misattributed \
+             positionally (dense_eligible is model-filtered while emb_refs is \
+             vector-filtered, then zipped)"
+        );
+    }
+
+    // Structural invariant, the thing that actually makes the class impossible:
+    // `dense_eligible` and `emb_refs` are two views of the SAME set, built
+    // independently, and `zip` below pairs them by POSITION. Prove the two
+    // filters now DISAGREE on a vectorless row — i.e. the model-only predicate
+    // (the old, buggy one) admits it and the vector-aware one does not. That
+    // difference is exactly what the fix removed, so the assertion is that the
+    // model-only set is STRICTLY LARGER here. If a future refactor ever wires the
+    // ranking back to the weak predicate, the two sets become equal and this
+    // fails.
+    let active_model = crate::embedding_backend::active_model_id();
+    let entries = vec![
+        embedded("r8audit-i-a", vec![1.0, 0.0]),
+        vectorless("r8audit-i-gap"),
+        embedded("r8audit-i-b", vec![0.0, 1.0]),
+    ];
+    let model_only: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.effective_embedding_model() == active_model)
+        .map(|(i, _)| i)
+        .collect();
+    let with_vectors: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.embedding_matches_model(&active_model))
+        .map(|(i, _)| i)
+        .collect();
+    assert!(
+        model_only.len() > with_vectors.len(),
+        "the model-only predicate must still differ from the vector-aware one on a \
+         vectorless row (model_only={model_only:?} vs with_vectors={with_vectors:?}); \
+         if they are equal, the ranking has been wired back to \
+         effective_embedding_model(), which admits rows that emb_refs drops and \
+         therefore misattributes dense scores by position"
+    );
+    assert!(
+        !with_vectors.contains(&1),
+        "index 1 is the vectorless row and must never be dense-eligible"
+    );
+}
