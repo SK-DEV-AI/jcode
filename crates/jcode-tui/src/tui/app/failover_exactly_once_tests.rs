@@ -227,6 +227,7 @@ fn staged_automatic_route_sends_exactly_once_across_duplicate_acks() {
             resolved_credential: None,
             reasoning_effort: None,
             context_window: None,
+            provider_oauth_account_label: None,
         };
         let switch_announces = |app: &crate::tui::app::App| {
             app.display_messages()
