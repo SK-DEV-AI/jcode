@@ -502,12 +502,29 @@ pub fn is_contradicted(entry: &MemoryEntry, graph: &crate::graph::MemoryGraph) -
     false
 }
 
-/// Recall-side authority gate (D8 §2 E2, new predicate). False when the row
+/// Recall-side authority gate (D8 §2 E2). False when the row
 /// is tombstoned/inactive, or when any live `Contradicts` edge touches it
 /// unresolved (§5: either endpoint ⇒ L0, both withheld from recall, both
 /// still visible in `list_all`).
 ///
-/// Every E2 site adds `&& authority_visible(...)` beside `recall_visible`.
+/// ## NOT WIRED — do not call this expecting enforcement
+///
+/// Audit 2026-10-18 (lanes A1 + A6, coordinator-verified): the CONTRADICTION
+/// half of D8 IS enforced at every recall surface, but every site implements
+/// it by holding a precomputed barred-id set beside `recall_visible` —
+/// `recall_visible(e) && !barred.contains(&e.id)` — and NOT by calling this
+/// predicate. `authority_visible` has ZERO production callers; `authority_of`
+/// and `may_authorize` have ZERO callers at all, tests included. An earlier
+/// revision of this doc claimed every E2 site added
+/// `&& authority_visible(...)`; that claim was FALSE.
+///
+/// The TIER half of D8 (`Provenance` → authority L0-L3) is therefore
+/// DISPLAY-ONLY: it changes how a row is LABELLED, never what it may DO.
+///
+/// For the enforced behaviour use `MemoryManager::contradicted_ids_scoped` and
+/// `MemoryManager::tier_crossing_global_barred`. Do not infer from this
+/// function that a tier gate exists.
+///
 /// `list_all`/`list_all_scoped` stay collection (no gate — auditability).
 pub fn authority_visible(entry: &MemoryEntry, graph: &crate::graph::MemoryGraph) -> bool {
     entry.active && !is_contradicted(entry, graph)

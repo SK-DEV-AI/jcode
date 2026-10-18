@@ -2924,13 +2924,37 @@ impl MemoryManager {
 
     /// D8 E2 helper: the ids in `graph` touching an unresolved contradiction
     /// (see `is_contradicted` in memory-types). Recall sites holding a graph
-    /// filter with `recall_visible(e) && !barred.contains(&e.id)` — the
-    /// graph-free spelling of `recall_visible(e) && authority_visible(e,
-    /// graph)`. Pure scoring cores (`hybrid_prefilter_rank`,
-    /// `score_and_filter`, `get_relevant_keywords_scoped`) keep their
-    /// signatures (bench bins pass raw rows); every in-crate caller feeds
-    /// them through this filter first, so no shipped path serves a
-    /// contradicted row. `list_all` never calls this (auditability).
+    /// filter with `recall_visible(e) && !barred.contains(&e.id)` — the ENFORCED
+    /// contradiction gate, so no shipped path serves a contradicted row.
+    /// Pure scoring cores (`hybrid_prefilter_rank`, `score_and_filter`,
+    /// `get_relevant_keywords_scoped`) keep their signatures (bench bins pass
+    /// raw rows); every in-crate caller feeds them through this filter first.
+    /// `list_all` never calls this (auditability).
+    ///
+    /// NOTE (audit 2026-10-18, lane A1): an earlier revision of this comment
+    /// called this spelling "the graph-free equivalent of `recall_visible(e) &&
+    /// authority_visible(e, graph)`". That was FALSE as a statement about
+    /// `authority_visible` — no production site calls that function. This
+    /// barred-set shape is the enforced contradiction gate, and it is NOT
+    /// interchangeable with `authority_visible`, whose tier half is unwired.
+    ///
+    /// Two barred-set shapes exist. Their behavioural DIFFERENCE is currently
+    /// UNPROVEN — do not merge them without a test that can distinguish them:
+    ///   - this `contradicted_ids_scoped(scope)` alone — 6 sites. For
+    ///     `MemoryScope::Project` it reads the PROJECT graph only, because
+    ///     `includes_global(Project) == false`.
+    ///   - extended with `tier_crossing_global_barred()` — 3 sites (:3019,
+    ///     :3711, :3961).
+    ///
+    /// Audit 2026-10-18 (lane A1, coordinator-verified, then CORRECTED by the
+    /// lane): the extension looks load-bearing — it would bar global-graph
+    /// contradictions that `contradicted_ids_scoped(Project)` cannot see — but
+    /// `tier_crossing_global_rows()` ALREADY filters contradicted global rows
+    /// itself (`barred = contradicted_ids(&global)`) before any site sees them,
+    /// so no contradicted row reaches the extension. :3019 and :3961 do not even
+    /// call `tier_crossing_global_rows()`. No case was found where removing the
+    /// extension leaks a contradicted row. Treat the shapes as UNVERIFIED, not
+    /// as proven-equivalent: keep them until a test distinguishes them.
     fn contradicted_ids(graph: &MemoryGraph) -> std::collections::HashSet<String> {
         graph
             .all_memories()
