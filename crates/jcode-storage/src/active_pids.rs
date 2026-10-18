@@ -183,6 +183,64 @@ impl Drop for StreamingGuard {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Auto-resume run context (AUTORESUME-DESIGN §2 per-store idempotency)
+// ---------------------------------------------------------------------------
+//
+// A resumed turn replays a turn whose partial effects may already have landed,
+// so it needs two store rules that the ordinary turn paths must not see:
+//
+// 1. **Rule episodes**: read-only. Rule episodes have no dedupe equivalent, so a
+//    replayed turn that re-derives a rule double-adds it.
+// 2. **Offload files**: a FRESH namespace. Offload files are keyed by session id
+//    + tool-call id and written with overwrite semantics, so a replayed turn that
+//    reuses a tool-call id would rewrite the crashed attempt's bytes under a
+//    path the surviving history text already names — double-counted bytes.
+//
+// The latch is process-wide because the daemon runs one resume at a time by
+// design, and it is RAII so every exit path restores it.
+
+static ACTIVE_AUTO_RESUME_OFFLOAD: std::sync::Mutex<Option<String>> =
+    std::sync::Mutex::new(None);
+
+/// The fresh offload namespace the current resumed turn must write into, if any.
+///
+/// `None` means no resume is in flight, so callers keep their ordinary
+/// session-scoped namespace.
+pub fn active_auto_resume_offload_namespace() -> Option<String> {
+    ACTIVE_AUTO_RESUME_OFFLOAD
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
+/// RAII scope that routes offload writes into `namespace` for its lifetime.
+///
+/// Restores the previous namespace on drop — including on panic and on early
+/// return — so a dead resume attempt cannot leak a fresh namespace onto an
+/// unrelated later turn.
+pub struct AutoResumeOffloadScope {
+    previous: Option<String>,
+}
+
+impl AutoResumeOffloadScope {
+    pub fn enter(namespace: impl Into<String>) -> Self {
+        let previous = ACTIVE_AUTO_RESUME_OFFLOAD
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.replace(namespace.into()));
+        Self { previous }
+    }
+}
+
+impl Drop for AutoResumeOffloadScope {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = ACTIVE_AUTO_RESUME_OFFLOAD.lock() {
+            *guard = self.previous.take();
+        }
+    }
+}
+
 /// Find one session ID registered to the given process ID, without a liveness check.
 /// A daemon may own multiple sessions, so the returned session is not necessarily
 /// connected to a client or focused in a window.

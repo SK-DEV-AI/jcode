@@ -7,6 +7,50 @@ use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 use std::collections::HashSet;
 
+/// Streaming-marker evidence for one session.
+///
+/// AUTORESUME-DESIGN §1/§5: eligibility requires *positive* marker presence.
+/// `crash::had_streaming_marker` deliberately fails noisy (an unreadable marker
+/// dir reports "crashed" so recovery is never silent), but that branch is a
+/// guess, not evidence — auto-spend must never ride on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerEvidence {
+    /// The marker file exists: the owner died mid-turn (`StreamingGuard` clears
+    /// it on every orderly exit).
+    Positive,
+    /// The marker dir was missing or unreadable, so absence proves nothing.
+    Unverifiable,
+}
+
+impl MarkerEvidence {
+    /// True only for positive evidence.
+    pub fn is_positive(self) -> bool {
+        matches!(self, Self::Positive)
+    }
+}
+
+/// Positive-only marker probe (never fails noisy).
+///
+/// This is the AUTORESUME counterpart of [`had_streaming_marker`]: where that
+/// one reports "probably crashed" so manual recovery stays loud, this one asks
+/// a strictly harder question — "is there proof of a mid-turn death?" — and
+/// answers no whenever it cannot prove it.
+pub fn positive_streaming_marker(session_id: &str) -> MarkerEvidence {
+    let Some(dir) = storage::streaming_pids_dir() else {
+        return MarkerEvidence::Unverifiable;
+    };
+    if std::fs::read_dir(&dir).is_err() {
+        return MarkerEvidence::Unverifiable;
+    }
+    if dir.join(session_id).exists() {
+        MarkerEvidence::Positive
+    } else {
+        // The dir is readable and the file is not there: `StreamingGuard`
+        // cleared it on an orderly exit, so the session was idle.
+        MarkerEvidence::Unverifiable
+    }
+}
+
 const RELEVANT_CRASH_GROUP_WINDOW_SECS: i64 = 60;
 
 /// Recover crashed sessions from the most relevant crash group (text-only).

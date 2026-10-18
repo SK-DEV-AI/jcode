@@ -231,6 +231,24 @@ pub(super) fn has_pending_for_session(session_id: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Any reload-recovery record exists for this session, pending OR delivered.
+///
+/// AUTORESUME-DESIGN §5 fences the crash path out of sessions the planned
+/// `exec-reload` path already handled: double-continuation is double spend plus
+/// two writers on one turn. A *delivered* record still counts — the reload path
+/// consuming its intent removes the file, but the crash decision may race that
+/// removal, and treating "consumed" as "never interrupted" would reopen the
+/// hole. Fail-closed: an unreadable record counts as present.
+pub(crate) fn has_record_for_session(session_id: &str) -> bool {
+    let Ok(path) = path_for_session(session_id) else {
+        return true;
+    };
+    if !path.exists() {
+        return false;
+    }
+    peek_for_session(session_id).ok().flatten().is_some()
+}
+
 /// Return the pending recovery directive for inclusion in a bootstrap/history
 /// payload without consuming it.
 ///

@@ -190,6 +190,17 @@ pub fn scan_tool_runs(
 
 /// Load the persisted buffer, append `episodes`, save back.
 ///
+/// AUTORESUME-DESIGN §2 (rule-episode rule): while a crashed session is being
+/// auto-resumed, the resumed turn must run in READ-ONLY-RULES mode — it may
+/// read rules, it may not write rule episodes. Rule episodes have no
+/// `already_recorded` equivalent, so a resumed turn that re-derives a rule from
+/// the same transcript double-adds it, and the buffer's whole value depends on
+/// episode counts being honest. The gate lives HERE, at the single write point,
+/// rather than at each caller, so no resume path can bypass it.
+///
+/// The latch is set by `jcode_app_core::server::crash_resume` for the duration
+/// of the resumed turn and restored on every exit path.
+///
 /// B-P1-4: the whole load-modify-save holds ONE blocking flock on the
 /// buffer's sibling lock (`rule-buffer.json.lock`), mirroring the graph path
 /// (`MemoryManager::update_graph_file`) — concurrent session closes
@@ -212,6 +223,13 @@ pub fn scan_tool_runs(
 /// bytes always survive.
 pub fn append_episodes(episodes: &[Episode]) -> usize {
     if episodes.is_empty() {
+        return 0;
+    }
+    if auto_resume_rules_read_only() {
+        crate::logging::info(&format!(
+            "rule buffer append skipped: {} episode(s) withheld because an auto-resumed turn is running in read-only-rules mode (design §2: rule episodes have no dedupe, so a replayed turn must not re-derive them)",
+            episodes.len()
+        ));
         return 0;
     }
     let path = match buffer_path() {
@@ -283,6 +301,30 @@ pub fn append_episodes(episodes: &[Episode]) -> usize {
 /// first episode's session id represents the batch.
 fn already_recorded(buffer: &RuleBuffer, session_id: &str) -> bool {
     !session_id.is_empty() && !buffer.episodes_for_session(session_id).is_empty()
+}
+
+/// Process latch set by the auto-resume executor (design §2 read-only-rules
+/// mode). `true` only while a resumed turn is in flight; default `false` so
+/// ordinary session closes are unaffected.
+static AUTO_RESUME_RULES_READ_ONLY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enter read-only-rules mode for the current process, returning the previous
+/// value so the caller restores it on every exit path.
+pub fn enter_auto_resume_rules_read_only() -> bool {
+    AUTO_RESUME_RULES_READ_ONLY.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Leave read-only-rules mode, restoring `previous`.
+pub fn exit_auto_resume_rules_read_only(previous: bool) {
+    AUTO_RESUME_RULES_READ_ONLY.store(previous, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// True when an auto-resumed turn is in flight and rule-episode writes must be
+/// withheld. Checked at the single buffer write point so no resume path can
+/// bypass it.
+pub fn auto_resume_rules_read_only() -> bool {
+    AUTO_RESUME_RULES_READ_ONLY.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Resolve `~/.jcode/rules/rule-buffer.json`. `None` when the home dir

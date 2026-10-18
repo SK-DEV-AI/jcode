@@ -25,6 +25,7 @@ mod comm_plan;
 mod comm_session;
 mod comm_sync;
 mod configured_name;
+pub(crate) mod crash_resume;
 use configured_name::normalize_configured_server_name;
 mod debug;
 mod debug_ambient;
@@ -1266,6 +1267,142 @@ impl Server {
         ));
     }
 
+    /// AUTORESUME (design §3/§6): continue sessions that died MID-TURN, once,
+    /// serially, after the boot backoff.
+    ///
+    /// Deliberately a *sweep*, not a per-session fire: the daemon restores
+    /// crashed sessions into live agents first (so a resumed turn has somewhere
+    /// to run), then the eligibility predicate decides which of them may spend.
+    /// Idle orphans are stamped `Closed` by the crash detector and therefore
+    /// never even reach the predicate — the do-not-waste-calls half.
+    async fn recover_crashed_sessions_on_startup(&self) {
+        if !crate::autoresume::auto_resume_enabled() {
+            crate::logging::info(
+                "auto-resume: kill switch off (JCODE_AUTO_RESUME unset); no crashed session will \
+                 be continued headlessly. The existing crashed-session banner and manual restore \
+                 are unaffected.",
+            );
+            return;
+        }
+
+        let plan = crate::autoresume::plan_auto_resume(chrono::Utc::now());
+        if plan.is_empty() {
+            crate::logging::info("auto-resume: no crashed session is eligible for continuation");
+            return;
+        }
+
+        // Restore the crashed sessions as live agents FIRST so the executor has
+        // something to run the turn in. A session that fails to load here is
+        // dead-lettered without spending.
+        for record in &plan {
+            if let Err(error) = self.restore_crashed_session_agent(&record.session_id).await {
+                crate::logging::error(&format!(
+                    "auto_resume_dead_letter session={} reason=could not restore agent: {error:#}",
+                    record.session_id
+                ));
+                let dead = crate::autoresume::AutoResumeRecord {
+                    session_id: record.session_id.clone(),
+                    crash_at: record.crash_at.clone(),
+                    class: record.class.clone(),
+                    marker_evidence: record.marker_evidence,
+                    attempts: 1,
+                    status: crate::autoresume::AutoResumeStatus::DeadLetter,
+                    reason: record.reason.clone(),
+                    created_at: record.created_at.clone(),
+                    started_at: None,
+                    completed_at: Some(chrono::Utc::now().to_rfc3339()),
+                    outcome: Some(format!("agent restore failed: {error:#}")),
+                };
+                if let Err(write_error) = crate::autoresume::write_record(&dead) {
+                    crate::logging::error(&format!(
+                        "auto-resume: could not persist dead-letter record for {}: {write_error}",
+                        record.session_id
+                    ));
+                }
+            }
+        }
+
+        // Design §6: SERIALIZE resumes. One at a time, most-recent-crash first
+        // (the plan's order), each awaited to completion or dead-letter before
+        // the next starts. Without the 30-90s jitter and the foreground-turn
+        // preemption of §6 — those are cut from this slice; the per-boot cap and
+        // the 60s floor still bound the blast radius.
+        for record in plan {
+            if self.sessions.read().await.get(&record.session_id).is_none() {
+                continue;
+            }
+            crate::logging::info(&format!(
+                "auto_resume_started session={} attempt=1/1 class={} backoff={:?}",
+                record.session_id,
+                record.class,
+                crate::autoresume::boot_backoff()
+            ));
+            let started = crash_resume::run_resume_attempt(
+                &record,
+                crash_resume::CrashResumeContext {
+                    sessions: &self.sessions,
+                    members: &self.swarm_state.members,
+                    swarms_by_id: &self.swarm_state.swarms_by_id,
+                    event_history: &self.event_history,
+                    event_counter: &self.event_counter,
+                    swarm_event_tx: &self.swarm_event_tx,
+                },
+            )
+            .await;
+            if !started {
+                crate::logging::info(&format!(
+                    "crash_resume_decision session={} eligible=false reason=attempt did not start; \
+                     moving on to the next crash",
+                    record.session_id
+                ));
+            }
+        }
+    }
+
+    /// Bring a crashed session back as a live agent so a resumed turn has a
+    /// place to run. Registers the same interrupt/shutdown plumbing the reload
+    /// recovery path does.
+    async fn restore_crashed_session_agent(&self, session_id: &str) -> anyhow::Result<()> {
+        let session = crate::session::Session::load(session_id)?;
+        let provider = self.provider.fork();
+        let registry = crate::tool::Registry::new(provider.clone()).await;
+        if session.is_canary {
+            registry.register_selfdev_tools().await;
+        }
+        registry
+            .register_mcp_tools_for_dir(
+                None,
+                Some(get_shared_mcp_pool(&self.mcp_pool).await),
+                Some("headless".to_string()),
+                session.working_dir.as_ref().map(std::path::PathBuf::from),
+            )
+            .await;
+
+        let agent = Arc::new(Mutex::new(crate::agent::Agent::new_with_session(
+            provider, registry, session, None,
+        )));
+        {
+            let mut sessions = self.sessions.write().await;
+            if sessions.contains_key(session_id) {
+                return Ok(());
+            }
+            sessions.insert(session_id.to_string(), Arc::clone(&agent));
+        }
+        {
+            let agent_guard = agent.lock().await;
+            register_session_interrupt_queue(
+                &self.soft_interrupt_queues,
+                session_id,
+                agent_guard.soft_interrupt_queue(),
+            )
+            .await;
+            let mut shutdown_signals = self.shutdown_signals.write().await;
+            shutdown_signals.insert(session_id.to_string(), agent_guard.graceful_shutdown_signal());
+            register_background_tool_signal(session_id, agent_guard.background_tool_signal());
+        }
+        Ok(())
+    }
+
     async fn finish_startup_after_bind(
         &self,
         main_listener: Listener,
@@ -1302,6 +1439,12 @@ impl Server {
         // Startup recovery can be expensive in multi-session reloads. Run it
         // only after the replacement daemon is already accepting reconnects.
         self.recover_headless_sessions_on_startup().await;
+
+        // AUTORESUME: crash-side continuation of mid-turn deaths. Runs AFTER
+        // the reload-recovery sweep on purpose: the reload path must claim its
+        // planned-reload sessions first, so the crash path's double-fire fence
+        // sees those records already persisted.
+        self.recover_crashed_sessions_on_startup().await;
 
         (runtime, main_handle, debug_handle)
     }

@@ -960,11 +960,31 @@ impl Agent {
         tool_name: Option<&str>,
         content: &str,
     ) -> Option<(PathBuf, String, usize)> {
+        // AUTORESUME-DESIGN §2 (offload rule): a resumed turn must NEVER append
+        // to (or rewrite) the crashed attempt's offload file. Offload files are
+        // keyed by session id + tool-call id and written with `fs::write`, so a
+        // replayed turn that reuses a tool-call id would overwrite the crashed
+        // attempt's bytes under a path the surviving history text already names
+        // — full-bytes-in-offload-file accounting then counts those bytes twice.
+        //
+        // The resumed attempt therefore writes into a FRESH namespace directory
+        // derived from the crash timestamp, so the two attempts' files can never
+        // collide. Default sessions get the plain session id (unchanged behavior).
+        let dir_name = match crate::storage::active_auto_resume_offload_namespace() {
+            Some(namespace) => {
+                jcode_base::cache_invalidation::record(
+                    "auto-resume offload",
+                    format!("fresh namespace for session {session_id}: {namespace}"),
+                );
+                Self::sanitize_offload_component(session_id)
+            }
+            None => Self::sanitize_offload_component(session_id),
+        };
         let dir = crate::storage::jcode_dir()
             .ok()?
             .join("sessions")
             .join("offloaded")
-            .join(Self::sanitize_offload_component(session_id));
+            .join(dir_name);
         std::fs::create_dir_all(&dir).ok()?;
         let base = Self::sanitize_offload_component(tool_use_id);
         let was = content.chars().count();
@@ -1519,6 +1539,14 @@ impl Agent {
 
     pub fn session_id(&self) -> &str {
         &self.session.id
+    }
+
+    /// Mutable view of the stored session, for the auto-resume executor's
+    /// discard-partial step. Narrow on purpose: that step needs the message
+    /// list and nothing else, so the executor cannot reach the rest of the
+    /// agent's session state.
+    pub(crate) fn session_mut(&mut self) -> &mut Session {
+        &mut self.session
     }
 
     /// Test probe for the A6-2 disposition pin (keeps `session` private).

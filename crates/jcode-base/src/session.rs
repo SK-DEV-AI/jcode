@@ -46,8 +46,9 @@ mod persistence;
 mod render;
 mod storage_paths;
 pub use crash::{
-    CrashedSessionsInfo, detect_crashed_sessions, find_recent_crashed_sessions,
-    find_session_by_name_or_id, recover_crashed_sessions, recover_crashed_sessions_by_ids,
+    CrashedSessionsInfo, MarkerEvidence, detect_crashed_sessions, find_recent_crashed_sessions,
+    find_session_by_name_or_id, positive_streaming_marker, recover_crashed_sessions,
+    recover_crashed_sessions_by_ids,
 };
 pub use jcode_session_types::{
     EnvSnapshot, GitState, SessionImproveMode, SessionStatus, StoredCompactionState,
