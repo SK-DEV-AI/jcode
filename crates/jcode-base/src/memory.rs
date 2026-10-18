@@ -1498,9 +1498,20 @@ impl MemoryManager {
             existing.confidence = entry.confidence;
             // D8 E1 freeze: upsert refreshes content/tags/state but NEVER
             // reassigns tier or origin (`provenance`, `origin_channel`,
-            // `origin_session`, `origin_repo`) and never merges
-            // `corroborated_by` (elevation appends via `record_corroboration`
-            // only). A same-id rewrite cannot launder L1 into L3.
+            // `origin_session`, `origin_repo`, `user_origin_verified`) and
+            // never merges `corroborated_by` (elevation appends via
+            // `record_corroboration` only). A same-id rewrite cannot launder
+            // L1 into L3.
+            //
+            // A6 (2026-10-18): the freeze covers the UPDATE branch only. The
+            // CREATE branch (`get_memory(&id)` is None ⇒ `add_memory(entry)`)
+            // banks the caller's entry verbatim, with no `stamp_origin` — so
+            // `upsert_*` is not a demoting write path for a row that does not
+            // exist yet. That is safe today only because the sole production
+            // caller is goal sync (`goal.rs:644-645`), which builds a default
+            // `AgentDistilled` entry and never sets a provenance. A future
+            // caller could bank a `User` row this way; route such a caller
+            // through `remember_*_verified_user_origin` instead.
             if content_changed {
                 existing.set_embedding(None, None);
             }
