@@ -66,9 +66,16 @@ fn render_single_line_system_notice(
     // Ordinary notices are always compact, not just plain one-line strings.
     // Keep deliberately requested reports, command output and login prompts
     // readable. Markdown or a newline alone is not a reason to expand a notice.
+    // The `/rewind` history is a numbered list whose rows ARE the content: each
+    // entry must land on its own row, or the numbers stop being addressable by
+    // `/rewind N` (issue #432). Collapsing it merges every entry into one run-on
+    // row and truncates the tail, so exempt it here. Both the local
+    // (`app::commands`) and remote (`app::remote::key_handling::rewind`) builders
+    // emit this same prefix, so this one predicate covers both.
     if matches!(msg.title.as_deref(), Some("Skills" | "Context" | "Support"))
         || msg.content.starts_with("Shell command · ")
         || msg.content.starts_with("Authentication Status:")
+        || msg.content.starts_with("Conversation history:")
         || (msg.content.contains('\n') && msg.content.contains("/cancel"))
     {
         return None;

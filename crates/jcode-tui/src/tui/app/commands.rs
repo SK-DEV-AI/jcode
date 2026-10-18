@@ -3944,3 +3944,269 @@ pub(super) fn handle_telemetry_command(app: &mut App, trimmed: &str) -> bool {
 #[cfg(test)]
 #[path = "commands_tests.rs"]
 mod tests;
+
+/// Regression coverage for the `/rewind` numbered history list.
+///
+/// The list is built as a single multi-line `DisplayMessage::system` whose rows
+/// are the numbered entries. It used to render one entry per row. It rendered
+/// as a single run-together row instead because the compact-notice path
+/// (`render_single_line_system_notice`) collapses every notice that is not on
+/// its opt-out list, and `/rewind` history was not on it: the collapse runs
+/// `plain.split_whitespace().join(" ")`, which deletes the newlines that carry
+/// the row structure.
+///
+/// These tests drive the real command through a real `App` so the string under
+/// test is exactly what the user sees, then render it through the real
+/// `render_system_message`. That keeps them honest about the builder and the
+/// renderer both, and keeps the local and remote builders from drifting: both
+/// produce the same `Conversation history:` content, so both are pinned by the
+/// same render assertion.
+mod rewind_history_render {
+    use super::handle_session_command;
+    use crate::tui::app::tests::create_test_app;
+    use ratatui::text::Line;
+
+    /// Plain rendered text of every row, joined by newlines.
+    fn rendered_text(lines: &[Line<'static>]) -> String {
+        lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Rendered text with each row's padding stripped.
+    ///
+    /// `render_system_message` left-pads every row when
+    /// `markdown::center_code_blocks()` is on, and that global is process-wide,
+    /// so a raw text comparison would depend on whatever another test last set.
+    /// Row COUNT is unaffected by padding, so the structural assertions are
+    /// exact; only the text assertions need the padding normalized away.
+    fn rendered_text_unpadded(lines: &[Line<'static>]) -> String {
+        rendered_text(lines)
+            .lines()
+            .map(str::trim_start)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Run `/rewind` against a conversation of `bodies` and return the exact
+    /// system message the command pushed.
+    fn rewind_history_message(bodies: &[&str]) -> crate::tui::app::App {
+        let mut app = create_test_app();
+        app.session.replace_messages(Vec::new());
+        for body in bodies {
+            app.session.add_message(
+                crate::message::Role::User,
+                vec![crate::message::ContentBlock::Text {
+                    text: (*body).to_string(),
+                    cache_control: None,
+                }],
+            );
+        }
+
+        assert!(
+            handle_session_command(&mut app, "/rewind"),
+            "/rewind should be handled by the session command dispatcher"
+        );
+
+        let msg = app
+            .display_messages()
+            .last()
+            .expect("/rewind should push a history message")
+            .clone();
+        assert_eq!(
+            msg.role, "system",
+            "/rewind history should be a system message"
+        );
+        assert!(
+            msg.content.starts_with("Conversation history:"),
+            "unexpected /rewind content: {:?}",
+            msg.content
+        );
+        // The builder must emit one row per entry. If this ever stops holding,
+        // the renderer tests below are measuring the wrong string.
+        assert_eq!(
+            msg.content.matches("👤 User - ").count(),
+            bodies.len(),
+            "builder should emit one row per entry: {:?}",
+            msg.content
+        );
+        app
+    }
+
+    /// Render the `/rewind` message and assert it takes at least one row per
+    /// entry, at every tested width.
+    fn assert_one_row_per_entry(bodies: &[&str], label: &str) {
+        let app = rewind_history_message(bodies);
+        let msg = app.display_messages().last().expect("history message");
+
+        for width in [100_u16, 80] {
+            let lines = crate::tui::ui::render_system_message(
+                msg,
+                width,
+                crate::config::DiffDisplayMode::Off,
+            );
+            let text = rendered_text(&lines);
+
+            assert!(
+                lines.len() >= bodies.len(),
+                "{label}: expected at least {} rows for {} entries at width {width}, \
+                 got {} row(s).\nrendered:\n{text}",
+                bodies.len(),
+                bodies.len(),
+                lines.len(),
+            );
+
+            // Every entry must still be individually addressable. `/rewind N`
+            // targets rendered entries 1..=N (issue #432), so the printed
+            // numbers have to stay visible and match the real target count.
+            for idx in 1..=bodies.len() {
+                assert!(
+                    text.contains(&format!("{idx} ")),
+                    "{label}: entry {idx} is not individually visible at width {width}:\n{text}"
+                );
+            }
+            assert!(
+                lines.iter().all(|line| line.width() <= width as usize),
+                "{label}: a row overflowed width {width}:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn rewind_history_renders_one_row_per_entry() {
+        // Direction 1 of the regression: row count tracks entry count. The 2
+        // and 3 cases are the smallest that can still run together; 80 catches
+        // any cap or truncation that would silently drop the tail.
+        for count in [2_usize, 3, 10, 80] {
+            let bodies: Vec<String> = (1..=count).map(|i| format!("msg-{i}")).collect();
+            let refs: Vec<&str> = bodies.iter().map(String::as_str).collect();
+            assert_one_row_per_entry(&refs, &format!("{count} entries"));
+        }
+    }
+
+    #[test]
+    fn rewind_history_entries_still_stack_vertically_in_source() {
+        // Guards the builder itself, independently of the renderer: the rows
+        // must be newline-separated, which is the structure the renderer
+        // preserves. A builder that emitted one run-on line would satisfy the
+        // row-count assertion at some widths but lose the entries entirely.
+        let bodies = ["first", "second", "third"];
+        let app = rewind_history_message(&bodies);
+        let content = &app.display_messages().last().expect("msg").content;
+
+        let rows: Vec<&str> = content
+            .lines()
+            .filter(|line| line.contains("👤 User - "))
+            .collect();
+        assert_eq!(
+            rows.len(),
+            bodies.len(),
+            "entries are not one per source row: {content:?}"
+        );
+        for (idx, row) in rows.iter().enumerate() {
+            assert!(
+                row.trim_start().starts_with(&format!("{} ", idx + 1)),
+                "row {idx} is not numbered {idx}: {row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rewind_history_markdown_ish_previews_keep_one_row_each() {
+        // Direction 2: previews that look like markdown must not change the
+        // layout, and must not swallow the text. A preview carrying `**`, a
+        // backtick, or a URL would trip `content_has_markdown_formatting` and
+        // send the message down the markdown path; a preview containing a
+        // newline is folded by the builder before it ever reaches the renderer.
+        let bodies = [
+            "**bold** preview",
+            "use `cargo test` here",
+            "see https://example.com/docs for more",
+            "line one\nline two",
+            "1. looks like an ordered list",
+            "plain tail entry",
+        ];
+        assert_one_row_per_entry(&bodies, "markdown-ish previews");
+
+        // And the text itself must survive the round trip, not just the layout.
+        let app = rewind_history_message(&bodies);
+        let msg = app.display_messages().last().expect("msg");
+        let lines = crate::tui::ui::render_system_message(
+            msg,
+            100,
+            crate::config::DiffDisplayMode::Off,
+        );
+        let text = rendered_text_unpadded(&lines);
+        assert!(
+            text.contains("bold"),
+            "bold preview text was dropped:\n{text}"
+        );
+        assert!(
+            text.contains("cargo test"),
+            "backtick preview text was dropped:\n{text}"
+        );
+        assert!(
+            text.contains("example.com/docs"),
+            "url preview text was dropped:\n{text}"
+        );
+        assert!(
+            text.contains("line one line two"),
+            "newline preview was not folded onto one entry row:\n{text}"
+        );
+    }
+
+    #[test]
+    fn rewind_history_numbers_match_rewind_targets() {
+        // Issue #432: the printed numbers must match what `/rewind N` actually
+        // targets. After listing, `/rewind 1` must leave exactly the first
+        // message, which is what entry "1" in the list refers to.
+        let bodies = ["alpha", "beta", "gamma"];
+        let mut app = rewind_history_message(&bodies);
+
+        let listed = app.display_messages().last().expect("msg").clone();
+        let listed_entries = listed.content.matches("👤 User - ").count();
+        let targets = app.session.rewind_target_stored_indices();
+        assert_eq!(
+            listed_entries,
+            targets.len(),
+            "list shows {listed_entries} entries but /rewind N has {} targets",
+            targets.len()
+        );
+
+        assert!(
+            handle_session_command(&mut app, "/rewind 2"),
+            "/rewind 2 should be handled"
+        );
+        let remaining = app
+            .session
+            .messages
+            .iter()
+            .filter(|m| matches!(m.role, crate::message::Role::User))
+            .count();
+        assert_eq!(
+            remaining, 2,
+            "rewinding to entry 2 should keep the first 2 messages"
+        );
+    }
+
+    #[test]
+    fn rewind_history_empty_conversation_is_still_a_single_notice() {
+        // Guard the other direction: the empty case was never a list, and must
+        // stay compact rather than rendering as a bare blank/multi-row notice.
+        let mut app = create_test_app();
+        app.session.replace_messages(Vec::new());
+        assert!(handle_session_command(&mut app, "/rewind"));
+        let msg = app.display_messages().last().expect("msg").clone();
+        assert_eq!(msg.content, "No messages in conversation.");
+        let lines =
+            crate::tui::ui::render_system_message(&msg, 100, crate::config::DiffDisplayMode::Off);
+        assert_eq!(rendered_text_unpadded(&lines), "No messages in conversation.");
+    }
+}
