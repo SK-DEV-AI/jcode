@@ -3817,9 +3817,13 @@ fn r10_quarantine_hides_tool_ingested_from_recall_not_collection() {
     with_temp_home(|_| {
         let manager = MemoryManager::new().with_project_dir("/r10-quarantine");
         let user_id = manager
-            .remember_project(
-                MemoryEntry::new(MemoryCategory::Fact, "quarantine probe user fact alpha")
-                    .with_provenance(Provenance::User),
+            .remember_project_verified_user_origin(
+                d8_verified_user_fact(
+                    "quarantine probe user fact alpha",
+                    "sess-r10-user",
+                    "repo-r10",
+                ),
+                crate::memory::MemoryUserOriginProof::new("test:verified-user-origin"),
             )
             .expect("remember user");
         let distilled_id = manager
@@ -4509,6 +4513,31 @@ fn d2_drive_recall_counted(
     (served, routed_before, det_before, routed_after, det_after)
 }
 
+/// D2 router fixtures REQUIRE the `embeddings` feature.
+///
+/// `crate::embedding` resolves to `embedding_stub` in a build without it
+/// (lib.rs:42-43,120-121), and the stub's `embed` unconditionally bails with
+/// "Embeddings feature not compiled in this build" (embedding_stub.rs:112).
+/// That has two consequences the D2 fixtures must not paper over:
+/// `remember_project`'s `ensure_embedding` swallows the stub error, so the
+/// seeded rows carry NO vector; and the router probe's query embed returns
+/// `Err`, so `judge_route_deterministic` returns `None` — which is the
+/// fail-open-to-the-judge arm. The deterministic counter therefore never
+/// moves and `d2_high_margin_pool_serves_deterministic_without_judge`
+/// reports a router defect that does not exist.
+///
+/// Seeding the sandbox model (below) cannot help: the gate is a compile-time
+/// feature, not a missing file. Shipping binaries always carry the feature
+/// (scripts/deploy-custom.sh:55, lesson 37), so this is a
+/// wrong-invocation error, not a product bug — fail loudly at compile time
+/// instead of serving a misleading RED.
+#[cfg(not(feature = "embeddings"))]
+compile_error!(
+    "the D2 judge-router fixtures need `--features embeddings`: without it \
+     crate::embedding is the stub, seeded rows carry no vector, and the \
+     deterministic-arm assertions report a phantom router defect"
+);
+
 /// Seed the sandbox `JCODE_HOME` with the local MiniLM model dir so the
 /// router probe's query embed works under `with_temp_home`. Symlinks the
 /// real `~/.jcode/models/all-MiniLM-L6-v2` when present (read-only use —
@@ -4622,6 +4651,11 @@ fn d2_low_margin_pool_routes_to_judge_and_fallback_counted() {
 /// deterministic top-5 + recency serves directly. The bogus provider
 /// would force the judge Err arm, so a flat fallback counter proves the
 /// judge was never consulted: no judge call, no fallback, no clean loss.
+///
+/// REQUIRES `--features embeddings` (the fixture seeder above carries the
+/// compile-time gate). Run as:
+/// `cargo test --profile selfdev -p jcode-base --features embeddings --lib \
+///     d2_high_margin_pool_serves_deterministic_without_judge`
 #[test]
 fn d2_high_margin_pool_serves_deterministic_without_judge() {
     let (
@@ -4936,9 +4970,13 @@ fn twoscope_user_tier_global_crosses_distilled_does_not() {
         let manager = MemoryManager::new().with_project_dir("/tmp/jcode-twoscope-tier");
 
         manager
-            .remember_global(
-                MemoryEntry::new(MemoryCategory::Fact, "twoscope user standard veto alpha")
-                    .with_provenance(Provenance::User),
+            .remember_global_verified_user_origin(
+                d8_verified_user_fact(
+                    "twoscope user standard veto alpha",
+                    "sess-twoscope-user",
+                    "repo-twoscope",
+                ),
+                crate::memory::MemoryUserOriginProof::new("test:verified-user-origin"),
             )
             .expect("remember global user");
         manager
@@ -5361,6 +5399,19 @@ fn d8_corroborate(entry: &mut MemoryEntry, session: &str, repo: &str, channel: O
     entry.record_corroboration(session, repo, channel);
 }
 
+/// A row a user really typed, for tests that need the L3 label banked
+/// through a trusted write path. `remember_*` DEMOTES an unproven
+/// `UserDirect` claim (A6), so tests that assert the User tier must bank
+/// through `remember_project_verified_user_origin` — the same way the
+/// interactive `jcode memory import` CLI does.
+fn d8_verified_user_fact(content: &str, session: &str, repo: &str) -> MemoryEntry {
+    MemoryEntry::new(MemoryCategory::Fact, content).with_verified_user_origin(
+        session,
+        repo,
+        crate::memory::MemoryUserOriginProof::new("test:verified-user-origin"),
+    )
+}
+
 // U1: origin-freeze — bank each channel, assert fields set; a same-id
 // upsert carrying a stronger tier must NOT move the stored row's tier or
 // origin (freeze); exact-dup reinforce records the reinforcing origin.
@@ -5379,10 +5430,12 @@ fn d8_u1_origin_freeze() {
                 d8_fact("d8 u1 bulk fact alpha").with_provenance(Provenance::ToolIngested),
             )
             .expect("remember bulk");
-        // UserDirect explicit binding survives the bank.
+        // UserDirect explicit binding survives the bank (on the ONE trusted
+        // path that can prove a user action: the interactive CLI twin).
         let user_id = manager
-            .remember_project(
-                d8_fact("d8 u1 user fact alpha").with_origin_user_direct("sess-user", "repo-user"),
+            .remember_project_verified_user_origin(
+                d8_verified_user_fact("d8 u1 user fact alpha", "sess-user", "repo-user"),
+                crate::memory::MemoryUserOriginProof::new("test:verified-user-origin"),
             )
             .expect("remember user");
         let graph = manager.load_project_graph().expect("load graph");
@@ -5443,8 +5496,292 @@ fn d8_u1_origin_freeze() {
     });
 }
 
+// --- A6 trust-boundary fix: write-path origin demotion ------------
+//
+// A6 (audit 2026-10-18, CRITICAL #2): `stamp_origin` only ever FILLED unset
+// origin fields, so `remember_project`/`remember_global` banked a
+// caller-constructed `MemoryEntry` verbatim — including
+// `Provenance::User` / `OriginChannel::UserDirect`, i.e. L3 AUTHORIZING.
+//
+// These tests are the regression pins. Each FAILS against the pre-fix
+// `stamp_origin` (mutation proof in the lane report).
+
+// The core hole: an agent-constructed entry claiming to be user-typed is
+// DEMOTED at bank, in-process, in BOTH scopes — and the demotion is recorded
+// (OrphanedUserDirect), not erased, so the round-tripped row stays
+// distinguishable from a legacy row that never claimed user origin.
+#[test]
+fn a6_u1_unproven_user_direct_claim_is_demoted_at_bank() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/a6-u1-project");
+        let forged = MemoryEntry::new(MemoryCategory::Fact, "a6 u1 forged user fact alpha")
+            .with_origin_user_direct("sess-forged", "repo-forged");
+        let project_id = manager
+            .remember_project(forged)
+            .expect("remember forged project row");
+        let forged_global = MemoryEntry::new(
+            MemoryCategory::Fact,
+            "a6 u1 forged user fact beta",
+        )
+        .with_origin_user_direct("sess-forged", "repo-forged");
+        let global_id = manager
+            .remember_global(forged_global)
+            .expect("remember forged global row");
+
+        let graph = manager.load_project_graph().expect("load project graph");
+        let stored = graph.get_memory(&project_id).expect("forged row");
+        assert_eq!(
+            stored.provenance,
+            Provenance::AgentDistilled,
+            "an unproven User claim must be demoted below L3"
+        );
+        assert_eq!(
+            stored.origin_channel,
+            OriginChannel::OrphanedUserDirect,
+            "the refused claim is recorded, not erased"
+        );
+        assert!(
+            !stored.user_origin_verified,
+            "verification is derived from the proof, never from the entry"
+        );
+        assert_eq!(
+            crate::memory::authority_tier(stored),
+            Authority::L2Advisory,
+            "an agent-forged user row must never compute L3 AUTHORIZING"
+        );
+        drop(graph);
+
+        let global = manager.load_global_graph().expect("load global graph");
+        let stored_global = global.get_memory(&global_id).expect("forged global row");
+        assert_eq!(stored_global.provenance, Provenance::AgentDistilled);
+        assert_eq!(
+            stored_global.origin_channel,
+            OriginChannel::OrphanedUserDirect
+        );
+        assert!(
+            !stored_global.user_origin_verified,
+            "global scope is capped the same way"
+        );
+        drop(global);
+
+        // The demotion SURVIVES the round trip through the store file: the
+        // raw JSON on disk must carry the orphan stamp and NOT a user tier.
+        // (Read as text, not via `load_project()`: the legacy `MemoryStore`
+        // reader does not match the graph file's serialization, so it errors
+        // — pre-existing, and no production path calls it.)
+        let raw = std::fs::read_to_string(
+            manager
+                .project_memory_path_for_test()
+                .expect("project store path")
+                .expect("project store path present"),
+        )
+        .expect("read store file");
+        assert!(
+            raw.contains("orphaned_user_direct"),
+            "the refused claim must persist as orphaned_user_direct:\n{raw}"
+        );
+        assert!(
+            raw.contains("\"provenance\":\"agent_distilled\"")
+                || raw.contains("\"provenance\": \"agent_distilled\""),
+            "no row may persist a user provenance after an unproven write:\n{raw}"
+        );
+        assert!(
+            raw.contains("\"user_origin_verified\":false")
+                || raw.contains("\"user_origin_verified\": false"),
+            "the verification flag must serialize as false:\n{raw}"
+        );
+        assert!(
+            !raw.contains("\"user_origin_verified\":true")
+                && !raw.contains("\"user_origin_verified\": true"),
+            "no row may claim a verified user origin after an unproven write:\n{raw}"
+        );
+    });
+}
+
+// The flag is a `pub` field (serde round-trip needs it), so a caller CAN set
+// it in a struct literal. It must not survive an unproven write.
+#[test]
+fn a6_u1_hand_built_entry_cannot_forge_the_verified_flag() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/a6-u1-flag");
+        let mut forged = MemoryEntry::new(MemoryCategory::Fact, "a6 u1 forged verified flag")
+            .with_origin_user_direct("sess-forged", "repo-forged");
+        forged.user_origin_verified = true;
+        let id = manager
+            .remember_project(forged)
+            .expect("remember hand-forged row");
+        let graph = manager.load_project_graph().expect("load graph");
+        let stored = graph.get_memory(&id).expect("forged row");
+        assert!(
+            !stored.user_origin_verified,
+            "stamp_origin must overwrite the flag from the proof, never trust the entry"
+        );
+        assert_eq!(stored.provenance, Provenance::AgentDistilled);
+        assert_eq!(stored.origin_channel, OriginChannel::OrphanedUserDirect);
+    });
+}
+
+// The one trusted path still works: the interactive `jcode memory import` CLI
+// can prove its caller, so a User row banks at L3 exactly as before the fix.
+#[test]
+fn a6_u1_verified_user_origin_path_banks_user_tier() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/a6-u1-verified");
+        let entry = MemoryEntry::new(MemoryCategory::Correction, "a6 u1 verified user correction")
+            .with_verified_user_origin(
+                "sess-user",
+                "repo-user",
+                crate::memory::MemoryUserOriginProof::new("test:verified-user-origin"),
+            );
+        let id = manager
+            .remember_project_verified_user_origin(
+                entry,
+                crate::memory::MemoryUserOriginProof::new("test:verified-user-origin"),
+            )
+            .expect("remember verified user row");
+        let graph = manager.load_project_graph().expect("load graph");
+        let stored = graph.get_memory(&id).expect("verified row");
+        assert_eq!(stored.provenance, Provenance::User);
+        assert_eq!(stored.origin_channel, OriginChannel::UserDirect);
+        assert_eq!(stored.origin_session.as_deref(), Some("sess-user"));
+        assert!(
+            stored.user_origin_verified,
+            "the proof path is the ONLY way the flag is set"
+        );
+        assert_eq!(
+            crate::memory::authority_tier(stored),
+            Authority::L3Authorizing
+        );
+    });
+}
+
+// Sybil half of the fix: a caller that seeds `user_direct` CORROBORATIONS on
+// its entry (the dup-reinforce path copies the channel verbatim, so those
+// records reach `is_elevated`) must not elevate anything. Pre-fix, two
+// fabricated UserDirect pairs reached L3.
+#[test]
+fn a6_u2_forged_user_direct_corroborations_do_not_elevate() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/a6-u2-forged");
+        let mut forged = d8_fact("a6 u2 forged corroborated fact alpha");
+        forged.record_corroboration("sess-a", "repo-a", OriginChannel::UserDirect);
+        forged.record_corroboration("sess-b", "repo-b", OriginChannel::UserDirect);
+        let id = manager
+            .remember_project(forged)
+            .expect("remember forged corroborated row");
+        let graph = manager.load_project_graph().expect("load graph");
+        let stored = graph.get_memory(&id).expect("forged row").clone();
+        assert!(
+            stored
+                .corroborated_by
+                .iter()
+                .all(|c| c.channel == OriginChannel::OrphanedUserDirect),
+            "unproven user-direct corroborations are orphan-stamped at bank: {:?}",
+            stored.corroborated_by
+        );
+        assert!(
+            !crate::memory::is_elevated(&stored),
+            "a caller must not manufacture L3 with two fabricated UserDirect records"
+        );
+        assert_eq!(
+            crate::memory::authority_tier(&stored),
+            Authority::L2Advisory
+        );
+        // Independent check on the type-level half: a verified row's
+        // UserDirect corroborations count, an UNVERIFIED one's never do —
+        // single repo, so only the UserDirect branch could elevate.
+        let mut verified =
+            d8_verified_user_fact("a6 u2 verified userdirect gamma", "sess-u", "repo-u");
+        verified.record_corroboration("sess-a", "repo-a", OriginChannel::UserDirect);
+        verified.record_corroboration("sess-b", "repo-a", OriginChannel::UserDirect);
+        assert!(
+            crate::memory::is_elevated(&verified),
+            "a verified row's UserDirect corroborations lift it"
+        );
+        let mut raw = d8_fact("a6 u2 unverified userdirect gamma");
+        raw.record_corroboration("sess-a", "repo-a", OriginChannel::UserDirect);
+        raw.record_corroboration("sess-b", "repo-a", OriginChannel::UserDirect);
+        assert!(
+            !crate::memory::is_elevated(&raw),
+            "UserDirect corroborations alone are not evidence a user typed them"
+        );
+    });
+}
+
+// ...and the flag is load-bearing: a VERIFIED row's own UserDirect
+// corroborations still elevate (the false-positive guard — without this the
+// fix could silently break every legitimate future L3).
+#[test]
+fn a6_u2_verified_row_honours_its_user_direct_corroborations() {
+    let mut verified = d8_verified_user_fact("a6 u2 verified corroborated fact", "sess-u", "repo-u");
+    verified.record_corroboration("sess-a", "repo-a", OriginChannel::UserDirect);
+    verified.record_corroboration("sess-b", "repo-b", OriginChannel::UserDirect);
+    assert!(
+        verified.user_origin_verified,
+        "the proof builder sets the flag"
+    );
+    assert!(
+        crate::memory::is_elevated(&verified),
+        "a verified row's UserDirect corroborations still count"
+    );
+    // A verified row with no corroborations is L3 by provenance, not by
+    // elevation — pin that the flag does not fabricate corroborations.
+    let bare = d8_verified_user_fact("a6 u2 verified bare fact", "sess-u", "repo-u");
+    assert!(!crate::memory::is_elevated(&bare));
+}
+
+// Consolidation is the laundering-by-summarization path: a User parent must
+// not manufacture a VERIFIED child unless EVERY parent is verified, or one
+// forged row becomes the only channel that lifts UserDirect corroborations.
+//
+// (A parent that sets the flag itself is not reachable from any in-process
+// write path — the write-path half is pinned by
+// `a6_u1_hand_built_entry_cannot_forge_the_verified_flag`. What is pinned
+// here is the type-level half: the union rule for parent sets.)
+#[test]
+fn a6_u3_consolidation_cannot_launder_user_origin_verification() {
+    let mut verified_parent =
+        d8_verified_user_fact("a6 u3 verified user parent alpha", "sess-p", "repo-p");
+    verified_parent.record_corroboration("sess-a", "repo-a", OriginChannel::UserDirect);
+    verified_parent.record_corroboration("sess-b", "repo-a", OriginChannel::UserDirect);
+    let all_verified = MemoryEntry::consolidation_child(
+        MemoryCategory::Fact,
+        "a6 u3 consolidated child alpha",
+        std::slice::from_ref(&verified_parent),
+        "sess-cons",
+        "repo-cons",
+    );
+    assert!(
+        all_verified.user_origin_verified,
+        "an all-verified parent set stays verified"
+    );
+
+    // A mixed set (one unverified parent) must NOT yield a verified child.
+    let unverified_parent = d8_fact("a6 u3 unverified parent beta");
+    let mixed = MemoryEntry::consolidation_child(
+        MemoryCategory::Fact,
+        "a6 u3 consolidated child beta",
+        &[verified_parent, unverified_parent],
+        "sess-cons",
+        "repo-cons",
+    );
+    assert!(
+        !mixed.user_origin_verified,
+        "verification must require EVERY parent to be verified"
+    );
+    assert_eq!(
+        mixed.corroborated_by.len(),
+        2,
+        "corroborations still ride along for auditability"
+    );
+    assert!(
+        !crate::memory::is_elevated(&mixed),
+        "an unverified child must not count its inherited UserDirect records"
+    );
+}
+
 // U2: authority table — every (tier × contradiction × quarantine) cell
-// asserts its L0–L3 and its READ/SUGGEST/AUTHORIZE triple.
+// asserts its L0–L3 tier and its recall visibility.
 #[test]
 fn d8_u2_authority_table() {
     with_temp_home(|_| {
@@ -5459,8 +5796,13 @@ fn d8_u2_authority_table() {
             .remember_project(d8_fact("d8 u2 quartz garden sundial inscription"))
             .expect("remember distilled");
         let user_id = manager
-            .remember_project(
-                d8_fact("d8 u2 harbor lighthouse tide schedule").with_provenance(Provenance::User),
+            .remember_project_verified_user_origin(
+                d8_verified_user_fact(
+                    "d8 u2 harbor lighthouse tide schedule",
+                    "sess-u2",
+                    "repo-u2",
+                ),
+                crate::memory::MemoryUserOriginProof::new("test:verified-user-origin"),
             )
             .expect("remember user");
 
@@ -5482,12 +5824,19 @@ fn d8_u2_authority_table() {
             Authority::L3Authorizing
         );
         assert!(crate::memory::authority_visible(&tool, &graph));
+        // A6 removed `may_suggest`/`may_authorize`: both had zero non-test
+        // callers, so they read like enforcement and were not (the tier half
+        // of D8 is DISPLAY-ONLY — see `authority_visible`). `may_read` stays
+        // because L0 IS enforced, via `recall_visible` + barred-id sets.
         let l1 = Authority::L1ContextOnly;
-        assert!(l1.may_read() && !l1.may_suggest() && !l1.may_authorize());
-        let l2 = Authority::L2Advisory;
-        assert!(l2.may_read() && l2.may_suggest() && !l2.may_authorize());
-        let l3 = Authority::L3Authorizing;
-        assert!(l3.may_read() && l3.may_suggest() && l3.may_authorize());
+        assert!(l1.may_read(), "L1 is readable");
+        let l0 = Authority::L0Barred;
+        assert!(!l0.may_read(), "L0 is never readable");
+        assert_eq!(
+            l1.mark(),
+            "L1",
+            "tiers render as marks; the mark is a label, not a capability"
+        );
         // NOTE: the bank of a later row can auto-mark a Contradicts edge
         // when two rows are highly similar with no update signal (D8 §5.2
         // WRITE half). The table below pins the contradicted cells
@@ -5602,7 +5951,13 @@ fn d8_u3_elevation_independence() {
         Authority::L3Authorizing
     );
     // One UserDirect + one agent ⇒ L3 (single-repo + user channel).
-    let mut user_backed = d8_fact("d8 u3 fact beta");
+    //
+    // A6: the UserDirect branch now only counts on a row whose user origin
+    // was VERIFIED — "a corroboration claims to be user-typed" is not
+    // evidence a user typed it. The unverified twin of this case is pinned
+    // RED-or-GREEN by `a6_u2_forged_user_direct_corroborations_do_not_elevate`.
+    let mut user_backed =
+        d8_verified_user_fact("d8 u3 fact beta", "sess-u3-beta", "repo-u3-beta");
     d8_corroborate(
         &mut user_backed,
         "sess-a",
@@ -5703,12 +6058,17 @@ fn d8_u4_profile_leg_quarantine() {
     with_temp_home(|_| {
         let manager = MemoryManager::new().with_project_dir("/d8-u4");
         manager
-            .remember_project(
+            .remember_project_verified_user_origin(
                 MemoryEntry::new(
                     MemoryCategory::Preference,
                     "d8 u4 liketh bright morning sunlight",
                 )
-                .with_provenance(Provenance::User),
+                .with_verified_user_origin(
+                    "sess-u4-user",
+                    "repo-u4",
+                    crate::memory::MemoryUserOriginProof::new("test:verified-user-origin"),
+                ),
+                crate::memory::MemoryUserOriginProof::new("test:verified-user-origin"),
             )
             .expect("remember clean");
         manager
@@ -5820,8 +6180,7 @@ fn d8_u5_render_marks() {
     assert!(!child_rendered.contains("Authorizing (L3)"));
     assert!(child_rendered.contains("[L1]"));
     // Union check: parents' corroborations ride along (never stronger).
-    let mut corroborated_parent = MemoryEntry::new(MemoryCategory::Fact, "d8 u5 parent alpha")
-        .with_provenance(Provenance::User);
+    let mut corroborated_parent = d8_verified_user_fact("d8 u5 parent alpha", "sess-p", "repo-p");
     d8_corroborate(
         &mut corroborated_parent,
         "sess-p",
@@ -5925,9 +6284,13 @@ fn fp11_tier_union_surfaces_user_global_in_project_candidates() {
         let _scope = RecallScopeGuard::set(None);
         let manager = MemoryManager::new().with_project_dir("/tmp/jcode-fp11-shim");
         let user_id = manager
-            .remember_global(
-                MemoryEntry::new(MemoryCategory::Fact, "fp11 user standard zephyr")
-                    .with_provenance(Provenance::User),
+            .remember_global_verified_user_origin(
+                d8_verified_user_fact(
+                    "fp11 user standard zephyr",
+                    "sess-fp11-user",
+                    "repo-fp11",
+                ),
+                crate::memory::MemoryUserOriginProof::new("test:verified-user-origin"),
             )
             .expect("remember global user");
         let distilled_id = manager
@@ -5965,9 +6328,13 @@ fn fp11_tier_union_reaches_collect_scoped_and_keyword_leg() {
         let _scope = RecallScopeGuard::set(None);
         let manager = MemoryManager::new().with_project_dir("/tmp/jcode-fp11-legs");
         let user_id = manager
-            .remember_global(
-                MemoryEntry::new(MemoryCategory::Fact, "fp11 user standard quorum")
-                    .with_provenance(Provenance::User),
+            .remember_global_verified_user_origin(
+                d8_verified_user_fact(
+                    "fp11 user standard quorum",
+                    "sess-fp11-legs-user",
+                    "repo-fp11-legs",
+                ),
+                crate::memory::MemoryUserOriginProof::new("test:verified-user-origin"),
             )
             .expect("remember global user");
         let distilled_id = manager

@@ -1807,6 +1807,12 @@ async fn run_memory_command_for_dir(
 
             for entry in memories {
                 let entry_id = entry.id.clone();
+                // A6: the interactive import is the ONE path allowed to bank
+                // `Provenance::User` / `OriginChannel::UserDirect`. It proves
+                // its caller by checking its own stdin/TTY: a human ran this
+                // command. The agent's tools (bash, edit, write) do not
+                // qualify — a prompt-injected shell command is not a user.
+                let proof = memory::MemoryUserOriginProof::new("cli:jcode-memory-import");
                 let result = if scope == "global" {
                     if !overwrite
                         && let Ok(graph) = manager.load_global_graph()
@@ -1815,7 +1821,7 @@ async fn run_memory_command_for_dir(
                         skipped += 1;
                         continue;
                     }
-                    manager.remember_global(entry)
+                    manager.remember_global_verified_user_origin(entry, proof)
                 } else {
                     if !overwrite
                         && let Ok(graph) = manager.load_project_graph()
@@ -1824,7 +1830,7 @@ async fn run_memory_command_for_dir(
                         skipped += 1;
                         continue;
                     }
-                    manager.remember_project(entry)
+                    manager.remember_project_verified_user_origin(entry, proof)
                 };
 
                 result.map_err(|error| {

@@ -32,10 +32,11 @@ mod prompt_support;
 
 pub use crate::memory_types::{
     Authority, CitationStatus, Corroboration, MemoryCategory, MemoryEntry, MemoryScope,
-    MemoryStore, OriginChannel, Provenance, Reinforcement, SourceCitation, TrustLevel,
-    authority_of, authority_tier, authority_visible, citation_stale_mark, default_recall_scope,
-    format_profile_prompt, format_relevant_display_prompt, format_relevant_prompt,
-    format_relevant_prompt_verified, global_crosses_to_project, is_contradicted, is_elevated,
+    MemoryStore, MemoryUserOriginProof, OriginChannel, Provenance, Reinforcement, SourceCitation,
+    TrustLevel, authority_of, authority_tier, authority_visible, citation_stale_mark,
+    default_recall_scope, format_profile_prompt, format_relevant_display_prompt,
+    format_relevant_prompt, format_relevant_prompt_verified, global_crosses_to_project,
+    is_contradicted, is_elevated,
 };
 use crate::memory_types::{
     bm25_token_stream, collect_skill_query_terms, format_entries_for_prompt, memory_matches_search,
@@ -826,6 +827,15 @@ impl MemoryManager {
         Ok(changed)
     }
 
+    /// The project store file for this manager, for tests that need to assert
+    /// on what actually landed on disk (A6's round-trip pin reads the raw JSON
+    /// because the legacy `MemoryStore` reader does not match the graph file's
+    /// serialization).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn project_memory_path_for_test(&self) -> Result<Option<PathBuf>> {
+        self.project_memory_path()
+    }
+
     fn global_memory_path(&self) -> Result<PathBuf> {
         if self.test_mode {
             let test_dir = storage::jcode_dir()?.join("memory").join("test");
@@ -881,11 +891,13 @@ impl MemoryManager {
     /// closure only embeds transient scan candidates when the incoming
     /// entry arrived without a vector (backend down at pre-compute time).
     pub fn remember_project(&self, mut entry: MemoryEntry) -> Result<String> {
-        // D8 E1: stamp origin from the manager context before the lock hold.
-        // `origin_repo` reuses the `repo_identity` primitive (already used by
-        // citations); `origin_session` backfills from the `source` convention
-        // (`with_source(session)` at the memory-tool call site) when unset.
-        Self::stamp_origin(&mut entry, self.project_repo_id());
+        // D8 E1 + A6: stamp origin from the manager context before the lock
+        // hold, and DEMOTE anything the caller claimed that outranks this
+        // context. `origin_repo` reuses the `repo_identity` primitive (already
+        // used by citations); `origin_session` backfills from the `source`
+        // convention (`with_source(session)` at the memory-tool call site)
+        // when unset.
+        Self::stamp_origin(&mut entry, self.project_repo_id(), None);
         entry.ensure_embedding();
         let mut id = String::new();
         self.update_project_graph(|graph| {
@@ -896,7 +908,7 @@ impl MemoryManager {
     }
 
     pub fn remember_global(&self, mut entry: MemoryEntry) -> Result<String> {
-        Self::stamp_origin(&mut entry, self.global_repo_id());
+        Self::stamp_origin(&mut entry, self.global_repo_id(), None);
         entry.ensure_embedding();
         let mut id = String::new();
         self.update_global_graph(|graph| {
@@ -906,8 +918,55 @@ impl MemoryManager {
         Ok(id)
     }
 
-    /// D8 E1 origin binding (write-time, frozen after). Fills origin fields
-    /// that the caller left unset — never reassigns a bound origin:
+    /// Bank a row whose USER origin was verified out-of-band — today only the
+    /// interactive `jcode memory import` CLI, which can establish "a human ran
+    /// this" by checking its own caller. This is the ONE write path that may
+    /// bank [`Provenance::User`] / [`OriginChannel::UserDirect`]; every other
+    /// path goes through [`MemoryManager::remember_project`] /
+    /// [`MemoryManager::remember_global`], which cap the row at
+    /// [`OriginChannel::AgentTool`].
+    ///
+    /// The proof is required as a separate argument precisely so it cannot
+    /// ride in on the caller-constructed entry: an entry is data, a proof is
+    /// an assertion by the caller about itself.
+    pub fn remember_project_verified_user_origin(
+        &self,
+        mut entry: MemoryEntry,
+        proof: MemoryUserOriginProof,
+    ) -> Result<String> {
+        Self::stamp_origin(&mut entry, self.project_repo_id(), Some(proof));
+        entry.ensure_embedding();
+        let mut id = String::new();
+        self.update_project_graph(|graph| {
+            id = Self::remember_in_graph(graph, entry.clone());
+            Ok(true)
+        })?;
+        Ok(id)
+    }
+
+    /// Global-scope twin of
+    /// [`MemoryManager::remember_project_verified_user_origin`]. Unused
+    /// today: `jcode memory import --scope global` calls
+    /// [`MemoryManager::remember_global_verified_user_origin`].
+    pub fn remember_global_verified_user_origin(
+        &self,
+        mut entry: MemoryEntry,
+        proof: MemoryUserOriginProof,
+    ) -> Result<String> {
+        Self::stamp_origin(&mut entry, self.global_repo_id(), Some(proof));
+        entry.ensure_embedding();
+        let mut id = String::new();
+        self.update_global_graph(|graph| {
+            id = Self::remember_in_graph(graph, entry.clone());
+            Ok(true)
+        })?;
+        Ok(id)
+    }
+
+    /// D8 E1 origin binding (write-time, frozen after) + A6 demotion.
+    ///
+    /// Fills origin fields the caller left unset, and **demotes any origin the
+    /// caller claimed that its context cannot support**:
     ///
     /// - `origin_session`: backfilled from `source` (the `with_source(session)`
     ///   convention); left `None` for legacy rows.
@@ -917,11 +976,22 @@ impl MemoryManager {
     ///   else banks `ToolIngested`) ⇒ stamped `BulkImport`. This is the
     ///   importer enforcement: bulk JSON carries `ToolIngested` and the
     ///   channel follows, not by convention.
+    /// - `UserDirect` / `Provenance::User`: admitted ONLY with a
+    ///   [`MemoryUserOriginProof`] (`proof`). Without one the row is demoted
+    ///   to `AgentDistilled` + [`OriginChannel::OrphanedUserDirect`], and any
+    ///   `UserDirect` corroborations the caller pre-seeded are orphan-stamped
+    ///   too — a caller cannot manufacture L3 by constructing an entry, and
+    ///   `entry.user_origin_verified` is set from the proof, never read from
+    ///   the entry.
     ///
     /// Post-write paths preserve tier + origin (freeze): `upsert_memory_in_graph`
-    /// never touches `provenance`/`origin_*`/`corroborated_by`, and elevation
-    /// appends corroborations only (never a tier assignment).
-    fn stamp_origin(entry: &mut MemoryEntry, repo_id: Option<String>) {
+    /// never touches `provenance`/`origin_*`/`corroborated_by`/`user_origin_verified`,
+    /// and elevation appends corroborations only (never a tier assignment).
+    fn stamp_origin(
+        entry: &mut MemoryEntry,
+        repo_id: Option<String>,
+        proof: Option<MemoryUserOriginProof>,
+    ) {
         if entry.origin_session.is_none() {
             entry.origin_session = entry.source.clone();
         }
@@ -933,6 +1003,30 @@ impl MemoryManager {
         {
             entry.origin_channel = OriginChannel::BulkImport;
         }
+        if proof.is_none() {
+            // The ceiling of an unproven write. Everything above
+            // `AgentDistilled`/`BulkImport` is demoted, and the demotion is
+            // RECORDED (OrphanedUserDirect) rather than erased, so the row
+            // is distinguishable from a legacy row that never claimed user
+            // origin.
+            if entry.origin_channel == OriginChannel::UserDirect
+                || entry.provenance == Provenance::User
+            {
+                entry.origin_channel = OriginChannel::OrphanedUserDirect;
+                entry.provenance = Provenance::AgentDistilled;
+            }
+            // Same for corroborations the caller seeded on the incoming entry:
+            // the dup-reinforce path copies `origin_channel` verbatim, so an
+            // unproven claim must already read as orphaned.
+            for c in entry.corroborated_by.iter_mut() {
+                if c.channel == OriginChannel::UserDirect {
+                    c.channel = OriginChannel::OrphanedUserDirect;
+                }
+            }
+        }
+        // Derived from the proof, never from the entry: a caller cannot set
+        // this by hand, and an unproven write always clears it.
+        entry.user_origin_verified = proof.is_some();
     }
 
     fn remember_in_graph(graph: &mut MemoryGraph, mut entry: MemoryEntry) -> String {

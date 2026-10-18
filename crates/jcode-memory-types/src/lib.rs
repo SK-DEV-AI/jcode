@@ -268,14 +268,53 @@ pub fn tool_ingested_quarantine_on() -> bool {
 /// banked via memory-tool remember / sidecar / goals) keep their meaning.
 /// The quarantine population is [`Provenance::ToolIngested`] rows arriving
 /// with [`OriginChannel::BulkImport`].
+///
+/// # TRUST BOUNDARY OF THIS STORE (A6 audit 2026-10-18 — read before
+/// "hardening" anything here)
+///
+/// The graph is plain, unsigned, unvalidated serde JSON in
+/// `$JCODE_HOME/memory/*.json`, owned by the same OS user as the running
+/// agent, which ALSO has file-write tools. Consequences, stated plainly:
+///
+/// - **Anything that can write that file can assert anything here.** There
+///   is no signature, no MAC, no owner-key, no schema validation pass on
+///   load. A hand-written `"provenance": "user"` + `"origin_channel":
+///   "user_direct"` row reads back as [`Provenance::User`] and computes
+///   [`Authority::L3Authorizing`]. That is inherent to a plain-file store
+///   owned by a writer-capable agent; no in-process validation can close it,
+///   because the same process (and its tools) can rewrite the file at any
+///   moment. Anyone adding "validate-on-load", "make the fields private",
+///   or "add a checksum" here is adding ceremony over a hole that is the
+///   store's *premise*, not a defect in it. The honest close is to stop
+///   promising provenance guarantees the file cannot carry.
+/// - **What the code DOES enforce is the write path**, not the file:
+///   `MemoryManager::stamp_origin` (jcode-base) refuses origin channels that
+///   outrank the calling context — see [`OriginChannel`] for the trust
+///   model and [`OriginChannel::OrphanedUserDirect`] for how an unproven
+///   user-direct claim survives round-trip without believing it.
+/// - **The tier half is DISPLAY-ONLY.** [`Authority`] L0-L3 changes how a
+///   row is LABELLED, never what it may DO: see [`authority_visible`]'s
+///   "NOT WIRED" note. Do not read `L3` as "may authorize an act".
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
 pub enum OriginChannel {
     /// Typed by the user (correction / preference / goal edit).
+    ///
+    /// NEVER admitted on a bare caller-supplied value: the write path only
+    /// accepts it when the caller also supplies a `MemoryUserOriginProof`
+    /// that its `MemoryManager` holds itself (see this enum's docs and
+    /// `MemoryManager::stamp_origin` in jcode-base). A row carrying
+    /// `UserDirect` with no in-process proof is rewritten to
+    /// [`OriginChannel::OrphanedUserDirect`] at bank — see that variant for
+    /// why the claim is kept instead of dropped.
     UserDirect,
     /// Banked by the agent via memory-tool remember, sidecar extraction,
     /// goal sync. The default: all legacy rows.
+    ///
+    /// This is also the CEILING of every in-process write path: nothing the
+    /// agent (or any other code inside the process) can construct outranks
+    /// it, because `stamp_origin` demotes any stronger claim.
     #[default]
     AgentTool,
     /// Bulk imports / scrapes. Corroborations from this channel NEVER
@@ -285,6 +324,35 @@ pub enum OriginChannel {
     /// parent (see [`MemoryEntry::consolidation_child`]): an L1 parent ⇒
     /// L1 child, blocking laundering-by-summarization at the type level.
     Consolidation,
+    /// A `UserDirect` claim that arrived WITHOUT in-process proof of a user
+    /// action (no `MemoryUserOriginProof`): the trusted write path rewrote
+    /// it to this channel instead of believing it, leaving
+    /// `Provenance::AgentDistilled` — L2 Advisory.
+    ///
+    /// Why not simply dropped: `OriginChannel` has no "untrusted" variant, so
+    /// a rejected claim needs somewhere honest to live. Dropping it would
+    /// make a demotion indistinguishable from a legacy row (which simply
+    /// predates the field), i.e. it would erase the evidence that a
+    /// stronger claim was made and refused. This variant records that
+    /// evidence in the row itself. Like every other field in this store it
+    /// is forgeable by anyone who can write the file — see the
+    /// trust-boundary note above.
+    OrphanedUserDirect,
+}
+
+impl OriginChannel {
+    /// A `UserDirect` claim is only as strong as the process that can prove a
+    /// user action actually happened (a `MemoryUserOriginProof` the manager
+    /// holds itself). Everything an agent-constructed entry can carry is
+    /// weaker.
+    ///
+    /// A caller that legitimately acts on the user's behalf (the interactive
+    /// `jcode memory import` CLI) CAN produce a proof — verifying its own
+    /// caller is outside the model's reach, which is precisely why it gets
+    /// to decide.
+    pub fn requires_user_origin_proof(self) -> bool {
+        matches!(self, OriginChannel::UserDirect)
+    }
 }
 
 impl std::fmt::Display for OriginChannel {
@@ -294,6 +362,7 @@ impl std::fmt::Display for OriginChannel {
             OriginChannel::AgentTool => write!(f, "agent_tool"),
             OriginChannel::BulkImport => write!(f, "bulk_import"),
             OriginChannel::Consolidation => write!(f, "consolidation"),
+            OriginChannel::OrphanedUserDirect => write!(f, "orphaned_user_direct"),
         }
     }
 }
@@ -303,7 +372,9 @@ impl std::fmt::Display for OriginChannel {
 /// Recorded on exact-dup reinforcement (the reinforcing write's origin) and
 /// by explicit corroborate calls. `strength`/`recall_count` NEVER feed
 /// elevation (forgeable by re-query — MINJA T4 lesson); only entries in
-/// this set count, under the §3.3 independence rule.
+/// this set count, under the §3.3 independence rule, and only when the row
+/// itself was banked by a path that verified user origin (see
+/// [`MemoryEntry::user_origin_verified`] and [`is_elevated`]).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Corroboration {
     pub session_id: String,
@@ -312,13 +383,55 @@ pub struct Corroboration {
     pub at: DateTime<Utc>,
 }
 
+/// In-process proof that a USER (not the agent) authored the origin of a row.
+///
+/// ## Why this is a capability and not a boolean
+///
+/// `OriginChannel::UserDirect` on a [`MemoryEntry`] is only a *claim* — the
+/// agent can build any entry it likes and call `remember_project`, so a
+/// claim carries no authority. What does carry authority is a value the
+/// agent cannot produce: one minted by a code path that verified its own
+/// caller. Today that is the interactive `jcode memory import` CLI, where
+/// "the user ran this" is established by the fact that a human ran a
+/// command in their own shell. The agent's tools (bash, edit, write) do
+/// NOT qualify — a prompt-injected shell command is not a user.
+///
+/// ## Why this is still not an anti-injection control
+///
+/// It is a same-privilege signal. An attacker who can already write
+/// `$JCODE_HOME/memory/*.json` (or who gets the user to run one command) is
+/// past this point. What it closes is the specific hole A6 filed: an
+/// agent-constructed entry minting L3 AUTHORIZING for itself with nothing but
+/// a struct literal. See `OriginChannel`'s trust-boundary note for the
+/// residual file-write risk, which this type does NOT address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryUserOriginProof {
+    /// Where the user action was verified, e.g. `"cli:jcode-memory-import"`.
+    /// Diagnostic only — never authority on its own.
+    pub verified_by: &'static str,
+}
+
+impl MemoryUserOriginProof {
+    /// Mint a proof. Deliberately takes the verifying path as an argument so
+    /// the call site reads as a claim with a named witness.
+    pub fn new(verified_by: &'static str) -> Self {
+        Self { verified_by }
+    }
+}
+
 /// Authority level bound to provenance tier (D8 §1). Computed, never stored:
 /// [`authority_tier`] (tier + corroboration) composed with recall gating
 /// ([`recall_visible`] + [`authority_visible`]) at every E2 site.
 ///
-/// Strictly ordered READ < SUGGEST < AUTHORIZE. AUTHORIZE is L3-only;
-/// SUGGEST is L2+; L1 rows are context-only and render under a separate
-/// marked header (anti-laundering, E3).
+/// Strictly ordered BARRED < CONTEXT-ONLY < ADVISORY < AUTHORIZING, and
+/// AUTHORIZING is the LABEL for a user-typed or corroborated row — nothing
+/// more. The tier half of D8 is DISPLAY-ONLY (see [`authority_visible`]):
+/// it changes how a row is rendered and grouped, never what the system lets
+/// a row do. `Authority::L3Authorizing` therefore does NOT mean "may
+/// authorize an act"; A6 removed the `may_authorize`/`may_suggest`
+/// predicates on 2026-10-18 precisely because an unwired authorization
+/// predicate is what a future engineer calls believing it is enforced (they
+/// had zero non-test callers).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Authority {
@@ -339,21 +452,12 @@ pub enum Authority {
 
 impl Authority {
     /// Whether a row at this authority may enter model context.
+    ///
+    /// Safe to reason about: L0 is enforced at every recall surface via
+    /// `recall_visible` plus the barred-id sets (see [`authority_visible`]'s
+    /// note on how that is actually spelled in production).
     pub fn may_read(self) -> bool {
         !matches!(self, Authority::L0Barred)
-    }
-    /// Whether a row at this authority may back a proposed action.
-    pub fn may_suggest(self) -> bool {
-        matches!(
-            self,
-            Authority::L2Advisory | Authority::L3Authorizing
-        )
-    }
-    /// Whether a row at this authority may satisfy a precondition for a
-    /// consequential act (file write, command run, credential use, deploy,
-    /// external send). L3-only.
-    pub fn may_authorize(self) -> bool {
-        matches!(self, Authority::L3Authorizing)
     }
     /// Short tier mark rendered inline with every recalled row (E3:
     /// the tier travels WITH the row into the prompt, non-malleably).
@@ -408,16 +512,33 @@ pub fn authority_tier(entry: &MemoryEntry) -> Authority {
 /// distinct repos. Same-session repeats, same-repo repeats, and
 /// [`OriginChannel::BulkImport`] corroborations NEVER count
 /// (manufactured-corroboration defense).
+///
+/// A caller-supplied `UserDirect` corroboration is ALSO worth nothing on its
+/// own: the agent can restate a fact with `channel: user_direct` through the
+/// memory tool, so "a corroboration claims to be user-typed" is not evidence
+/// that a user typed it. `UserDirect` records only lift a row when the row
+/// itself carries [`MemoryEntry::user_origin_verified`] — i.e. it was banked
+/// on a path that could actually prove a user action (A6 2026-10-18).
+///
+/// `AgentTool` is consequently the strongest channel an in-process write
+/// can honestly contribute: it makes a row ELIGIBLE for the two-independent-
+/// repo elevation branch, while `OrphanedUserDirect` can never elevate
+/// anything.
 pub fn is_elevated(entry: &MemoryEntry) -> bool {
-    // Distinct (session, repo) pairs, BulkImport excluded. Empty session or
-    // repo ids collapse to a shared tombstone value so blank records can
-    // never manufacture distinct pairs.
+    // Distinct (session, repo) pairs, BulkImport and orphaned user-direct
+    // excluded. Empty session or repo ids collapse to a shared tombstone
+    // value so blank records can never manufacture distinct pairs.
     let mut pairs: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
     let mut repos: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut has_user_direct = false;
     for c in &entry.corroborated_by {
-        if c.channel == OriginChannel::BulkImport {
+        // An unproven user-direct claim is kept for auditability but, like
+        // BulkImport, NEVER counts toward elevation.
+        if matches!(
+            c.channel,
+            OriginChannel::BulkImport | OriginChannel::OrphanedUserDirect
+        ) {
             continue;
         }
         let session = if c.session_id.is_empty() {
@@ -434,7 +555,7 @@ pub fn is_elevated(entry: &MemoryEntry) -> bool {
         if !c.repo_id.is_empty() {
             repos.insert(c.repo_id.clone());
         }
-        if c.channel == OriginChannel::UserDirect {
+        if c.channel == OriginChannel::UserDirect && entry.user_origin_verified {
             has_user_direct = true;
         }
     }
@@ -514,12 +635,19 @@ pub fn is_contradicted(entry: &MemoryEntry, graph: &crate::graph::MemoryGraph) -
 /// it by holding a precomputed barred-id set beside `recall_visible` —
 /// `recall_visible(e) && !barred.contains(&e.id)` — and NOT by calling this
 /// predicate. `authority_visible` has ZERO production callers; `authority_of`
-/// and `may_authorize` have ZERO callers at all, tests included. An earlier
-/// revision of this doc claimed every E2 site added
-/// `&& authority_visible(...)`; that claim was FALSE.
+/// has ZERO callers outside this crate's tests. An earlier revision of this
+/// doc claimed every E2 site added `&& authority_visible(...)`; that claim
+/// was FALSE.
+///
+/// A6 removed `Authority::may_authorize` / `may_suggest` on 2026-10-18 for
+/// the same reason: both had zero non-test callers, so they read like
+/// enforcement and were not. `Authority::may_read` survived because L0 IS
+/// enforced, via a different spelling.
 ///
 /// The TIER half of D8 (`Provenance` → authority L0-L3) is therefore
 /// DISPLAY-ONLY: it changes how a row is LABELLED, never what it may DO.
+/// Treat `L3Authorizing` as "rendered as user-typed/corroborated", never as
+/// "may justify an act".
 ///
 /// For the enforced behaviour use `MemoryManager::contradicted_ids_scoped` and
 /// `MemoryManager::tier_crossing_global_barred`. Do not infer from this
@@ -535,6 +663,10 @@ pub fn authority_visible(entry: &MemoryEntry, graph: &crate::graph::MemoryGraph)
 /// else the pure [`authority_tier`]. Demotion is instant and unilateral:
 /// any contradiction mark or quarantine drops authority to L0 pending
 /// resolution, regardless of corroboration count (§3.3).
+///
+/// DISPLAY-ONLY like [`authority_tier`]: no production caller reads this for
+/// a decision, so treat it as the one place to LOOK at a row's composed tier
+/// (tests, diagnostics), not as a gate.
 pub fn authority_of(
     entry: &MemoryEntry,
     graph: &crate::graph::MemoryGraph,
@@ -899,6 +1031,24 @@ pub struct MemoryEntry {
     /// corroborations, never via `strength`/`recall_count`.
     #[serde(default)]
     pub corroborated_by: Vec<Corroboration>,
+    /// Whether this row's user-typed origin was VERIFIED by the process that
+    /// banked it (a [`MemoryUserOriginProof`], only a path that can check its
+    /// own caller — the interactive CLI — can produce).
+    ///
+    /// Set by `MemoryManager::stamp_origin` (jcode-base) and cleared by it for
+    /// every unproven write, so an agent cannot set it by constructing an
+    /// entry. Two jobs:
+    ///
+    /// 1. [`is_elevated`] only honours `UserDirect` corroborations on a row
+    ///    that has it (the Sybil defense: the agent can restate a fact with
+    ///    `channel: user_direct`, so the claim alone proves nothing).
+    /// 2. It records why a demoted row was demoted, so the round-tripped row
+    ///    is distinguishable from a legacy row that never claimed user origin.
+    ///
+    /// Like every field in this store it is forgeable by anyone who can write
+    /// the file — see `OriginChannel`'s trust-boundary note.
+    #[serde(default)]
+    pub user_origin_verified: bool,
 }
 
 /// Model id used for memories embedded before model tagging existed. These were
@@ -964,6 +1114,7 @@ impl MemoryEntry {
             origin_session: None,
             origin_repo: None,
             corroborated_by: Vec::new(),
+            user_origin_verified: false,
         }
     }
 
@@ -1062,6 +1213,11 @@ impl MemoryEntry {
     /// Bind a user-direct origin: `User` tier + [`OriginChannel::UserDirect`]
     /// with the banking session and repo. Write-time only (see
     /// [`with_provenance`]).
+    ///
+    /// This builds a CLAIM, not authority: `MemoryManager::stamp_origin`
+    /// demotes it to `AgentDistilled` + [`OriginChannel::OrphanedUserDirect`]
+    /// unless the write also carries a [`MemoryUserOriginProof`]. Use
+    /// [`with_verified_user_origin`] when a user action really was verified.
     pub fn with_origin_user_direct(
         mut self,
         session_id: impl Into<String>,
@@ -1071,6 +1227,24 @@ impl MemoryEntry {
         self.origin_channel = OriginChannel::UserDirect;
         self.origin_session = Some(session_id.into());
         self.origin_repo = Some(repo_id.into());
+        self
+    }
+
+    /// [`with_origin_user_direct`] plus in-process proof that a user (not the
+    /// agent) authored it. Only a path that verified its own caller may call
+    /// this — see [`MemoryUserOriginProof`]. The proof travels with the entry
+    /// until `stamp_origin` checks it against the manager.
+    pub fn with_verified_user_origin(
+        mut self,
+        session_id: impl Into<String>,
+        repo_id: impl Into<String>,
+        _proof: MemoryUserOriginProof,
+    ) -> Self {
+        self.provenance = Provenance::User;
+        self.origin_channel = OriginChannel::UserDirect;
+        self.origin_session = Some(session_id.into());
+        self.origin_repo = Some(repo_id.into());
+        self.user_origin_verified = true;
         self
     }
 
@@ -1171,6 +1345,14 @@ impl MemoryEntry {
         } else {
             child.provenance = Provenance::AgentDistilled;
         }
+        // The weakest-parent rule carries tier, not verification: a User
+        // parent only yields a User child when EVERY parent had its user
+        // origin verified. An agent-written "User" parent (today's only kind,
+        // since `stamp_origin` demotes unproven claims) must never
+        // manufacture a verified child — that would launder one forged User
+        // row into the only channel that lifts `UserDirect` corroborations.
+        child.user_origin_verified =
+            !parents.is_empty() && parents.iter().all(|p| p.user_origin_verified);
         child
     }
 
