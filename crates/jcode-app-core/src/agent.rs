@@ -1038,7 +1038,27 @@ impl Agent {
                     "auto-resume offload",
                     format!("fresh namespace for session {session_id}: {namespace}"),
                 );
-                Self::sanitize_offload_component(session_id)
+                // A4 CRITICAL #2 (2026-10-18). This arm previously computed
+                // `Self::sanitize_offload_component(session_id)` — IDENTICAL to
+                // the `None` arm. The namespace was fetched, logged, then
+                // discarded, so the resumed turn wrote into the crashed
+                // attempt's directory with `fs::write` (overwrite) at
+                // `<tool-use-id>_c{NN}.txt`: the crashed attempt's offload bytes
+                // were destroyed in place under a path the SURVIVING history
+                // text still names, and full-bytes accounting then counted those
+                // bytes twice. The design's whole "fresh namespace" rule
+                // (`AUTORESUME-DESIGN` §2) was inert.
+                //
+                // The sanitizer is deliberately NOT applied to the namespace: it
+                // caps the component at 64 chars and appends a hash of the RAW
+                // string, which would erase the `__autoresume_<stamp>` suffix that
+                // makes the directory distinct. `offload_run_namespace` builds it
+                // from the session id plus an ASCII-alphanumeric crash timestamp,
+                // so it is already a safe single path component (no separators,
+                // no dots, no traversal). Sanitizing would also merge two
+                // attempts of the SAME session whose stamps share 8 chars, which
+                // is exactly the collision being prevented.
+                Self::sanitize_offload_component(&format!("{session_id}_{namespace}"))
             }
             None => Self::sanitize_offload_component(session_id),
         };

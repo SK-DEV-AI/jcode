@@ -63,11 +63,49 @@ pub(crate) fn offload_run_namespace(session_id: &str, crash_at: &str) -> String 
 // Continuation reminder (design §2 messages rule + §5 poison-input variant)
 // ---------------------------------------------------------------------------
 
-/// Index of the last user message: everything after it is the crashed attempt's
-/// unacknowledged output, which is discarded rather than replayed or stitched.
-fn trailing_user_message_index(session: &crate::session::Session) -> usize {
-    session
-        .messages
+/// Index of the first message to KEEP: everything from here on is the crashed
+/// attempt's unacknowledged output, which is discarded rather than replayed or
+/// stitched.
+///
+/// The obvious implementation is `rposition(role == User)` + 1. That is WRONG,
+/// and wrong for the common case (A4 CRITICAL #1, 2026-10-18). In a tool-using
+/// turn the assistant emits `ToolUse` and the runtime answers with a message
+/// carrying `ContentBlock::ToolResult`, which is stored with `Role::User`. So the
+/// LAST user message is the tool RESULT, not the user's instruction — the naive
+/// index keeps `[.. , assistant(tool_use), user(tool_result)]` and discards
+/// nothing. When the crash instead lands between the tool_use and its result,
+/// that naive index sits immediately after the `tool_use`, so
+/// `truncate_messages` drops the assistant message and leaves a `tool_result`
+/// with no issuing `tool_use`. Providers reject that shape outright, and the
+/// subsequent full-checkpoint save deletes the journal that held the rest, so
+/// the turn is unrecoverable rather than merely broken.
+///
+/// So: walk back over any run of trailing tool-result messages, then take the
+/// last genuine user message after them. The result is the same keep-point as
+/// before for a plain prompt, and a tool-use-safe one for a tool turn.
+///
+/// Note this also means the discarded span now INCLUDES a tool result the
+/// crashed attempt already received — which is correct: the digest below is
+/// computed before truncation, so the resume still learns which tools were in
+/// flight.
+pub(crate) fn trailing_user_message_index(session: &crate::session::Session) -> usize {
+    let messages = &session.messages;
+    let mut cursor = messages.len();
+    // Walk back over tool-result messages: they are `Role::User` with a
+    // ToolResult block, and they answer an assistant message that must survive.
+    while cursor > 0 {
+        let message = &messages[cursor - 1];
+        let is_tool_result = message.role == crate::message::Role::User
+            && message
+                .content
+                .iter()
+                .any(|block| matches!(block, crate::message::ContentBlock::ToolResult { .. }));
+        if !is_tool_result {
+            break;
+        }
+        cursor -= 1;
+    }
+    messages[..cursor]
         .iter()
         .rposition(|message| message.role == crate::message::Role::User)
         .map(|index| index + 1)
@@ -205,9 +243,12 @@ reason=attempt was consumed between plan and execution"
     }
 
     // Design §2: rule episodes read-only (checked at the buffer's single write
-    // point) + a fresh offload namespace, for the whole attempt. Both are
-    // restored on every exit path below.
-    let previous_rules_mode = jcode_base::transcript_recorder::enter_auto_resume_rules_read_only();
+    // point) + a fresh offload namespace, for the whole attempt. Both are RAII
+    // guards, so BOTH are restored on every exit path — including a panic in the
+    // resumed turn, which previously unwound past the two manual restore
+    // statements and left the process-wide rules latch stuck true for the life of
+    // the process (A4 §5-E).
+    let _rules_mode = jcode_base::transcript_recorder::AutoResumeRulesReadOnly::enter();
     let offload_scope = AutoResumeOffloadScope::enter(offload_run_namespace(
         &session_id,
         &record.crash_at,
@@ -217,7 +258,6 @@ reason=attempt was consumed between plan and execution"
         // A turn is already running: the owned guard IS the reservation (#1152),
         // so a busy agent means another path already owns this session.
         drop(offload_scope);
-        jcode_base::transcript_recorder::exit_auto_resume_rules_read_only(previous_rules_mode);
         crate::logging::info(&format!(
             "crash_resume_decision session={session_id} eligible=false class=already_live \
 reason=agent is busy; another path already owns this session"
@@ -239,6 +279,10 @@ reason=agent is busy; another path already owns this session"
     let event_counter = Arc::clone(context.event_counter);
     let swarm_event_tx = context.swarm_event_tx.clone();
     let resume_session_id = session_id.clone();
+    // Both latches move INTO the task so they span the resumed turn itself, not
+    // just the synchronous setup above. A guard created and dropped in this
+    // function would restore the latches before the spawned turn even starts.
+    let _rules_mode = _rules_mode;
 
     let handle = tokio::spawn(async move {
         update_member_status(
@@ -286,7 +330,6 @@ reason=agent is busy; another path already owns this session"
             }
         }
         drop(offload_scope);
-        jcode_base::transcript_recorder::exit_auto_resume_rules_read_only(previous_rules_mode);
     });
     // The turn runs detached (it is a background spend path with its own
     // bookkeeping), so "started" means the task was spawned, not that it

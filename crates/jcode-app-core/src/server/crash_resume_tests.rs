@@ -271,3 +271,195 @@ fn offload_namespace_scope_restores_on_drop() {
         "the scope must restore the previous namespace on drop"
     );
 }
+
+// ---------------------------------------------------------------------------
+// A4 CRITICAL #1: the keep-point must not orphan a tool_use.
+//
+// The naive `rposition(role == User)` is wrong for EVERY tool-using turn, because
+// a tool result is stored with Role::User. These two tests pin both halves:
+//   - crash AFTER the result arrived (naive keeps nothing back, discards nothing)
+//   - crash BETWEEN the tool_use and its result (naive orphans the result)
+// Reverting `trailing_user_message_index` fails BOTH.
+// ---------------------------------------------------------------------------
+
+fn tool_use_block(id: &str) -> crate::message::ContentBlock {
+    crate::message::ContentBlock::ToolUse {
+        id: id.to_string(),
+        name: "read_file".to_string(),
+        input: serde_json::json!({"path": "x"}),
+        thought_signature: None,
+    }
+}
+
+fn tool_result_block(id: &str) -> crate::message::ContentBlock {
+    crate::message::ContentBlock::ToolResult {
+        tool_use_id: id.to_string(),
+        content: "file contents".to_string(),
+        is_error: None,
+    }
+}
+
+/// A tool result with no issuing `tool_use` is rejected by every provider, and the
+/// persisting full-checkpoint save deletes the journal that held the rest.
+fn assert_no_orphaned_tool_result(session: &crate::session::Session) {
+    let mut issued: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for message in &session.messages {
+        for block in &message.content {
+            if let crate::message::ContentBlock::ToolUse { id, .. } = block {
+                issued.insert(id.as_str());
+            }
+        }
+    }
+    for message in &session.messages {
+        for block in &message.content {
+            if let crate::message::ContentBlock::ToolResult { tool_use_id, .. } = block {
+                assert!(
+                    issued.contains(tool_use_id.as_str()),
+                    "tool_result `{tool_use_id}` has no issuing tool_use in the kept history \
+— providers reject this and the journal is gone"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a4_keeps_tool_use_when_crash_lands_before_its_result() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::tempdir().expect("tempdir");
+    crate::env::set_var("JCODE_HOME", temp.path());
+
+    let mut session = crate::session::Session::create_with_id(
+        "session_a4_tooluse".to_string(),
+        None,
+        Some("a4".to_string()),
+    );
+    // user instruction
+    session.add_message(
+        crate::message::Role::User,
+        vec![crate::message::ContentBlock::Text {
+            text: "read the file".to_string(),
+            cache_control: None,
+        }],
+    );
+    // assistant emitted the tool_use, then the process died BEFORE the result.
+    session.add_message(
+        crate::message::Role::Assistant,
+        vec![tool_use_block("call_1")],
+    );
+
+    let (_reminder, _discarded) = prepare_resume_turn(&mut session);
+
+    assert_no_orphaned_tool_result(&session);
+    let kept_tool_uses: usize = session
+        .messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter(|b| matches!(b, crate::message::ContentBlock::ToolUse { .. }))
+        .count();
+    assert_eq!(
+        kept_tool_uses, 1,
+        "the issuing tool_use must SURVIVE truncation: the naive index sat right \
+after it and dropped it, orphaning the result"
+    );
+
+    crate::env::remove_var("JCODE_HOME");
+}
+
+#[test]
+fn a4_discards_trailing_tool_result_and_replays_the_turn() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::tempdir().expect("tempdir");
+    crate::env::set_var("JCODE_HOME", temp.path());
+
+    let mut session = crate::session::Session::create_with_id(
+        "session_a4_result".to_string(),
+        None,
+        Some("a4".to_string()),
+    );
+    session.add_message(
+        crate::message::Role::User,
+        vec![crate::message::ContentBlock::Text {
+            text: "read the file".to_string(),
+            cache_control: None,
+        }],
+    );
+    session.add_message(
+        crate::message::Role::Assistant,
+        vec![tool_use_block("call_1")],
+    );
+    // The tool result is stored as Role::User — this is the trap.
+    session.add_message(
+        crate::message::Role::User,
+        vec![tool_result_block("call_1")],
+    );
+    // partial assistant output after it, which is what we discard
+    session.add_message(
+        crate::message::Role::Assistant,
+        vec![crate::message::ContentBlock::Text {
+            text: "it says the file is".to_string(),
+            cache_control: None,
+        }],
+    );
+
+    let (reminder, discarded) = prepare_resume_turn(&mut session);
+
+    assert_eq!(
+        discarded, 2,
+        "the trailing tool result AND the partial assistant message are discarded; \
+the naive index found the tool result (Role::User) and discarded NOTHING"
+    );
+    assert!(
+        !reminder.is_empty(),
+        "the reminder must still be produced"
+    );
+    assert_no_orphaned_tool_result(&session);
+    assert_eq!(
+        session.messages.len(),
+        2,
+        "kept: the user instruction and the issuing tool_use"
+    );
+
+    crate::env::remove_var("JCODE_HOME");
+}
+
+/// A4 §5-E: the rules latch must be restored even when the resumed turn PANICS.
+/// Rust runs `Drop` during unwinding, so the RAII guard is what makes this true;
+/// the old two-statement manual restore never ran at all.
+#[test]
+fn a4_rules_latch_restores_when_the_turn_panics() {
+    assert!(
+        !jcode_base::transcript_recorder::auto_resume_rules_read_only(),
+        "clean slate"
+    );
+    let result = std::panic::catch_unwind(|| {
+        let _guard =
+            jcode_base::transcript_recorder::AutoResumeRulesReadOnly::enter();
+        assert!(
+            jcode_base::transcript_recorder::auto_resume_rules_read_only(),
+            "latch is live inside the guard"
+        );
+        panic!("simulated provider panic inside the resumed turn");
+    });
+    assert!(result.is_err(), "the closure must actually panic");
+    assert!(
+        !jcode_base::transcript_recorder::auto_resume_rules_read_only(),
+        "A4 §5-E: a panic in the resumed turn must NOT leave the process-wide \
+rules latch stuck true for the life of the process"
+    );
+}
+
+/// A4 §5-E: nesting must not let an inner resume clear an outer one's mode.
+#[test]
+fn a4_rules_latch_guard_restores_previous_value_on_nested_drop() {
+    assert!(!jcode_base::transcript_recorder::auto_resume_rules_read_only());
+    let _outer = jcode_base::transcript_recorder::AutoResumeRulesReadOnly::enter();
+    {
+        let _inner = jcode_base::transcript_recorder::AutoResumeRulesReadOnly::enter();
+        assert!(jcode_base::transcript_recorder::auto_resume_rules_read_only());
+    }
+    assert!(
+        jcode_base::transcript_recorder::auto_resume_rules_read_only(),
+        "the inner guard must restore the OUTER value (true), not clear the latch"
+    );
+}

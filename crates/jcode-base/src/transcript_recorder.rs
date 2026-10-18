@@ -327,6 +327,44 @@ pub fn auto_resume_rules_read_only() -> bool {
     AUTO_RESUME_RULES_READ_ONLY.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// RAII guard for [`AUTO_RESUME_RULES_READ_ONLY`] (A4 finding §5-E, HIGH).
+///
+/// The latch is a bare `AtomicBool` with no RAII wrapper, so restoring it was two
+/// statements at the tail of the resumed turn's async block. A PANIC inside
+/// `process_locked_message_streaming_mpsc` unwinds past them and the latch stays
+/// `true` for the life of the process — every later session close silently
+/// records zero rule episodes, and `already_recorded` cannot tell that apart
+/// from "nothing new was learned", so the rule buffer quietly stops growing with
+/// no error anywhere.
+///
+/// This mirrors `storage::AutoResumeOffloadScope`, which already restores its own
+/// latch in `Drop` and therefore survives unwinding. Holding the guard for the
+/// scope of the resumed turn makes the restore unconditional; the explicit
+/// `exit_auto_resume_rules_read_only` calls are then redundant but harmless
+/// (they run before the drop and the guard restores the value it saved).
+///
+/// Nested resumes keep working: `enter` returns the PREVIOUS value and `Drop`
+/// restores exactly that, so an inner resume cannot clear an outer one's mode.
+/// It is still a process-wide latch — that is §5-G and is not addressed here.
+#[must_use = "the read-only-rules latch is restored only while the guard is alive"]
+pub struct AutoResumeRulesReadOnly {
+    previous: bool,
+}
+
+impl AutoResumeRulesReadOnly {
+    /// Enter read-only-rules mode, restoring the previous value on drop.
+    pub fn enter() -> Self {
+        let previous = enter_auto_resume_rules_read_only();
+        Self { previous }
+    }
+}
+
+impl Drop for AutoResumeRulesReadOnly {
+    fn drop(&mut self) {
+        exit_auto_resume_rules_read_only(self.previous);
+    }
+}
+
 /// Resolve `~/.jcode/rules/rule-buffer.json`. `None` when the home dir
 /// cannot be resolved (fail-open: record nothing).
 fn buffer_path() -> Option<std::path::PathBuf> {

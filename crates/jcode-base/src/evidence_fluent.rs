@@ -590,7 +590,7 @@ pub fn fluency_report(summary: &str) -> FluencyReport {
 }
 
 /// The gate's decision.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SummaryVerdict {
     Accept,
     /// The summary invented a concrete token. Always fatal.
@@ -609,10 +609,27 @@ pub enum SummaryVerdict {
     TooShort,
     /// Says nothing about the evidence — the abstention-must-not-win guard.
     NotEvidential,
+    /// Grounded and well-formed, but it dropped the evidence. `f64` is the
+    /// retention ratio: kept span tokens over total span tokens.
+    ///
+    /// This is the verdict `grounding_report` always knew how to produce and
+    /// `accept_summary` never asked for. Retention is a graded axis, so it is a
+    /// graded refusal rather than `Fabricated`, which is absolute.
+    Retention(f64),
 }
 
 /// Duplicate-bigram ratio at or above which the output counts as a loop.
 pub const LOOP_DUP_RATIO: f64 = 0.34;
+
+/// Minimum fraction of the evidence's concrete tokens a summary must carry.
+///
+/// A summary is not required to reproduce the spans verbatim — `kept` counts a
+/// summary token found in the raw turns as carried too — so the bar is set well
+/// below 1.0 to catch "grounded, well-formed, and says almost nothing" rather
+/// than legitimate compression. A real summary that mentions the subject and
+/// one or two supporting specifics clears this comfortably; an empty-but-valid
+/// sentence does not.
+pub const MIN_RETENTION: f64 = 0.20;
 
 /// Run the gate. Both axes must pass.
 ///
@@ -650,6 +667,22 @@ pub fn accept_summary(summary: &str, spans: &[String], raw_turns: Option<&str>) 
     if let Some(token) = grounding.fabricated.first() {
         return SummaryVerdict::Fabricated(token.clone());
     }
+    // A2-01 (2026-10-18): retention was computed by `grounding_report` and then
+    // discarded — this function read only `fabricated`, so a summary that
+    // invented nothing and carried nothing was `Accept`. The fabrication check
+    // alone is a one-sided guarantee: it bounds what a summary may SAY, never
+    // what it must SAY. Measured over 32 real model summaries retention was
+    // 1.000, so this arm is inert on honest output and exists to catch a
+    // degrading or non-thinking summarizer, not to churn real summaries.
+    //
+    // `None` means the spans carried no concrete tokens at all. That is not
+    // under-summarization — there was nothing to summarize — so the axis is
+    // skipped rather than read as 0.0.
+    if let Some(retention) = grounding.retention() {
+        if retention < MIN_RETENTION {
+            return SummaryVerdict::Retention(retention);
+        }
+    }
     SummaryVerdict::Accept
 }
 
@@ -676,6 +709,14 @@ impl std::fmt::Display for SummaryVerdict {
             }
             SummaryVerdict::NotEvidential => {
                 write!(f, "refused: reports nothing about the evidence")
+            }
+            SummaryVerdict::Retention(ratio) => {
+                write!(
+                    f,
+                    "refused: carries only {:.0}% of the evidence's concrete tokens (minimum {:.0}%)",
+                    ratio * 100.0,
+                    MIN_RETENTION * 100.0
+                )
             }
         }
     }
