@@ -463,3 +463,5 @@ fn a4_rules_latch_guard_restores_previous_value_on_nested_drop() {
         "the inner guard must restore the OUTER value (true), not clear the latch"
     );
 }
+
+

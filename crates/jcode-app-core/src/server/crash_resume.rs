@@ -84,32 +84,95 @@ pub(crate) fn offload_run_namespace(session_id: &str, crash_at: &str) -> String 
 /// last genuine user message after them. The result is the same keep-point as
 /// before for a plain prompt, and a tool-use-safe one for a tool turn.
 ///
+/// Note this also means the discarded span may now INCLUDE a tool result the
+/// crashed attempt already received — which is correct: the digest below is
+/// computed before truncation, so the resume still learns which tools were in
+/// flight.
+///
 /// Note this also means the discarded span now INCLUDES a tool result the
 /// crashed attempt already received — which is correct: the digest below is
 /// computed before truncation, so the resume still learns which tools were in
 /// flight.
+///
+/// The `keep` clamp is the part the first revision got wrong, and its own tests
+/// caught it. Two shapes pin it, and they pull in opposite directions:
+///
+/// - `[user, assistant(tool_use)]` — the crash landed BETWEEN the tool_use and
+///   its result. The assistant turn must SURVIVE, or truncation drops the issuing
+///   `tool_use` and any later `tool_result` is orphaned — a shape every provider
+///   rejects.
+/// - `[user, assistant(tool_use), user(tool_result), assistant(partial)]` — the
+///   partial assistant output AND the tool result must both go (2 discarded),
+///   because keeping them preserves the crashed attempt's unacknowledged output,
+///   which the design forbids.
+///
+/// So the keep-point is the last genuine user message (tool results are stored
+/// as `Role::User` and must be excluded by content), extended FORWARD over a
+/// trailing assistant turn that issues `tool_use`. Trailing tool RESULTS are
+/// never preserved: an unanswered `tool_use` is fine (the replayed turn re-issues
+/// it), an unanswered `tool_result` is not.
 pub(crate) fn trailing_user_message_index(session: &crate::session::Session) -> usize {
+    // The orphan clamp belongs to TRUNCATION only, so it is applied here and not
+    // inside the shared boundary helper. `summarize_crashed_tool_activity` needs
+    // the RAW boundary — see its comment for why clamping would erase the digest.
+    raw_user_message_index(session).max(last_tool_use_turn_end(session))
+}
+
+/// The last GENUINE user message, ignoring trailing tool results. A tool result
+/// is stored with `Role::User`, so role alone cannot tell "the user spoke" from
+/// "the runtime answered a tool call" — the content check is what separates them.
+fn raw_user_message_index(session: &crate::session::Session) -> usize {
     let messages = &session.messages;
     let mut cursor = messages.len();
-    // Walk back over tool-result messages: they are `Role::User` with a
-    // ToolResult block, and they answer an assistant message that must survive.
-    while cursor > 0 {
-        let message = &messages[cursor - 1];
-        let is_tool_result = message.role == crate::message::Role::User
-            && message
-                .content
-                .iter()
-                .any(|block| matches!(block, crate::message::ContentBlock::ToolResult { .. }));
-        if !is_tool_result {
-            break;
-        }
+    while cursor > 0 && is_tool_result_message(&messages[cursor - 1]) {
         cursor -= 1;
     }
     messages[..cursor]
         .iter()
-        .rposition(|message| message.role == crate::message::Role::User)
+        .rposition(|message| {
+            message.role == crate::message::Role::User && !is_tool_result_message(message)
+        })
         .map(|index| index + 1)
         .unwrap_or(0)
+}
+
+/// End index (exclusive) just past the last assistant turn that issues a
+/// `tool_use`, or 0 when there is none.
+///
+/// The clamp extends FORWARD. An assistant turn that issues `tool_use` is a
+/// COMPLETE turn, not partial output: it emitted tool calls and stopped. So when
+/// the crash landed while such a turn was the last real work, it is kept and
+/// there is nothing to discard. Extending forward (not backward) is what
+/// satisfies both pinned shapes:
+///   [user, assistant(tool_use)]                             -> keep 2, discard 0
+///   [user, assistant(tool_use), result, assistant(partial)]  -> keep 2, discard 2
+/// The second case also shows why the clamp stops at the tool_use turn: the tool
+/// RESULT after it is discarded along with the partial assistant output, and the
+/// surviving `tool_use` is simply re-issued by the replayed turn. A `tool_use`
+/// without its result is safe; a `tool_result` without its issuing `tool_use` is
+/// not, and `assert_no_orphaned_tool_result` pins exactly that asymmetry.
+fn last_tool_use_turn_end(session: &crate::session::Session) -> usize {
+    session
+        .messages
+        .iter()
+        .rposition(issues_tool_use)
+        .map(|index| index + 1)
+        .unwrap_or(0)
+}
+
+fn is_tool_result_message(message: &jcode_base::session::StoredMessage) -> bool {
+    message
+        .content
+        .iter()
+        .any(|block| matches!(block, crate::message::ContentBlock::ToolResult { .. }))
+}
+
+fn issues_tool_use(message: &jcode_base::session::StoredMessage) -> bool {
+    message.role == crate::message::Role::Assistant
+        && message
+            .content
+            .iter()
+            .any(|block| matches!(block, crate::message::ContentBlock::ToolUse { .. }))
 }
 
 /// Design §5 poison-input variant: a *digest* of the crashed attempt's tool
@@ -117,7 +180,15 @@ pub(crate) fn trailing_user_message_index(session: &crate::session::Session) -> 
 /// tool result, adversarial content, OOM-shaped context) must not be replayed
 /// verbatim or the resume burns 2x spend for zero progress.
 pub(crate) fn summarize_crashed_tool_activity(session: &crate::session::Session) -> Option<String> {
-    let keep = trailing_user_message_index(session);
+    // Deliberately the RAW boundary, NOT `trailing_user_message_index`. That one
+    // carries the orphan clamp, which extends the keep-point over a trailing
+    // assistant `tool_use` turn because truncation must never drop the issuing
+    // tool_use. But the digest describes the DISCARDED span — the crashed
+    // attempt's tool activity — so clamping first would shrink the tail to empty
+    // and silently lose the digest entirely. That is precisely what
+    // `resume_digest_names_tools_but_never_their_arguments` catches. Digest the
+    // raw span; truncate the clamped span.
+    let keep = raw_user_message_index(session);
     let tail = session.messages.get(keep..)?;
     let mut tools: Vec<String> = Vec::new();
     for message in tail {
