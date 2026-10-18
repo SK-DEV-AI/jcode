@@ -3114,6 +3114,9 @@ fn big_compaction(tag: &str) -> crate::session::StoredCompactionState {
         covers_up_to_turn: 3,
         original_turn_count: 3,
         compacted_count: 3,
+        trigger: None,
+        summarizer: None,
+        mode: None,
     }
 }
 

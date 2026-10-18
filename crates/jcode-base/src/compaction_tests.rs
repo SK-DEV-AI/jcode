@@ -89,7 +89,12 @@ async fn usage_only_native_compaction_accounts_attempt_then_falls_back() {
         accounting_attributions: attributions.clone(),
     });
     let result =
-        generate_compaction_artifact(provider, vec![make_text_message(Role::User, "hello")], None)
+        generate_compaction_artifact(
+            provider,
+            vec![make_text_message(Role::User, "hello")],
+            None,
+            "test",
+        )
             .await
             .unwrap();
     assert_eq!(result.summary_text, "fallback summary");
