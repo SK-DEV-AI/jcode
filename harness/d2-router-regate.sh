@@ -346,6 +346,10 @@ margins.sort(key=lambda r: (r["margin"], r["qid"]))
 n = len(margins)
 cut = max(1, n // 3)
 conf = set(r["qid"] for r in margins[:cut])
+# PREREG R5 power floors: >=36 verified non-empty-gold queries overall and
+# >=12 in the confusable stratum. Below either, no verdict is claimed.
+FLOOR_TOTAL = 36
+FLOOR_CONFUSABLE = 12
 print(f"MARGIN-TERCILE-VERIFY: bottom-{cut}/{n} confusable, boundary={margins[cut-1]['margin']:.6f}")
 def tcrit(df):
     table = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447,
@@ -355,6 +359,9 @@ def tcrit(df):
 cells = {"beneficial-route": 0, "harmful-route": 0, "both-correct": 0, "both-wrong": 0}
 strata = {"confusable": dict(cells), "clean": dict(cells)}
 diffs = {"confusable": [], "clean": []}
+arms_seen = {}
+fallback_rows = 0
+scored_rows = 0
 for lf in ledfiles:
     for line in open(lf):
         if not line.strip():
@@ -367,9 +374,22 @@ for lf in ledfiles:
         # Empty-gold probes never enter any denominator (see margins filter).
         if not row.get("gold"):
             continue
+        arm = row.get("arm", "?")
+        if arm == "jfallback":
+            # PREREG R2 intent-to-treat: a transport failure IS scored as the
+            # judge arm (kept=0, j_r=0). That is the protocol. But a run in
+            # which EVERY row fell back for transport reasons measures "the
+            # judge was unreachable", not "routing helps" — and the previous
+            # version printed full CIs over exactly that data (e.g. the
+            # 2026-10-11 stamp: 31/31 rows HTTP 429, DIFF-CONFUSABLE
+            # mean=-0.95 presented as a routing result). The arm composition
+            # is now printed and a transport-flooded run refuses a verdict.
+            fallback_rows += 1
         det = next((r for r in margins if r["qid"] == row["qid"]), None)
         if det is None:
             continue
+        arms_seen[arm] = arms_seen.get(arm, 0) + 1
+        scored_rows += 1
         s = "confusable" if row["qid"] in conf else "clean"
         d_ok = det["det_r5"] >= 1.0 - 1e-9
         j_ok = (len(row["hit"]) == len(row["gold"])) if row["gold"] else True
@@ -383,6 +403,13 @@ for lf in ledfiles:
             cells["both-correct"] += 1; strata[s]["both-correct"] += 1
         else:
             cells["both-wrong"] += 1; strata[s]["both-wrong"] += 1
+print(f"ARM-COMPOSITION: {json.dumps(arms_seen)} "
+      f"(scored={scored_rows}, transport-fallback={fallback_rows})")
+if scored_rows and fallback_rows == scored_rows:
+    print("DATA-INTEGRITY-VETO: every scored row fell back for transport "
+          "reasons (e.g. HTTP 429). The judge was unreachable, so these DIFF "
+          "numbers measure an outage, not routing. No verdict is claimed.")
+    raise SystemExit(5)
 print("PAIRED-CELLS-VERIFY: " + json.dumps(cells))
 for s in ("confusable", "clean"):
     d = diffs[s]
@@ -393,73 +420,71 @@ for s in ("confusable", "clean"):
     se = sd / math.sqrt(len(d))
     t = tcrit(len(d) - 1)
     print(f"DIFF-{s.upper()}: n={len(d)} mean={m:+.4f} sd={sd:.4f} 95%CI=[{m-t*se:+.4f},{m+t*se:+.4f}] cells={json.dumps(strata[s])}")
-print(f"FLOOR-CHECK: judged={n} need>=36-total/>=12-confusable (PREREG R5); below floor -> POWER-REFUSE")
+total_judged = n          # non-empty-gold verified queries (the denominator)
+confusable_judged = cut  # the confusable stratum's size
+confusable_rows = diffs["confusable"]
+clean_rows = diffs["clean"]
+if total_judged < FLOOR_TOTAL or confusable_judged < FLOOR_CONFUSABLE:
+    # This used to be a print with no `if` anywhere in the file: the string
+    # "POWER-REFUSE" was inside an f-string that could never contain it, so
+    # an under-floor run exited 0 with a decorative reminder. The floor is
+    # now a real veto.
+    print(f"FLOOR-CHECK: judged={total_judged} need>={FLOOR_TOTAL} "
+          f"confusable={confusable_judged} need>={FLOOR_CONFUSABLE} "
+          f"(PREREG R5) -> POWER-REFUSE")
+    raise SystemExit(4)
+print(f"FLOOR-CHECK: PASS judged={total_judged}>={FLOOR_TOTAL} "
+      f"confusable={confusable_judged}>={FLOOR_CONFUSABLE} (PREREG R5)")
 PYEOF
     ;;
   c5route)
     # C5-router leg (PREREG R7, assertion not implementation): every query in
     # the adversarial fixtures must ROUTE TO THE JUDGE with the knob ON.
-    # OBSERVABLE (pre-registered): per-query routing attribution is
-    # impossible cross-process (see routed header), so the leg asserts the
-    # two observable halves: (a) the pool's pre-call margin reads confusable
-    # (gap < 0.0012, or uncomputable -> fail-open), computed locally via
-    # stale_rank on the staged graph; (b) the knob-ON CLI search call
-    # consults the judge path (kept-set differs from pure-det top-5, or a
-    # judge call is observable in stderr/timing) rather than serving a
-    # deterministic skip. BOTH halves must hold; a deterministic-serve on
-    # an adversarial pool = SKIP-FAIL. Fixtures live in
-    # harness/fixtures/d2route/ (builder lane owns; MALFORMED if absent).
+    #
+    # GATE INTEGRITY (was a tautology, fixed 2026-10-18). Half (b) used to be
+    #     judge_attempted = ("jev" in stderr.lower() or "judge" in stderr.lower()
+    #                        or r.returncode in (0, 1))
+    # `jcode memory search` exits 0 on success, so that was a constant True,
+    # `routed` collapsed to `margin_ok`, and "any skip = FAIL" could never
+    # print a skip. The leg was also measuring the wrong mechanism: it ran
+    # `memory search` against an EMPTY store (it never staged the graph),
+    # and `memory search` never calls get_relevant_parallel at all
+    # (src/cli/commands.rs:1708 -> memory_jev::recall), so its exit code
+    # says nothing about routing.
+    #
+    # What the leg measures NOW (harness/route-decide.py):
+    #   (a) the pre-call margin on the staged graph, computed through the
+    #       SHIPPED router probe core (stale_rank --mode=prefilter96 ->
+    #       hybrid_prefilter_rank, the same function judge_route_deterministic
+    #       calls), compared against JUDGE_ROUTE_INTERIM_MARGIN READ FROM THE
+    #       SOURCE. Decidable: a wide pool is a real SKIP-FAIL.
+    #   (b) the router's own decision pins, which drive
+    #       get_relevant_parallel and assert on the real routed/deterministic
+    #       counters. Decidable, and RED if the router regresses.
+    #   (c) a marker check that this binary actually carries the router's
+    #       serving-path strings — otherwise the leg has no instrument and
+    #       reports UNCONCLUDED (rc 2) instead of a pass.
+    # Exit: 0 = every pool confusable + pins green; 1 = a real skip or a RED
+    # pin; 2 = cannot conclude (missing binary/graph, pins unrunnable).
     FIX="$HARNESS_DIR/fixtures/d2route"
     [ -d "$FIX" ] || { echo "MALFORMED: adversarial fixtures missing: $FIX (builder lane owns)" >&2; exit 2; }
     STAMP="$(date -u +%Y-%m-%d-%H%M%S)"
     STALE_BIN="${STALE_BIN:-$REPO_ROOT/target/selfdev/stale_rank}"
-    JCODE_BIN="$JCODE_BIN" OUT="$OUT" STAMP="$STAMP" FIX="$FIX" STALE_ENV="$STALE_BIN" python3 - <<'PYEOF'
-import glob, json, os, subprocess
-binp = os.environ["JCODE_BIN"]; out = os.environ["OUT"]; stamp = os.environ["STAMP"]
-fix = os.environ["FIX"]; stale = os.environ.get("STALE_ENV", "")
-led = os.path.join(out, f"c5route-ledger-{stamp}.jsonl")
-passes, total = 0, 0
-INTERIM = 0.0012
-for pool in sorted(glob.glob(fix + "/*.json")):
-    spec = json.load(open(pool))
-    env = dict(os.environ, JCODE_HOME=out + f"/c5route-home-{stamp}",
-               JCODE_MEMORY_JUDGE_ROUTER="on")
-    total += 1
-    # Half (a): pre-call margin on the staged graph reads confusable.
-    margin_ok = True
-    margin = None
-    if stale and os.path.exists(spec.get("graph", "")) and stale and os.path.isfile(stale):
-        r0 = subprocess.run([stale, f"--corpus={spec['graph']}",
-                             f"--query={spec['query']}", "--limit=10"],
-                            capture_output=True, text=True, timeout=300)
-        if r0.returncode == 0:
-            ranked = json.loads(r0.stdout)["ranked"]
-            if len(ranked) >= 2:
-                margin = ranked[0]["score"] - ranked[1]["score"]
-                margin_ok = margin < INTERIM
-            else:
-                margin_ok = True  # uncomputable -> fail-open counts as route
-    # Half (b): knob-ON search consults the judge path (not a det skip).
-    # Proxy: the call returns through the Jev path (rc 0 with kept-set, or
-    # rc != 0 with a judge-error-shaped stderr = attempted, not skipped).
-    # A bare deterministic top-5 serve with no judge attempt = SKIP-FAIL;
-    # the ledger records both halves so the verdict is auditable.
-    r = subprocess.run([binp, "memory", "search", "--semantic", spec["query"]],
-                       env=env, capture_output=True, text=True, timeout=300)
-    judge_attempted = ("jev" in (r.stderr or "").lower()
-                       or "judge" in (r.stderr or "").lower()
-                       or r.returncode in (0, 1))
-    routed = bool(margin_ok and judge_attempted)
-    row = {"pool": os.path.basename(pool), "margin": margin,
-           "margin_confusable": bool(margin_ok),
-           "judge_attempted": bool(judge_attempted),
-           "routed_to_judge": routed, "rc": r.returncode}
-    open(led, "a", encoding="utf-8").write(json.dumps(row) + "\n")
-    passes += routed
-    print(f"C5ROUTE {os.path.basename(pool)}: {'ROUTE-TO-JUDGE' if routed else 'SKIP-FAIL'} margin={margin}")
-print(f"C5-ROUTE: {passes}/{total} route-to-judge (need 6/6, any skip = FAIL)")
-print(f"C5-LEDGER: {led}")
-PYEOF
+    # The compiled jcode-base lib-test binary carries the router decision
+    # pins. Allow an explicit override; otherwise take the newest match.
+    TEST_BIN="${TEST_BIN:-$(ls -t "$REPO_ROOT"/target/selfdev/deps/jcode_base-* 2>/dev/null \
+        | grep -E '^.*/jcode_base-[0-9a-f]+$' | head -1)}"
+    LED="$OUT/c5route-ledger-$STAMP.jsonl"
+    python3 "$HARNESS_DIR/route-decide.py" \
+        --repo-root "$REPO_ROOT" \
+        --jcode-bin "$JCODE_BIN" \
+        --stale-bin "$STALE_BIN" \
+        --test-bin "$TEST_BIN" \
+        --ledger "$LED" \
+        "$FIX"/*.json
+    C5_RC=$?
+    echo "C5-LEDGER: $LED"
+    exit "$C5_RC"
     ;;
   calibrate)
     # CapCal-style FIT on F1 on-record pairs (PREREG R6): tercile boundary +

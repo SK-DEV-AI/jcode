@@ -63,46 +63,32 @@ LEDGER="$HARNESS_DIR/ledger/j1b-$TS.jsonl"
 mkdir -p "$HARNESS_DIR/ledger"
 
 # ---------- Step 0: pin-five gate (same pins as run.sh; veto, exit 3) ----------
+# Delegated to harness/pin-check.py — the SAME checker run.sh uses. This
+# script used to carry a second, independent copy of the literal-comparison
+# gate (ACTUAL_EMBEDDER/ACTUAL_JUDGE/ACTUAL_JVER/ACTUAL_SEED as literals in
+# this file), which is how a defect in one copy could stay hidden behind a
+# correct copy in the other. One checker, one behaviour.
+# NOTE: this arm already hashed an explicit five-file list (not a glob), which
+# is what pin-check.py pins as PINNED_FIXTURES; the resulting sha is identical.
 PIN_FILE="$HARNESS_DIR/pin-five.json"
-export HARNESS_PIN_FILE="$PIN_FILE"
-for key in embedder judge judge_version query_set_sha256 seed; do
-    if ! PIN_KEY="$key" python3 -c "import json,os,sys; json.load(open(os.environ['HARNESS_PIN_FILE']))[os.environ['PIN_KEY']]" 2>/dev/null; then
-        echo "PIN-MISMATCH $key: expected <present> got <missing>"
-        exit 3
-    fi
-done
-PIN_EMBEDDER="$(python3 -c "import json,os; print(json.load(open(os.environ['HARNESS_PIN_FILE']))['embedder'])")"
-PIN_JUDGE="$(python3 -c "import json,os; print(json.load(open(os.environ['HARNESS_PIN_FILE']))['judge'])")"
-PIN_JVER="$(python3 -c "import json,os; print(json.load(open(os.environ['HARNESS_PIN_FILE']))['judge_version'])")"
-PIN_SHA="$(python3 -c "import json,os; print(json.load(open(os.environ['HARNESS_PIN_FILE']))['query_set_sha256'])")"
-PIN_SEED="$(python3 -c "import json,os; print(json.load(open(os.environ['HARNESS_PIN_FILE']))['seed'])")"
-ACTUAL_EMBEDDER="minilm-l6-v2:LOCAL-384d"
-if [ -n "${OPENAI_API_KEY:-}" ] && [ "${JCODE_MEMORY_EMBEDDING_BACKEND:-}" = "openai" ]; then
-    ACTUAL_EMBEDDER="openai-remote:UNPINNED"
+set +e
+python3 "$HARNESS_DIR/pin-check.py" \
+    --pin "$PIN_FILE" \
+    --fixtures "$HARNESS_DIR/fixtures" \
+    --repo-root "$REPO_ROOT" \
+    --binary "$BENCH_BIN"
+PIN_RC=$?
+set -e
+if [ "$PIN_RC" -eq 2 ]; then
+    echo "PIN-MISMATCH unmeasurable: an artifact a pin describes is absent (see PIN-UNMEASURABLE above)"
+    exit 3
 fi
-ACTUAL_JUDGE="exact-match-plus-span-check"
-ACTUAL_JVER="v1"
-# Pinned set: the five gate fixtures the pin was computed over (2026-10-03
-# ledger). Sibling lanes add their own fixture files (l1-*, c5/); those must
-# not silently shift THIS arm's query basis, so the glob is explicit, not *.
-# Order is glob-alphabetical (compaction, decoys, multihop, recall,
-# temporal-ku) — the pin hashes the bytes in that order.
-ACTUAL_SHA="$(cat "$HARNESS_DIR"/fixtures/compaction.jsonl "$HARNESS_DIR"/fixtures/decoys.jsonl "$HARNESS_DIR"/fixtures/multihop.jsonl "$HARNESS_DIR"/fixtures/recall.jsonl "$HARNESS_DIR"/fixtures/temporal-ku.jsonl | sha256sum | cut -d' ' -f1)"
-ACTUAL_SEED="42"
-pin_fail=0
-check_pin() {
-    if [ "$2" != "$3" ]; then
-        echo "PIN-MISMATCH $1: expected <$2> got <$3>"
-        pin_fail=1
-    fi
-}
-check_pin embedder "$PIN_EMBEDDER" "$ACTUAL_EMBEDDER"
-check_pin judge "$PIN_JUDGE" "$ACTUAL_JUDGE"
-check_pin judge_version "$PIN_JVER" "$ACTUAL_JVER"
-check_pin query_set_sha256 "$PIN_SHA" "$ACTUAL_SHA"
-check_pin seed "$PIN_SEED" "$ACTUAL_SEED"
-if [ "$pin_fail" -ne 0 ]; then exit 3; fi
-echo "PIN: PASS"
+if [ "$PIN_RC" -ne 0 ]; then exit 3; fi
+PIN_EMBEDDER="$(python3 -c "import json; print(json.load(open('$PIN_FILE'))['embedder'])")"
+PIN_JUDGE="$(python3 -c "import json; print(json.load(open('$PIN_FILE'))['judge'])")"
+PIN_JVER="$(python3 -c "import json; print(json.load(open('$PIN_FILE'))['judge_version'])")"
+PIN_SHA="$(python3 -c "import json; print(json.load(open('$PIN_FILE'))['query_set_sha256'])")"
+PIN_SEED="$(python3 -c "import json; print(json.load(open('$PIN_FILE'))['seed'])")"
 
 # ---------- Isolated env (never touches real ~/.jcode) ----------
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/jcode-j1b.XXXXXX")"

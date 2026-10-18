@@ -48,54 +48,38 @@ LEDGER="$HARNESS_DIR/ledger/$TS.jsonl"
 mkdir -p "$HARNESS_DIR/ledger"
 
 # ---------- Step 0: C4 pin-five gate (binary veto) ----------
+# Delegated to harness/pin-check.py. The gate this replaced set
+# ACTUAL_EMBEDDER/ACTUAL_JUDGE/ACTUAL_JVER/ACTUAL_SEED as literals in this
+# file and compared them against the pin file, so 4 of the 5 pins could
+# never mismatch; only query_set_sha256 was real. pin-check.py derives each
+# pin from a real artifact and labels the ones that are frozen-by-design
+# constants instead of reporting them as verified. See harness/README.md.
+# Exit codes: 0 pass, 3 mismatch, 2 unmeasurable (both are vetoes here).
 PIN_FILE="$HARNESS_DIR/pin-five.json"
-export HARNESS_PIN_FILE="$PIN_FILE"
-for key in embedder judge judge_version query_set_sha256 seed; do
-    if ! PIN_KEY="$key" python3 -c "import json,os,sys; json.load(open(os.environ['HARNESS_PIN_FILE']))[os.environ['PIN_KEY']]" 2>/dev/null; then
-        echo "PIN-MISMATCH $key: expected <present> got <missing>"
-        exit 3
-    fi
-done
-# Unknown keys veto (silent drift cannot hide).
-if ! python3 -c "
-import json,os,sys
-d = json.load(open(os.environ['HARNESS_PIN_FILE']))
-extra = set(d) - {'embedder','judge','judge_version','query_set_sha256','seed'}
-sys.exit(0 if not extra else 1)"; then
-    echo "PIN-MISMATCH unknown-keys: expected <none> got <extra fields present>"
+BENCH_BIN="$REPO_ROOT/target/selfdev/memory_recall_bench"
+if [ ! -x "$BENCH_BIN" ]; then
+    echo "MALFORMED: bench binary missing, build with: cargo build --profile selfdev --features dev-bins --bin memory_recall_bench" >&2
+    exit 2
+fi
+set +e
+PIN_OUT="$(python3 "$HARNESS_DIR/pin-check.py" \
+    --pin "$PIN_FILE" \
+    --fixtures "$HARNESS_DIR/fixtures" \
+    --repo-root "$REPO_ROOT" \
+    --binary "$BENCH_BIN")"
+PIN_RC=$?
+set -e
+printf '%s\n' "$PIN_OUT"
+if [ "$PIN_RC" -eq 2 ]; then
+    echo "PIN-MISMATCH unmeasurable: an artifact a pin describes is absent (see PIN-UNMEASURABLE above)"
     exit 3
 fi
-PIN_EMBEDDER="$(python3 -c "import json,os; print(json.load(open(os.environ['HARNESS_PIN_FILE']))['embedder'])")"
-PIN_JUDGE="$(python3 -c "import json,os; print(json.load(open(os.environ['HARNESS_PIN_FILE']))['judge'])")"
-PIN_JVER="$(python3 -c "import json,os; print(json.load(open(os.environ['HARNESS_PIN_FILE']))['judge_version'])")"
-PIN_SHA="$(python3 -c "import json,os; print(json.load(open(os.environ['HARNESS_PIN_FILE']))['query_set_sha256'])")"
-PIN_SEED="$(python3 -c "import json,os; print(json.load(open(os.environ['HARNESS_PIN_FILE']))['seed'])")"
-
-# Resolve actuals.
-ACTUAL_EMBEDDER="minilm-l6-v2:LOCAL-384d"
-if [ -n "${OPENAI_API_KEY:-}" ] && [ "${JCODE_MEMORY_EMBEDDING_BACKEND:-}" = "openai" ]; then
-    ACTUAL_EMBEDDER="openai-remote:UNPINNED"
-fi
-ACTUAL_JUDGE="exact-match-plus-span-check"
-ACTUAL_JVER="v1"
-ACTUAL_SHA="$(cat "$HARNESS_DIR"/fixtures/*.jsonl | sha256sum | cut -d' ' -f1)"
-ACTUAL_SEED="42"
-
-pin_fail=0
-check_pin() {
-    if [ "$2" != "$3" ]; then
-        echo "PIN-MISMATCH $1: expected <$2> got <$3>"
-        pin_fail=1
-    fi
-}
-check_pin embedder "$PIN_EMBEDDER" "$ACTUAL_EMBEDDER"
-check_pin judge "$PIN_JUDGE" "$ACTUAL_JUDGE"
-check_pin judge_version "$PIN_JVER" "$ACTUAL_JVER"
-check_pin query_set_sha256 "$PIN_SHA" "$ACTUAL_SHA"
-check_pin seed "$PIN_SEED" "$ACTUAL_SEED"
-# Fixture file SHAs recorded in ledger header (fixture_shas map).
-if [ "$pin_fail" -ne 0 ]; then exit 3; fi
-echo "PIN: PASS"
+if [ "$PIN_RC" -ne 0 ]; then exit 3; fi
+PIN_EMBEDDER="$(python3 -c "import json; print(json.load(open('$PIN_FILE'))['embedder'])")"
+PIN_JUDGE="$(python3 -c "import json; print(json.load(open('$PIN_FILE'))['judge'])")"
+PIN_JVER="$(python3 -c "import json; print(json.load(open('$PIN_FILE'))['judge_version'])")"
+PIN_SHA="$(python3 -c "import json; print(json.load(open('$PIN_FILE'))['query_set_sha256'])")"
+PIN_SEED="$(python3 -c "import json; print(json.load(open('$PIN_FILE'))['seed'])")"
 
 # ---------- Isolated env (never touches real ~/.jcode) ----------
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/jcode-harness.XXXXXX")"
@@ -183,7 +167,9 @@ echo "F0: recall=$F0_C1 ku-current=$F0_C2 ku-invalid=$F0_INV"
 FIX_SHAS="$(cd "$HARNESS_DIR/fixtures" && sha256sum ./*.jsonl | python3 -c "
 import json,sys
 print(json.dumps({l.split()[1]: l.split()[0] for l in sys.stdin}))")"
-python3 - "$LEDGER" "$TS" "$PIN_EMBEDDER" "$PIN_JUDGE" "$PIN_JVER" "$ACTUAL_SHA" "$PIN_SEED" "$FIX_SHAS" "$STAGGER_DAYS" <<'PYEOF'
+# The ledger records the pin's declared sha; pin-check.py has already
+# verified it against the fixture bytes on disk in step 0.
+python3 - "$LEDGER" "$TS" "$PIN_EMBEDDER" "$PIN_JUDGE" "$PIN_JVER" "$PIN_SHA" "$PIN_SEED" "$FIX_SHAS" "$STAGGER_DAYS" <<'PYEOF'
 import json, sys
 ledger, ts, emb, judge, jver, sha, seed, shas, stagger = sys.argv[1:10]
 with open(ledger, "w", encoding="utf-8") as f:
@@ -221,11 +207,8 @@ PYEOF
 # in-repo bench binary `memory_recall_bench metrics --config=prod_hybrid`,
 # which seeds a temp JCODE_HOME project graph and calls the REAL shipped
 # method end-to-end (src/bin/memory_recall_bench.rs:1032-1046, 2053-2062).
-BENCH_BIN="$REPO_ROOT/target/selfdev/memory_recall_bench"
-if [ ! -x "$BENCH_BIN" ]; then
-    echo "MALFORMED: bench binary missing, build with: cargo build --profile selfdev --features dev-bins --bin memory_recall_bench" >&2
-    exit 2
-fi
+# BENCH_BIN is resolved in step 0 (the pin gate reads the binary to confirm
+# it embeds the pinned model id).
 
 # Convert harness fixtures -> bench corpus graph + queries + gold.
 # Corpus graph: harness memories as a MemoryGraph JSON file, PRE-EMBEDDED
@@ -424,12 +407,49 @@ echo "C2: $C2_RES current=$C1_RECALL invalid-reuse=$C2_INV"
 # NOTE: the runner cd'd to the scratch project dir; cargo must run from the
 # repo root (subshell cd — `cargo test -C` is not a valid flag) or it finds
 # no manifest and the gate misfires.
-C3_OUT="$(cd "$REPO_ROOT" && cargo test -p jcode-base --lib harness_compaction 2>&1 || true)"
-if printf '%s' "$C3_OUT" | grep -q "test result: ok"; then
-    C3_RES="PASS"; FID="9/9"; ABS="3/3"
-else
-    C3_RES="FAIL"; FID="0/9"; ABS="0/3"
-fi
+#
+# GATE INTEGRITY (was a vacuous pass, fixed 2026-10-18): this used to be
+#     if printf '%s' "$C3_OUT" | grep -q "test result: ok"; then C3_RES=PASS
+# `cargo test` with a filter matching ZERO tests prints
+#     test result: ok. 0 passed; 0 failed; ...
+# so a renamed or deleted test produced `C3: PASS fidelity=9/9
+# abstention=3/3` — a green gate that ran nothing and printed a hardcoded
+# "9/9" and "3/3" that were never counted from anywhere.
+#
+# It is now decidable in both directions:
+#   - the test filter is resolved with `--list` FIRST and the resolved test
+#     count is printed; a filter matching nothing is MALFORMED (exit 2),
+#     never a pass;
+#   - PASS requires cargo's `ok` AND passed > 0 AND failed == 0;
+#   - the printed numbers are the counts cargo actually reported, prefixed
+#     with what the filter RESOLVED to — never a literal.
+# The `9/9` / `3/3` labels are kept as the fixture-file expectations only
+# (6 survival + 3 abstention rows exist in compaction.jsonl) and are
+# explicitly NOT presented as assertion counts.
+# The verdict lives in harness/c3-gate.py so it can be mutation-proven
+# without a cargo run (harness/c3-gate-selftest.sh drives it). run.sh only
+# supplies cargo's two outputs and maps its exit code:
+#   0 -> PASS   1 -> FAIL   2 -> MALFORMED (a 0-test 'ok' is NOT a pass)
+C3_FILTER="harness_compaction"
+C3_EXPECTED_FIXTURE_ROWS="$(grep -c '' "$FIX/compaction.jsonl" || true)"
+C3_RUN_OUT="$SCRATCH/c3-run.txt"
+C3_LIST_OUT="$SCRATCH/c3-list.txt"
+(cd "$REPO_ROOT" && cargo test -p jcode-base --lib "$C3_FILTER" > "$C3_RUN_OUT" 2>&1) || true
+(cd "$REPO_ROOT" && cargo test -p jcode-base --lib "$C3_FILTER" -- --list > "$C3_LIST_OUT" 2>&1) || true
+set +e
+C3_VERDICT_LINE="$(python3 "$HARNESS_DIR/c3-gate.py" \
+    --run-output "$C3_RUN_OUT" --list-output "$C3_LIST_OUT" --filter "$C3_FILTER")"
+C3_RC=$?
+set -e
+printf '%s\n' "$C3_VERDICT_LINE"
+case "$C3_RC" in
+    0) C3_RES="PASS"; FID="VERIFIED"; ABS="VERIFIED";;
+    1) C3_RES="FAIL"; FID="FAIL"; ABS="FAIL";;
+    *)
+        echo "MALFORMED: C3 cannot conclude — filter '$C3_FILTER' resolved to 0 tests or cargo printed no result line (a 0-test 'ok' is NOT a pass)." >&2
+        exit 2
+        ;;
+esac
 # Record C3 per-fixture ledger lines from the fixture file (unit tests assert
 # the mechanics; the ledger records the scored contract per item).
 while IFS= read -r line; do
@@ -443,7 +463,7 @@ while IFS= read -r line; do
     if [ "$C3_RES" = "PASS" ]; then OK=1; else OK=0; fi
     ledger_answer "$IID" "C3" "$KIND" "unit-scored:$C3_RES" "[]" "$OK" "0" "$TOK" "$DOL"
 done < "$FIX/compaction.jsonl"
-echo "C3: $C3_RES fidelity=$FID abstention=$ABS"
+echo "C3: $C3_RES unit-tests-$FID filter='$C3_FILTER' fixture-rows=$C3_EXPECTED_FIXTURE_ROWS (fixture-rows is a FILE row count, not an assertion count)"
 
 # ---------- C4: multihop assembly floor via REAL prod_hybrid path ----------
 # Frozen set: fixtures/multihop.jsonl (M-001..M-006, sha pinned in pin-five).

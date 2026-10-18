@@ -35,39 +35,32 @@ LEDGER="$HARNESS_DIR/ledger/l3-$TS.jsonl"
 mkdir -p "$HARNESS_DIR/ledger"
 
 # ---------- Step 0: L3 pin check (veto, exit 3, no ledger on mismatch) ----------
+# Delegated to harness/scorer-pin-check.py. The gate this replaced built its
+# ACTUAL_* values as literals in this script (ACTUAL_SCORER / ACTUAL_SEED /
+# ACTUAL_KINDS), so three of the four pins could never mismatch. The checker
+# derives the scorer's version from the scorer's own output and the fixture
+# sha from the fixture bytes; `seed` and `kinds_floor` are FROZEN labels
+# (nothing declares a seed; the kinds floor is an audit-side bar, and the
+# gate below separately REFUSES when the measured kinds drop below 4).
 PIN_FILE="$HARNESS_DIR/l3-headers-pin.json"
-export HARNESS_PIN_FILE="$PIN_FILE"
-pin_fail=0
-for key in scorer fixture_set_sha256 seed kinds_floor; do
-    if ! PIN_KEY="$key" python3 -c "import json,os,sys; json.load(open(os.environ['HARNESS_PIN_FILE']))[os.environ['PIN_KEY']]" 2>/dev/null; then
-        echo "PIN-MISMATCH $key: expected <present> got <missing>"
-        pin_fail=1
-    fi
-done
-if [ "$pin_fail" -ne 0 ]; then exit 3; fi
-PIN_SCORER="$(python3 -c "import json,os; print(json.load(open(os.environ['HARNESS_PIN_FILE']))['scorer'])")"
-PIN_SHA="$(python3 -c "import json,os; print(json.load(open(os.environ['HARNESS_PIN_FILE']))['fixture_set_sha256'])")"
-PIN_SEED="$(python3 -c "import json,os; print(json.load(open(os.environ['HARNESS_PIN_FILE']))['seed'])")"
-PIN_KINDS="$(python3 -c "import json,os; print(json.load(open(os.environ['HARNESS_PIN_FILE']))['kinds_floor'])")"
-
-ACTUAL_SCORER="l3-headers-score.py:deterministic-v1"
-ACTUAL_SHA="$(cat "$FIX"/l3-sessions.jsonl "$FIX"/l3-writer.jsonl "$FIX"/l3-gold.jsonl | sha256sum | cut -d' ' -f1)"
-ACTUAL_SEED="42"
-ACTUAL_KINDS="4"
-
-pin_fail=0
-check_pin() {
-    if [ "$2" != "$3" ]; then
-        echo "PIN-MISMATCH $1: expected <$2> got <$3>"
-        pin_fail=1
-    fi
-}
-check_pin scorer "$PIN_SCORER" "$ACTUAL_SCORER"
-check_pin fixture_set_sha256 "$PIN_SHA" "$ACTUAL_SHA"
-check_pin seed "$PIN_SEED" "$ACTUAL_SEED"
-check_pin kinds_floor "$PIN_KINDS" "$ACTUAL_KINDS"
-if [ "$pin_fail" -ne 0 ]; then exit 3; fi
-echo "PIN: PASS"
+set +e
+python3 "$HARNESS_DIR/scorer-pin-check.py" \
+    --pin "$PIN_FILE" \
+    --scorer "$HARNESS_DIR/l3-headers-score.py" \
+    --fixtures "$FIX/l3-sessions.jsonl" "$FIX/l3-writer.jsonl" "$FIX/l3-gold.jsonl"
+PIN_RC=$?
+set -e
+if [ "$PIN_RC" -ne 0 ]; then
+    echo "PIN-MISMATCH: the L3 pin does not describe the scorer/fixtures this gate runs (rc=$PIN_RC)"
+    exit 3
+fi
+PIN_SCORER="$(python3 -c "import json; print(json.load(open('$PIN_FILE'))['scorer'])")"
+PIN_SHA="$(python3 -c "import json; print(json.load(open('$PIN_FILE'))['fixture_set_sha256'])")"
+PIN_SEED="$(python3 -c "import json; print(json.load(open('$PIN_FILE'))['seed'])")"
+PIN_KINDS="$(python3 -c "import json; print(json.load(open('$PIN_FILE'))['kinds_floor'])")"
+# kinds_floor is a label, so the checker reports it FROZEN. The REAL check is
+# below at the POWER stage, which REFUSEs on the measured kinds_covered count
+# — that one is decided by data, not by a literal.
 
 WORK_FIX="$FIX"
 if [ "$SELF_TEST_REFUSE" -eq 1 ]; then

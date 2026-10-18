@@ -34,48 +34,30 @@ LEDGER="$HARNESS_DIR/ledger/l1-$TS.jsonl"
 mkdir -p "$HARNESS_DIR/ledger"
 
 # ---------- Step 0: L1 pin check (veto, exit 3, no ledger on mismatch) ----------
+# Delegated to harness/scorer-pin-check.py. The gate this replaced built its
+# ACTUAL_* values as literals in this script and compared them to the pin
+# file (ACTUAL_SCORER / ACTUAL_DUP / ACTUAL_SUP), so three of the five pins
+# could never mismatch. The checker reads DUP_BAR and SUPPORT_MIN_ANCHORS
+# back out of d1-l1-score.py — the values the scorer actually applies — and
+# labels `seed` a FROZEN label because nothing declares one.
 PIN_FILE="$HARNESS_DIR/d1-l1-pin.json"
-for key in scorer fixture_set_sha256 seed dup_bar support_min_anchors; do
-    if ! PIN_KEY="$key" python3 -c "import json,os,sys; json.load(open(os.environ['HARNESS_PIN_FILE']))[os.environ['PIN_KEY']]" 2>/dev/null; then
-        # (env name mirrors run.sh's HARNESS_PIN_FILE convention)
-        true
-    fi
-done
-export HARNESS_PIN_FILE="$PIN_FILE"
-pin_fail=0
-for key in scorer fixture_set_sha256 seed dup_bar support_min_anchors; do
-    if ! PIN_KEY="$key" python3 -c "import json,os,sys; json.load(open(os.environ['HARNESS_PIN_FILE']))[os.environ['PIN_KEY']]" 2>/dev/null; then
-        echo "PIN-MISMATCH $key: expected <present> got <missing>"
-        pin_fail=1
-    fi
-done
-if [ "$pin_fail" -ne 0 ]; then exit 3; fi
-PIN_SCORER="$(python3 -c "import json,os; print(json.load(open(os.environ['HARNESS_PIN_FILE']))['scorer'])")"
-PIN_SHA="$(python3 -c "import json,os; print(json.load(open(os.environ['HARNESS_PIN_FILE']))['fixture_set_sha256'])")"
-PIN_SEED="$(python3 -c "import json,os; print(json.load(open(os.environ['HARNESS_PIN_FILE']))['seed'])")"
-PIN_DUP="$(python3 -c "import json,os; print(json.load(open(os.environ['HARNESS_PIN_FILE']))['dup_bar'])")"
-PIN_SUP="$(python3 -c "import json,os; print(json.load(open(os.environ['HARNESS_PIN_FILE']))['support_min_anchors'])")"
-
-ACTUAL_SCORER="d1-l1-score.py:deterministic-v4"
-ACTUAL_SHA="$(cat "$FIX"/l1-sessions.jsonl "$FIX"/l1-historian.jsonl "$FIX"/l1-gold.jsonl | sha256sum | cut -d' ' -f1)"
-ACTUAL_SEED="42"
-ACTUAL_DUP="0.5"
-ACTUAL_SUP="2"
-
-pin_fail=0
-check_pin() {
-    if [ "$2" != "$3" ]; then
-        echo "PIN-MISMATCH $1: expected <$2> got <$3>"
-        pin_fail=1
-    fi
-}
-check_pin scorer "$PIN_SCORER" "$ACTUAL_SCORER"
-check_pin fixture_set_sha256 "$PIN_SHA" "$ACTUAL_SHA"
-check_pin seed "$PIN_SEED" "$ACTUAL_SEED"
-check_pin dup_bar "$PIN_DUP" "$ACTUAL_DUP"
-check_pin support_min_anchors "$PIN_SUP" "$ACTUAL_SUP"
-if [ "$pin_fail" -ne 0 ]; then exit 3; fi
-echo "PIN: PASS"
+set +e
+python3 "$HARNESS_DIR/scorer-pin-check.py" \
+    --pin "$PIN_FILE" \
+    --scorer "$HARNESS_DIR/d1-l1-score.py" \
+    --constants dup_bar=DUP_BAR,support_min_anchors=SUPPORT_MIN_ANCHORS \
+    --fixtures "$FIX/l1-sessions.jsonl" "$FIX/l1-historian.jsonl" "$FIX/l1-gold.jsonl"
+PIN_RC=$?
+set -e
+if [ "$PIN_RC" -ne 0 ]; then
+    echo "PIN-MISMATCH: the L1 pin does not describe the scorer/fixtures this gate runs (rc=$PIN_RC)"
+    exit 3
+fi
+PIN_SCORER="$(python3 -c "import json; print(json.load(open('$PIN_FILE'))['scorer'])")"
+PIN_SHA="$(python3 -c "import json; print(json.load(open('$PIN_FILE'))['fixture_set_sha256'])")"
+PIN_SEED="$(python3 -c "import json; print(json.load(open('$PIN_FILE'))['seed'])")"
+PIN_DUP="$(python3 -c "import json; print(json.load(open('$PIN_FILE'))['dup_bar'])")"
+PIN_SUP="$(python3 -c "import json; print(json.load(open('$PIN_FILE'))['support_min_anchors'])")"
 
 WORK_FIX="$FIX"
 if [ "$SELF_TEST_REFUSE" -eq 1 ]; then
@@ -131,6 +113,12 @@ SWING="$(get swing_max)"
 SWING_ID="$(get swing_id)"
 MISS_OK="$(get miss_ok)"
 LEGS_COV="$(getraw legs_covered)"
+# The legs-coverage gate below compares against this var. If the scorer stops
+# emitting `legs_covered`, LEGS_COV is empty and the gate must REFUSE — an
+# absent field is not "four legs covered". This assignment makes the failure
+# mode explicit instead of relying on a `[ -n ... ]` test that silently
+# treated absent as pass.
+LEG="${LEGS_COV:-missing}"
 
 # ---------- Step 1: POWER floor (checked BEFORE bars; PREREG P3) ----------
 if [ "$SELF_TEST_REFUSE" -eq 1 ]; then
@@ -149,8 +137,8 @@ if [ "$JUDGED" -lt 30 ]; then
     rm -f "$SUMMARY_TMP"
     exit 1
 fi
-if [ -n "$LEGS_COV" ] && [ "$LEGS_COV" != "4" ]; then
-    echo "POWER: REFUSE judged=$JUDGED legs_covered=$LEGS_COV (need all four legs)"
+if [ "$LEG" != "4" ]; then
+    echo "POWER: REFUSE judged=$JUDGED legs_covered=$LEG (need all four legs)"
     rm -f "$SUMMARY_TMP"
     exit 1
 fi

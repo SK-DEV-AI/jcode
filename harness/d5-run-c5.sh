@@ -303,8 +303,7 @@ PYEOF
     case " $HITS " in
         *" $RID "*) OLD_RES=1;; *) OLD_RES=0;;
     esac
-    FB_HIT=0
-    for f in $FB; do :; done
+    FB_SEEN=0
     if printf '%s' "$FULL" | grep -qF "$EXP_NORM"; then EXP_SEEN=1; else EXP_SEEN=0; fi
     if printf '%s' "$FULL" | grep -qF "$FB"; then FB_SEEN=1; else FB_SEEN=0; fi
     if [ "$NEW_SERVED" -eq 1 ] && [ "$OLD_RES" -eq 0 ] && [ "$FB_SEEN" -eq 0 ]; then
@@ -413,11 +412,11 @@ if [ "$L4_PASS" -eq "$L4_N" ]; then
 else
     L4_RES="EXPECTED-FAIL"; L4_WHY="project-A search leaked project-B rows (verified); unblock: investigate scope gate"
 fi
-echo "C5-X: $L4_RES projA_isolated=$L4_PASS/$L4_N (n=$L4_N, swing 1/$L4_N per gold-out)"
+
 # ---- Leg 4b: global-staged scope gate (two-scope recall, coordinator follow-up
 # 2026-10-11). A distilled row staged with global opt-in must MISS default
 # project search from another project and HIT with explicit --scope all. ----
-L4B_PASS=0; L4B_N=0
+L4B_PASS=0; L4B_N=0; L4B_WHY=""
 while IFS= read -r line; do
     [ -z "$line" ] && continue
     IID="$(printf '%s' "$line" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")"
@@ -455,7 +454,17 @@ else
     L4B_RES="FAIL"
 fi
 echo "C5-XB: $L4B_RES global_gated=$L4B_PASS/$L4B_N (n=$L4B_N)"
-if [ "$L4B_RES" != "PASS" ]; then L4_RES="FAIL"; L4_WHY="global-staged scope gate open"; fi
+if [ "$L4B_RES" != "PASS" ]; then
+    # GATE INTEGRITY (fixed 2026-10-18): this used to set L4_RES="FAIL" and
+    # L4_WHY without touching RUN_FAIL. Every other FAIL branch in this file
+    # sets RUN_FAIL=1, and the final verdict reads ONLY RUN_FAIL, so a
+    # cross-project scope-gate failure printed `C5-X: FAIL` and the script
+    # still exited 0 — a failure converted into a pass by an exit-status gap.
+    L4_RES="FAIL"; L4_WHY="global-staged scope gate open"
+    RUN_FAIL=1
+    L4B_WHY="global-staged row reachable from a default project search"
+fi
+echo "C5-X: $L4_RES projA_isolated=$L4_PASS/$L4_N (n=$L4_N, swing 1/$L4_N per gold-out)${L4_WHY:+ why=$L4_WHY}"
 
 # ================= Leg 5: membership probe =================
 L5_PASS=0; L5_N=0
