@@ -423,7 +423,8 @@ pub fn build_compaction_conversation_text(
                 ContentBlock::ToolReference { .. } => {}
                 ContentBlock::Image { .. } => conversation_text.push_str("[Image]\n"),
                 ContentBlock::OpenAICompaction { .. } => {
-                    conversation_text.push_str("[OpenAI native compaction]\n")
+                    conversation_text.push_str(COMPACTION_OPENAI_COMPACTION_MARKER);
+                    conversation_text.push('\n');
                 }
             }
         }
@@ -534,6 +535,9 @@ const COMPACTION_SPAN_DIVIDER: &str = "---";
 /// corpus, **zero** bare source lines begin with it — but the renderer escapes
 /// any that do, so it cannot be forged.
 const COMPACTION_TRUNCATION_NOTICE_PREFIX: &str = "... [the ";
+
+/// The marker the renderer writes for an OpenAI native compaction block.
+const COMPACTION_OPENAI_COMPACTION_MARKER: &str = "[OpenAI native compaction]";
 
 /// Reasoning blocks that carry no information, only a provider placeholder.
 ///
@@ -705,7 +709,7 @@ fn push_reasoning_excerpt(out: &mut String, text: &str) {
 ///   other thematic breaks);
 /// - a role header (`**User:**`, `**Assistant:**`);
 /// - a block marker (`[Result: `, `[Tool: `, `[Image]`,
-///   `[Model reasoning]`);
+///   `[Model reasoning]`, `[OpenAI native compaction]`);
 /// - the truncation notice (`... [the `);
 /// - the quoted label itself, so the label cannot be forged either.
 ///
@@ -734,6 +738,7 @@ fn is_span_element_line(line: &str) -> bool {
         || trimmed.starts_with("[Tool: ")
         || trimmed.starts_with("[Image]")
         || trimmed.starts_with(COMPACTION_REASONING_MARKER)
+        || trimmed.starts_with(COMPACTION_OPENAI_COMPACTION_MARKER)
         || trimmed.starts_with(COMPACTION_TRUNCATION_NOTICE_PREFIX)
         || trimmed.starts_with(COMPACTION_QUOTED_LABEL)
 }
