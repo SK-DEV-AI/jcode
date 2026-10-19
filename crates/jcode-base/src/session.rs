@@ -1241,31 +1241,134 @@ request in this new forked session, using the inherited conversation only as con
     /// checkpointed, makes the next clean quit load as Crashed on stale
     /// bytes. So: journal bytes count as work-in-flight only when the
     /// journal is NEWER than the snapshot (mtime comparison, std only).
-    /// A missing/unreadable journal, or a journal older than the snapshot
-    /// it was already folded into, counts as no evidence (fail toward
-    /// Closed: a crash label needs positive evidence, not absence of data).
-    fn journal_has_unsaved_entries(session_id: &str) -> bool {
-        let journal_path = match session_journal_path(session_id) {
-            Ok(path) => path,
-            Err(_) => return false,
+    /// Does the journal carry a MESSAGE that the snapshot does not already have?
+///
+/// Returns `None` when the answer cannot be determined (unreadable files,
+/// malformed lines) so the caller can fall back to its fail-noisy default.
+///
+/// A META-ONLY journal entry (title/status/compaction churn, no
+/// `append_messages`) is NOT message work — it is covered by the metadata
+/// journal path, and treating it as work-in-flight is what made every
+/// prewarmed or searched session look crashed.
+pub(crate) fn journal_carries_messages_absent_from_snapshot(
+    journal_path: &Path,
+    snapshot_path: &Path,
+) -> Option<bool> {
+    let snapshot_body = std::fs::read_to_string(snapshot_path).ok()?;
+    let snapshot: serde_json::Value = serde_json::from_str(&snapshot_body).ok()?;
+    let mut snapshot_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(messages) = snapshot.get("messages").and_then(|m| m.as_array()) {
+        for message in messages {
+            if let Some(id) = message.get("id").and_then(|id| id.as_str()) {
+                snapshot_ids.insert(id.to_string());
+            }
+        }
+    }
+
+    let journal_body = std::fs::read_to_string(journal_path).ok()?;
+    for line in journal_body.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+            // Not JSON at all: we cannot prove it is inert, so fail noisy.
+            return Some(true);
         };
-        let journal_meta = match std::fs::metadata(&journal_path) {
-            Ok(meta) if meta.len() > 0 => meta,
-            _ => return false,
+        if entry.get("meta").is_none() {
+            // A JSON object with NO `meta` key is not a journal entry — a real
+            // `SessionJournalEntry` always serialises `meta` (it is not an
+            // `Option`). So this is opaque bytes we cannot interpret. Fail
+            // NOISY: a crash label needs positive evidence, and opaque bytes
+            // are not evidence of a clean quit.
+            return Some(true);
+        }
+        let Some(append_messages) = entry.get("append_messages").and_then(|m| m.as_array())
+        else {
+            // A REAL entry with no `append_messages`: metadata-only churn
+            // (title/status/compaction), which the metadata journal path
+            // covers. It is NOT message work — this is the case an `Inspect`
+            // load leaves behind, and treating it as work-in-flight is what
+            // made every prewarmed or searched session look crashed.
+            continue;
         };
-        let snapshot_path = match session_path(session_id) {
-            Ok(path) => path,
-            Err(_) => return true,
+        for message in append_messages {
+            let Some(id) = message.get("id").and_then(|id| id.as_str()) else {
+                // A message with no id cannot be matched against the snapshot.
+                // Treat the journal as carrying work we cannot prove is
+                // already durable — fail noisy, so a real crash is not closed.
+                return Some(true);
+            };
+            if !snapshot_ids.contains(id) {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
+/// A missing/unreadable journal, or a journal older than the snapshot
+/// it was already folded into, counts as no evidence (fail toward
+/// Closed: a crash label needs positive evidence, not absence of data).
+///
+/// Does the journal hold work that is NOT already in the snapshot?
+///
+/// The original implementation compared MTIMES: `journal_mtime >
+/// snapshot_mtime`. That was a proxy for "the journal is newer, so it holds
+/// something the snapshot does not".
+///
+/// **That proxy broke when `LoadPurpose::Inspect` landed (`ec0ddf52b`).**
+/// `Inspect` never truncates the journal, so a read-only load (prewarm, a
+/// search, the session picker) leaves a journal on disk that is NEWER than
+/// the snapshot — and the mtime test then says "unsaved work". The
+/// consequence is not cosmetic: `detect_crash` stamps the session
+/// `Crashed`, and `detect_crashed_sessions` (`crash.rs:262-263`) SAVES that
+/// status. So every session that a prewarm or a search touched looked
+/// crashed to the user, and the wrong status was persisted across the whole
+/// store (`exec/session-file-audit/REPORT.md` §6 item #4).
+///
+/// The fix: compare CONTENT, not timestamps. A journal entry is "unsaved
+/// work" only if it carries a message the snapshot does not already have.
+/// A metadata-only journal entry (title/status/compaction churn) is not
+/// message work and is covered by the metadata journal path.
+///
+/// If the journal cannot be read, fall back to the old fail-noisy answer
+/// (`true`) so a clockless or unreadable filesystem never silently closes a
+/// real crash.
+fn journal_has_unsaved_entries(session_id: &str) -> bool {
+        let Ok(journal_path) = session_journal_path(session_id) else {
+            return false;
         };
-        let snapshot_meta = match std::fs::metadata(&snapshot_path) {
-            Ok(meta) => meta,
-            Err(_) => return true,
+        let Ok(journal_meta) = std::fs::metadata(&journal_path) else {
+            return false;
         };
+        if journal_meta.len() == 0 {
+            return false;
+        }
+        let Ok(snapshot_path) = session_path(session_id) else {
+            return true;
+        };
+        let Ok(snapshot_meta) = std::fs::metadata(&snapshot_path) else {
+            return true;
+        };
+
+        // Fast path: a journal older than the snapshot cannot hold newer work.
+        // The mtime test is still valid in THIS direction, and it is the
+        // cheap case.
         match (journal_meta.modified(), snapshot_meta.modified()) {
-            (Ok(journal_mtime), Ok(snapshot_mtime)) => journal_mtime > snapshot_mtime,
-            // Unreadable mtimes: keep the old fail-noisy behavior so a
-            // clockless filesystem never silently closes a real crash.
-            _ => true,
+            (Ok(journal_mtime), Ok(snapshot_mtime)) if journal_mtime <= snapshot_mtime => {
+                return false;
+            }
+            _ => {}
+        }
+
+        // The journal is newer (or the mtimes are unreadable). Fall back to
+        // CONTENT: does it carry a message id the snapshot does not have?
+        match Session::journal_carries_messages_absent_from_snapshot(&journal_path, &snapshot_path) {
+            Some(carries_new_messages) => carries_new_messages,
+            // Unreadable: keep the old fail-noisy behavior so a clockless
+            // filesystem never silently closes a real crash.
+            None => true,
         }
     }
 
@@ -1628,6 +1731,7 @@ request in this new forked session, using the inherited conversation only as con
 
     pub fn replace_messages(&mut self, messages: Vec<StoredMessage>) {
         self.messages = messages;
+        self.rebase_compaction_after_message_change();
         self.mark_memory_profile_dirty();
         self.mark_messages_full_dirty();
     }
@@ -1635,9 +1739,57 @@ request in this new forked session, using the inherited conversation only as con
     pub fn truncate_messages(&mut self, len: usize) {
         if len < self.messages.len() {
             self.messages.truncate(len);
+            self.rebase_compaction_after_message_change();
             self.mark_memory_profile_dirty();
             self.mark_messages_full_dirty();
         }
+    }
+
+    /// Re-base the compaction state after the message vector changed shape.
+    ///
+    /// CRITICAL (2026-10-19, `exec/session-file-audit/REPORT.md` §3 + closure
+    /// checklist #1): a truncation or replacement shrank `self.messages`
+    /// WITHOUT re-basing `compaction.compacted_count` — the cumulative count of
+    /// leading messages hidden from the provider. Two things then go wrong:
+    ///
+    /// 1. `compacted_count` can exceed the new length. `active_messages`
+    ///    (`compaction.rs:780`) clamps the slice to the message list, so the
+    ///    ACTIVE slice becomes EMPTY and the model receives only the summary.
+    ///    The transcript on disk is byte-intact, so nothing looks broken — the
+    ///    model has simply lost the thread, permanently, because a
+    ///    summary-only session can never compact again.
+    /// 2. The summary itself describes messages that no longer exist, so even a
+    ///    re-based count would send a summary about deleted content.
+    ///
+    /// So: clamp `compacted_count` to the new length, and if the new length is
+    /// BELOW `compacted_count` the summary no longer describes anything real —
+    /// drop the compaction state entirely rather than keep a summary that
+    /// summarises deleted messages.
+    ///
+    /// This covers all five production sites at once (`conversation_reset.rs:77`
+    /// and `:96`, `tui/app/commands.rs:2089` and `:2008`,
+    /// `crash_resume.rs:226`).
+    fn rebase_compaction_after_message_change(&mut self) {
+        let Some(compaction) = self.compaction.as_mut() else {
+            return;
+        };
+        let new_len = self.messages.len();
+        if new_len < compaction.compacted_count {
+            // The summary covered messages that are no longer present. Keeping
+            // it would send the model a summary of deleted content and leave
+            // the active slice empty, so drop the whole compaction state.
+            crate::logging::warn(&format!(
+                "dropping compaction state for session {}: the transcript shrank to {new_len} \
+messages while the summary covered {} — the summary described messages that no longer exist",
+                self.id, compaction.compacted_count
+            ));
+            self.compaction = None;
+            return;
+        }
+        // `compacted_count` is already <= new_len here, but clamp the advisory
+        // fields too so they cannot describe a longer span than exists.
+        compaction.covers_up_to_turn = compaction.covers_up_to_turn.min(new_len);
+        compaction.original_turn_count = compaction.original_turn_count.min(new_len);
     }
 
     /// Drop oversized inline images from the stored transcript, oldest-first,

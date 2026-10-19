@@ -1500,6 +1500,289 @@ without saving."
         Ok(())
     }
 
+    /// REGRESSION (2026-10-19, CRITICAL): a truncation that shrinks the
+    /// transcript must not leave the compaction state describing messages that
+    /// no longer exist.
+    ///
+    /// `compacted_count` is the cumulative number of leading messages hidden
+    /// from the provider. Before this fix, `truncate_messages` and
+    /// `replace_messages` shrank `self.messages` WITHOUT re-basing it. So after
+    /// a `/rewind` below the compacted boundary, `active_messages`
+    /// (`compaction.rs:780`) clamped the active slice to EMPTY and the model
+    /// received ONLY the summary — permanently, because a summary-only session
+    /// can never compact again. The transcript on disk stayed byte-intact, so
+    /// nothing looked broken: the model had simply lost the thread
+    /// (`exec/session-file-audit/REPORT.md` §3, closure checklist #1).
+    ///
+    /// This test FAILS without the re-base.
+    #[test]
+    fn truncating_below_the_compacted_boundary_drops_the_stale_summary() {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        crate::env::set_var("JCODE_HOME", temp.path());
+
+        let mut session = Session::create_with_id(
+            "session_compaction_rebase".to_string(),
+            None,
+            Some("compaction rebase".to_string()),
+        );
+        for i in 0..10 {
+            session.append_stored_message(crate::session::StoredMessage {
+                id: format!("m{i}"),
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: format!("hello {i}"),
+                    cache_control: None,
+                }],
+                display_role: None,
+                timestamp: Some(Utc::now()),
+                tool_duration_ms: None,
+                token_usage: None,
+            });
+        }
+        // A summary covering the first 8 messages, as a compaction would.
+        session.compaction = Some(crate::session::StoredCompactionState {
+            summary_text: "the first eight messages".to_string(),
+            openai_encrypted_content: None,
+            covers_up_to_turn: 8,
+            original_turn_count: 8,
+            compacted_count: 8,
+            trigger: None,
+            summarizer: None,
+            mode: None,
+        });
+        assert_eq!(session.messages.len(), 10);
+
+        // `/rewind` to 3 messages — BELOW the compacted boundary.
+        session.truncate_messages(3);
+
+        assert!(
+            session.compaction.is_none(),
+            "REGRESSION: the compaction state survived a truncation below the compacted \
+boundary. Its `compacted_count` (8) now exceeds the message count (3), so the active \
+slice is empty and the model receives ONLY a summary of messages that no longer exist."
+        );
+        assert_eq!(session.messages.len(), 3, "the transcript itself is intact");
+
+        crate::env::remove_var("JCODE_HOME");
+    }
+
+    /// A truncation that stays ABOVE the compacted boundary must KEEP the
+    /// summary — the re-base is not a blanket "drop compaction".
+    #[test]
+    fn truncating_above_the_compacted_boundary_keeps_the_summary() {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        crate::env::set_var("JCODE_HOME", temp.path());
+
+        let mut session = Session::create_with_id(
+            "session_compaction_keep".to_string(),
+            None,
+            Some("compaction keep".to_string()),
+        );
+        for i in 0..10 {
+            session.append_stored_message(crate::session::StoredMessage {
+                id: format!("m{i}"),
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: format!("hello {i}"),
+                    cache_control: None,
+                }],
+                display_role: None,
+                timestamp: Some(Utc::now()),
+                tool_duration_ms: None,
+                token_usage: None,
+            });
+        }
+        session.compaction = Some(crate::session::StoredCompactionState {
+            summary_text: "the first three messages".to_string(),
+            openai_encrypted_content: None,
+            covers_up_to_turn: 3,
+            original_turn_count: 3,
+            compacted_count: 3,
+            trigger: None,
+            summarizer: None,
+            mode: None,
+        });
+
+        // Truncate to 7 — still above the compacted boundary of 3.
+        session.truncate_messages(7);
+
+        let compaction = session
+            .compaction
+            .as_ref()
+            .expect("the summary must survive a truncation above the boundary");
+        assert_eq!(
+            compaction.compacted_count, 3,
+            "compacted_count must be unchanged when the boundary is respected"
+        );
+        assert_eq!(session.messages.len(), 7);
+
+        crate::env::remove_var("JCODE_HOME");
+    }
+
+    /// REGRESSION (2026-10-19, CRITICAL): a session that a READ-ONLY load
+    /// touched must not be classified as crashed.
+    ///
+    /// `journal_has_unsaved_entries` used to be a pure MTIME comparison
+    /// (`journal_mtime > snapshot_mtime`). `LoadPurpose::Inspect` never
+    /// truncates the journal, so a prewarm or a search leaves a journal on disk
+    /// that is newer than the snapshot — and the mtime test then reports
+    /// "unsaved work". `detect_crash` stamps the session `Crashed`, and
+    /// `detect_crashed_sessions` SAVES that status, so the wrong label was
+    /// persisted across the whole store and the user saw a crash banner for
+    /// sessions that had quit cleanly.
+    ///
+    /// The discriminator is now CONTENT-based: a journal only counts as
+    /// work-in-flight if it carries a MESSAGE the snapshot does not have.
+    ///
+    /// This test FAILS with the mtime-only implementation.
+    #[test]
+    fn an_inspected_session_is_not_misclassified_as_crashed() -> anyhow::Result<()> {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir()?;
+        crate::env::set_var("JCODE_HOME", temp.path());
+        std::fs::create_dir_all(temp.path().join("sessions"))?;
+
+        let session_id = "session_inspect_not_crash";
+        let mut session = Session::create_with_id(
+            session_id.to_string(),
+            None,
+            Some("inspect not crash".to_string()),
+        );
+        session.status = SessionStatus::Active;
+        session.add_message(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "hello".to_string(),
+                cache_control: None,
+            }],
+        );
+        session.save().expect("initial snapshot");
+
+        // A read-only load leaves the journal in place. Write a META-ONLY
+        // entry (the shape a title/status change produces) — the kind an
+        // `Inspect` load replays and then leaves behind.
+        let jpath = crate::session::session_journal_path(session_id).expect("journal path");
+        let entry = serde_json::json!({
+            "meta": {
+                "parent_id": null,
+                "title": "inspect not crash",
+                "updated_at": "2099-01-01T00:00:00Z",
+                "compaction": null,
+                "provider_session_id": null,
+                "provider_key": null,
+                "model": null,
+                "subagent_model": null,
+                "improve_mode": null,
+                "autoreview_enabled": null,
+                "autojudge_enabled": null,
+                "is_canary": false,
+                "testing_build": null,
+                "working_dir": null,
+                "short_name": null,
+                "status": "Active",
+                "last_pid": null,
+                "last_active_at": null,
+                "is_debug": false,
+                "saved": false,
+                "save_label": null
+            }
+        });
+        std::fs::write(&jpath, format!("{entry}\n")).expect("write journal entry");
+        // The journal is NEWER than the snapshot — the mtime test would say
+        // "unsaved work".
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // A read-only load: it replays the journal and does NOT truncate it.
+        let loaded = Session::load(session_id).expect("inspect load");
+        assert!(
+            jpath.exists() && std::fs::metadata(&jpath).expect("journal present").len() > 0,
+            "precondition: the Inspect load left the journal in place"
+        );
+
+        // The journal holds no message the snapshot lacks, so it is NOT
+        // work-in-flight and the session must not be labelled crashed.
+        assert!(
+            !Session::journal_has_unsaved_entries_for_test(session_id),
+            "REGRESSION: a journal carrying only metadata was treated as unsaved work. \
+With `Inspect` never truncating, every prewarmed or searched session looked \
+crashed, and `detect_crashed_sessions` persisted that wrong status."
+        );
+        assert_eq!(loaded.status, SessionStatus::Active);
+
+        crate::env::remove_var("JCODE_HOME");
+        Ok(())
+    }
+
+    /// A journal that DOES carry a message the snapshot lacks IS work-in-flight
+    /// — the content-based discriminator must not lose the real crash signal.
+    #[test]
+    fn a_journal_with_a_new_message_is_still_work_in_flight() -> anyhow::Result<()> {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir()?;
+        crate::env::set_var("JCODE_HOME", temp.path());
+        std::fs::create_dir_all(temp.path().join("sessions"))?;
+
+        let session_id = "session_real_crash";
+        let mut session = Session::create_with_id(
+            session_id.to_string(),
+            None,
+            Some("real crash".to_string()),
+        );
+        session.status = SessionStatus::Active;
+        session.add_message(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "in the snapshot".to_string(),
+                cache_control: None,
+            }],
+        );
+        session.save().expect("initial snapshot");
+
+        let jpath = crate::session::session_journal_path(session_id).expect("journal path");
+        let entry = serde_json::json!({
+            "meta": {
+                "parent_id": null,
+                "title": "real crash",
+                "updated_at": "2099-01-01T00:00:00Z",
+                "compaction": null,
+                "provider_session_id": null,
+                "provider_key": null,
+                "model": null,
+                "subagent_model": null,
+                "improve_mode": null,
+                "autoreview_enabled": null,
+                "autojudge_enabled": null,
+                "is_canary": false,
+                "testing_build": null,
+                "working_dir": null,
+                "short_name": null,
+                "status": "Active",
+                "last_pid": null,
+                "last_active_at": null,
+                "is_debug": false,
+                "saved": false,
+                "save_label": null
+            },
+            "append_messages": [{
+                "id": "msg-not-in-snapshot",
+                "role": "user",
+                "content": [{"type": "text", "text": "NEVER CHECKPOINTED"}]
+            }]
+        });
+        std::fs::write(&jpath, format!("{entry}\n")).expect("write journal entry");
+
+        assert!(
+            Session::journal_has_unsaved_entries_for_test(session_id),
+            "REGRESSION: a journal carrying a message the snapshot lacks must still count as \
+work-in-flight, or a real crash would be silently closed."
+        );
+
+        crate::env::remove_var("JCODE_HOME");
+        Ok(())
+    }
+
     /// L-P2-1(b) closer: a clean load that replays journal entries must
     /// discard the journal, so a later clean quit cannot misread the same
     /// bytes as work-in-flight.
