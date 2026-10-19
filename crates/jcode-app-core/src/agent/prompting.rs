@@ -128,6 +128,18 @@ impl Agent {
         pending
     }
 
+    /// Attach the fork's per-turn context-pressure notice to the UNCACHED
+    /// system block.
+    ///
+    /// The notice rides in `dynamic_part`, which every provider sends as a
+    /// separate, uncached block placed AFTER the cached static block. A
+    /// pressure notice therefore never invalidates the cached prompt prefix:
+    /// the static block's cache breakpoint is upstream of it and the dynamic
+    /// block carries no cache control of its own.
+    ///
+    /// Only the context-pressure notice uses this path. Upstream's per-turn
+    /// mission/swarm reminders ride the transcript tail instead (see
+    /// `append_turn_system_reminder`), so the two never duplicate each other.
     fn append_current_turn_system_reminder(&self, split: &mut crate::prompt::SplitSystemPrompt) {
         let Some(reminder) = self
             .current_turn_system_reminder
@@ -158,11 +170,10 @@ impl Agent {
             };
         }
 
-        let skills = self.current_skills_snapshot();
-        let skill_prompt = self
-            .active_skill
-            .as_ref()
-            .and_then(|name| skills.get(name).map(|skill| skill.get_prompt().to_string()));
+        // The active skill prompt is announced once in the transcript when the
+        // skill is activated (see `announce_active_skill`). Keeping it out of
+        // the system prompt means switching skills never invalidates the cache.
+        let skill_prompt: Option<String> = None;
 
         // Frozen per session so skill installs never rewrite the cached
         // system prefix. Later installs are announced in the transcript.
