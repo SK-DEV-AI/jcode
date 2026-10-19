@@ -549,7 +549,13 @@ fn push_reasoning_excerpt(out: &mut String, text: &str) {
     let mut budget = COMPACTION_REASONING_MAX_CHARS;
     for line in trimmed.lines() {
         if line.trim().is_empty() {
-            if 1 <= budget {
+            // A blank line costs 1 byte, but it must ALSO leave room for the
+            // marker: the marker is reserved before any body line is
+            // accepted, and a blank line is a body line. Accepting blanks
+            // without the reservation lets a body with many interior blank
+            // lines push the block past the cap (measured: 1,034 chars
+            // against a 1,000-char cap).
+            if marker_cost < budget {
                 block.push('\n');
                 budget -= 1;
             }
@@ -2645,6 +2651,40 @@ mod reasoning_tests {
                 .any(|line| line.starts_with(COMPACTION_REASONING_LABEL)),
             "a tool result must not be rendered as a reasoning line: {rendered}"
         );
+    }
+
+    /// The cap must hold for a body with many INTERIOR blank lines.
+    ///
+    /// Regression (found by the round-4 diff review, 2026-10-19): the second
+    /// pass reserved the truncation marker before accepting a body line, but
+    /// blank lines were accepted WITHOUT the reservation. A body with enough
+    /// interior blank lines therefore pushed the rendered block past the cap —
+    /// measured at 1,034 chars against the 1,000-char cap.
+    #[test]
+    fn the_cap_holds_for_a_body_with_many_interior_blank_lines() {
+        for blanks in [1usize, 10, 100, 500, 900, 998, 1500, 5000] {
+            let body = format!("x{}\ny", "\n".repeat(blanks));
+            let messages = vec![assistant(vec![ContentBlock::Reasoning { text: body }])];
+            let rendered = build_compaction_conversation_text(&messages, None);
+
+            // Measure the reasoning BLOCK exactly. The rendered span is
+            // "**Assistant:**\n" + BLOCK + "\n" (the trailing newline is the
+            // message separator), so the block is everything between them.
+            // Counting "empty lines" instead would wrongly include the
+            // separator, and counting only labelled lines would wrongly
+            // EXCLUDE the blank lines the block does contain.
+            let header = "**Assistant:**\n";
+            assert!(rendered.starts_with(header), "{rendered:?}");
+            assert!(rendered.ends_with('\n'), "{rendered:?}");
+            let block = &rendered[header.len()..rendered.len() - 1];
+
+            assert!(
+                block.len() <= COMPACTION_REASONING_MAX_CHARS,
+                "a body with {blanks} interior blank lines rendered a {}-char block, over \
+                 the {COMPACTION_REASONING_MAX_CHARS}-char cap",
+                block.len()
+            );
+        }
     }
 
     /// A cut reasoning block MUST announce the cut.
