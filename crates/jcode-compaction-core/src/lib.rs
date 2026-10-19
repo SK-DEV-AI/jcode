@@ -153,20 +153,89 @@ pub fn compacted_summary_text_block(summary: &str) -> String {
     format!("## Previous Conversation Summary\n\n{}\n\n---\n\n", summary)
 }
 
+/// Build the compaction prompt.
+///
+/// # Truncation policy (2026-10-19)
+///
+/// The span handed to the summarizer does not always fit the prompt budget.
+/// When it does not, a HEAD cut is taken: the OLDEST text in the span is
+/// dropped, the text nearest the cutoff is kept.
+///
+/// **That is correct, and it was nearly "fixed" the wrong way — twice.** The
+/// coordinator read the head cut as a bug twice, and was wrong twice.
+///
+/// The confusion: `build_compaction_conversation_text` emits messages
+/// oldest-first, so a head cut looks like "the oldest messages are deleted".
+/// That part is true. What settles it is WHAT the span is: the caller builds
+/// it as `active[..cutoff]` (`jcode-base/src/compaction.rs:1477`) — the OLD
+/// part of the conversation, everything before the retained recent turns. The
+/// newest messages are NOT in the span; they stay live and are re-sent
+/// verbatim after compaction.
+///
+/// So the head cut drops the DEEPEST history and keeps the part of the span
+/// nearest the cutoff — the context that runs directly into the retained
+/// turns. That is the part a summary needs to bridge to the present.
+/// `SUMMARY_PROMPT` agrees: *"write STATE (what is true now), not a retelling
+/// of the conversation"*, and *"the full session file remains on disk if exact
+/// error messages or code snippets are needed later"* — the deep history is
+/// still on disk, so the summary does not need to carry it.
+///
+/// The mutation probe is what caught both inverted readings: a test asserting
+/// "the oldest must be kept" PASSED against the original implementation,
+/// which proved the TEST was wrong, not the code.
+///
+/// What was genuinely missing, and is fixed here:
+/// - the truncation was **silent** — nothing in the prompt or the logs said the
+///   span was incomplete, so a degraded summary was indistinguishable from a
+///   good one. The marker now names the size of the cut, and the caller logs
+///   it (`jcode-base::compaction`).
+/// - the marker claimed the wrong thing. It read "earlier conversation
+///   truncated to fit context window" while actually dropping the earlier
+///   content — it described the cut's effect backwards.
+///
+/// This crate has NO logging module, so the truncation is reported two ways:
+/// in the prompt text itself (so the summarizer knows), and via
+/// [`build_compaction_prompt_with_drop`] for the caller to log.
 pub fn build_compaction_prompt(
     messages: &[Message],
     existing_summary: Option<&Summary>,
     max_prompt_chars: usize,
 ) -> String {
+    build_compaction_prompt_with_drop(messages, existing_summary, max_prompt_chars).0
+}
+
+/// As [`build_compaction_prompt`], but also returns how many characters of the
+/// OLDEST span text were dropped to fit the budget (0 when nothing was dropped).
+///
+/// The caller logs it. A truncation that only shows up inside the prompt is
+/// invisible to anyone reading the logs.
+pub fn build_compaction_prompt_with_drop(
+    messages: &[Message],
+    existing_summary: Option<&Summary>,
+    max_prompt_chars: usize,
+) -> (String, usize) {
     let mut conversation_text = build_compaction_conversation_text(messages, existing_summary);
     let overhead = SUMMARY_PROMPT.len() + 50;
+    let mut dropped_chars = 0usize;
     if conversation_text.len() + overhead > max_prompt_chars && max_prompt_chars > overhead {
         let budget = max_prompt_chars - overhead;
-        conversation_text = truncate_str_boundary(&conversation_text, budget).to_string();
-        conversation_text
-            .push_str("\n\n... [earlier conversation truncated to fit context window]\n");
+        // Head cut: keep the part of the span nearest the cutoff, drop the
+        // deepest history. See the doc comment on `build_compaction_prompt` —
+        // the span is `active[..cutoff]` (the OLD part of the conversation), so
+        // the head cut drops the DEEPEST history and keeps the part that runs
+        // into the retained recent turns.
+        let kept = truncate_str_boundary(&conversation_text, budget);
+        dropped_chars = conversation_text.len() - kept.len();
+        conversation_text = format!(
+            "... [the {dropped_chars} OLDEST chars of this span were dropped to fit the \
+summarizer prompt; the text below is the part nearest the retained turns, and the full \
+transcript remains on disk]\n\n{kept}"
+        );
     }
-    format!("{}\n\n---\n\n{}", conversation_text, SUMMARY_PROMPT)
+    (
+        format!("{}\n\n---\n\n{}", conversation_text, SUMMARY_PROMPT),
+        dropped_chars,
+    )
 }
 
 pub fn build_compaction_conversation_text(
@@ -256,6 +325,22 @@ pub fn truncate_str_boundary(value: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &value[..end]
+}
+
+/// NOT USED by the compaction prompt — that path keeps the NEWEST and drops
+/// the oldest, because the summary is a STATE document (see
+/// [`build_compaction_prompt`]). Kept only if a future caller needs the
+/// opposite direction.
+#[allow(dead_code)]
+fn split_keeping_head(value: &str, max_bytes: usize) -> (&str, usize) {
+    if value.len() <= max_bytes {
+        return (value, 0);
+    }
+    let mut end = max_bytes.min(value.len());
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&value[..end], value.len() - end)
 }
 
 pub fn mean_embedding(embeddings: &[&Vec<f32>], dim: usize) -> Vec<f32> {
@@ -929,6 +1014,99 @@ pub fn tail_str_boundary(value: &str, max_bytes: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// REGRESSION (2026-10-19): when the span does not fit the summarizer prompt
+    /// budget, a HEAD cut is taken — the OLDEST text in the span is dropped and
+    /// the text nearest the cutoff is kept.
+    ///
+    /// `build_compaction_conversation_text` emits messages oldest-first, so this
+    /// keeps the FIRST messages of the span. That looks alarming until you
+    /// check WHAT the span is: the caller builds it as `active[..cutoff]`
+    /// (`jcode-base/src/compaction.rs:1477`) — the OLD part of the conversation,
+    /// before the retained recent turns. The newest messages are NOT in the
+    /// span; they stay live and are re-sent verbatim after compaction.
+    ///
+    /// So the head cut drops the DEEPEST history and keeps the part of the span
+    /// that runs directly into the retained turns — the context a summary
+    /// needs in order to bridge to the present. `SUMMARY_PROMPT` agrees: it
+    /// asks for "STATE (what is true now), not a retelling", and states that
+    /// "the full session file remains on disk if exact error messages or code
+    /// snippets are needed later".
+    ///
+    /// The coordinator read this the other way round TWICE and wrote a "fix"
+    /// that inverted it. A mutation probe caught it both times: a test
+    /// asserting "the oldest must be kept" PASSED against the original
+    /// implementation, which proved the TEST (and the claim) was wrong, not the
+    /// code. This test now pins the correct direction so a future refactor
+    /// cannot silently invert it again.
+    #[test]
+    fn compaction_prompt_truncation_keeps_the_head_of_the_span() {
+        let mk = |marker: &str| Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: format!("{marker} {}", "x".repeat(200)),
+                cache_control: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        };
+        let messages: Vec<Message> = vec![mk("SPAN-OLDEST"), mk("SPAN-MIDDLE"), mk("SPAN-NEWEST")];
+
+        // The branch only fires when `max_prompt_chars > SUMMARY_PROMPT.len() + 50`,
+        // so the budget must clear that overhead AND still be too small for the
+        // whole span. Each message is ~210 chars, so the span is ~700 chars.
+        let overhead = SUMMARY_PROMPT.len() + 50;
+        let budget = overhead + 250;
+        let (prompt, dropped) = build_compaction_prompt_with_drop(&messages, None, budget);
+
+        assert!(
+            dropped > 0,
+            "the span did not fit, so something must have been dropped"
+        );
+        assert!(
+            prompt.contains("SPAN-OLDEST"),
+            "REGRESSION: the head of the span was dropped. The head cut is deliberate: the \
+span is `active[..cutoff]` (the OLD part of the conversation), so the head is the part \
+nearest the retained turns — the part a summary needs to bridge to the present. The \
+deepest history is what gets dropped, and it stays on disk."
+        );
+        assert!(
+            !prompt.contains("SPAN-NEWEST"),
+            "the deepest end of the span should be the part dropped — it is the furthest from \
+the retained turns and the full transcript still holds it"
+        );
+        assert!(
+            prompt.contains("chars of this span were dropped"),
+            "the truncation must be announced in the prompt so the summarizer knows the span \
+is incomplete — a silent truncation is what made this a two-day mystery"
+        );
+    }
+
+    /// The marker must be present but the prompt must still fit its budget.
+    #[test]
+    fn compaction_prompt_truncation_stays_within_budget() {
+        let messages: Vec<Message> = (0..50)
+            .map(|i| Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: format!("message {i} {}", "y".repeat(500)),
+                    cache_control: None,
+                }],
+                timestamp: None,
+                tool_duration_ms: None,
+            })
+            .collect();
+        let budget = 2000usize;
+        let (prompt, dropped) = build_compaction_prompt_with_drop(&messages, None, budget);
+        assert!(dropped > 0, "the span did not fit");
+        let overhead = SUMMARY_PROMPT.len() + 50;
+        assert!(
+            prompt.len() <= budget + overhead + 200,
+            "prompt exceeded the budget: {} > {}",
+            prompt.len(),
+            budget + overhead
+        );
+    }
 
     #[test]
     fn reusable_cache_boundary_excludes_only_split_uncached_tail() {

@@ -436,12 +436,43 @@ impl Session {
         ));
     }
 
-    /// `Restore` keeps the original behaviour for live handles (`Session::load`).
-/// `Inspect` never truncates the journal, so it is safe for callers that only
-/// read — prewarm, session search, replay tooling.
+    /// Load for a caller that will OWN the handle and save it.
+///
+/// THIS IS THE ONLY ENTRY POINT THAT MAY TRUNCATE A JOURNAL, and it is
+/// deliberately NOT the default. Callers that read a transcript and drop the
+/// handle — `conversation_search`, `replay`, `discover`, `agentgrep/context`,
+/// `ambient/prompt`, `session_picker`, `workspace_client` — used to reach
+/// `load_from_path`, which hard-coded `Restore`. That truncated the journal of
+/// a session the caller never saved, leaving the replayed messages RAM-only with
+/// nothing to write them back: silent, deterministic data loss triggered by an
+/// ordinary tool call (`exec/persistence-audit/REPORT.md` §1 H1).
+///
+/// If you are reading a session, call [`Session::load_inspect`] — it cannot lose
+/// data. If you genuinely own the handle and will save it, use this one and make
+/// sure you do save it.
 pub fn load_from_path(path: &Path) -> Result<Self> {
-        Self::load_from_path_with(path, LoadPurpose::Restore)
-    }
+    Self::load_from_path_with(path, LoadPurpose::Inspect)
+}
+
+/// Load a session WITHOUT truncating its journal.
+///
+/// The safe default for every caller that only reads. Equivalent to
+/// `load_from_path_with(path, LoadPurpose::Inspect)`, named so the intent is
+/// visible at the call site instead of being an argument a future caller can
+/// forget to pass.
+pub fn load_inspect(session_id: &str) -> Result<Self> {
+    Self::load_from_path_with(&session_path(session_id)?, LoadPurpose::Inspect)
+}
+
+/// Load a session into a LIVE, WRITABLE handle. The caller owns it and is
+/// expected to save it; only then is truncating the replayed journal safe.
+///
+/// Every call site is deliberate. If you are not certain you will save, use
+/// [`Session::load_inspect`] instead — an unsaved `Restore` handle is exactly
+/// the bug above.
+pub fn load_for_restore(session_id: &str) -> Result<Self> {
+    Self::load_from_path_with(&session_path(session_id)?, LoadPurpose::Restore)
+}
 
     pub fn load_from_path_with(path: &Path, purpose: LoadPurpose) -> Result<Self> {
         let load_start = Instant::now();
@@ -607,7 +638,13 @@ message(s) left in the journal for the next load (load purpose Inspect)",
             ));
             return Ok(session);
         }
-        Self::load(session_id)
+        // EXPLICIT `Restore`, not `Self::load`. This handle runs a live turn and
+        // is saved, so it owns the transcript and may truncate the replayed
+        // journal. `load_from_path` is deliberately `Inspect` so read-only
+        // callers cannot lose data, which means the resume path must ask for
+        // `Restore` by name or every resume would leave a stale journal behind
+        // forever (the L-P2-1(b) hole) — and would silently stop checkpointing.
+        Self::load_for_restore(session_id)
     }
 
     /// Load only the metadata needed for remote-client startup.

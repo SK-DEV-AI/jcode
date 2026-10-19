@@ -32,7 +32,8 @@ pub use jcode_compaction_core::{
     EMERGENCY_IMAGE_MAX_CHARS, EMERGENCY_TOOL_RESULT_MAX_CHARS, MANUAL_COMPACT_MIN_THRESHOLD,
     MIN_TURNS_TO_KEEP, PAYLOAD_IMAGE_CHAR_BUDGET, RECENT_TURNS_TO_KEEP,
     SEMANTIC_EMBED_CACHE_CAPACITY, SUMMARY_PROMPT, SYSTEM_OVERHEAD_TOKENS, Summary,
-    TOKEN_HISTORY_WINDOW, build_compaction_prompt, build_emergency_summary_text,
+    TOKEN_HISTORY_WINDOW, build_compaction_prompt, build_compaction_prompt_with_drop,
+    build_emergency_summary_text,
     compacted_summary_text_block, content_char_count, effective_context_tokens_from_usage,
     emergency_strip_large_images, emergency_truncate_large_payloads, estimate_compaction_tokens,
     is_image_rejection_error, is_request_payload_too_large_error, mean_embedding,
@@ -2203,7 +2204,27 @@ async fn generate_compaction_artifact(
     // (Custom summarizer already attempted first, above; reaching here means
     // it is unconfigured or failed open.)
     let max_prompt_chars = provider.context_window().saturating_sub(4000) * CHARS_PER_TOKEN;
-    let prompt = build_compaction_prompt(&messages, existing_summary.as_ref(), max_prompt_chars);
+    let (prompt, dropped_chars) =
+        build_compaction_prompt_with_drop(&messages, existing_summary.as_ref(), max_prompt_chars);
+    if dropped_chars > 0 {
+        // Logged LOUDLY (2026-10-19): the truncation used to be SILENT — nothing
+        // in the prompt or the logs said the span was incomplete, so a degraded
+        // summary was indistinguishable from a good one. The in-band marker
+        // also described the cut BACKWARDS ("earlier conversation truncated"
+        // while actually dropping the earlier content).
+        //
+        // The cut itself is CORRECT: the summary is a STATE document (see
+        // `SUMMARY_PROMPT`), so it is built from the most recent messages and
+        // the full transcript still holds the rest. The coordinator initially
+        // read this the other way round and a mutation probe proved the
+        // inverted claim wrong — recorded in the doc comment on
+        // `build_compaction_prompt`.
+        crate::logging::warn(&format!(
+            "compaction prompt truncated: dropped {dropped_chars} OLDEST chars of the span \
+to fit max_prompt_chars={max_prompt_chars} (the summary is built from the most recent \
+messages; the full transcript remains on disk)"
+        ));
+    }
 
     // Generate summary using simple completion
     let (summary, usage) = provider

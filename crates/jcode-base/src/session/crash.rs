@@ -987,6 +987,22 @@ mod batch_crash_tests {
         let jpath = crate::session::session_journal_path("session_quit_midturn_1")
             .expect("journal path resolves");
         std::fs::write(&jpath, "{\"unsaved\":true}\n").expect("journal bytes");
+        // `journal_has_unsaved_entries` discriminates on `journal_mtime >
+        // snapshot_mtime`. Filesystem timestamp granularity is coarse (this test
+        // is a real flake: 2 of 3 runs failed on a fast tmpfs/ext4 because
+        // `save()` and this `write` landed in the SAME clock tick, so the
+        // comparison was false and the mid-turn session was labelled Closed).
+        // Push the snapshot's mtime back a second so the journal is strictly
+        // newer for reasons the test controls, not reasons the clock decides.
+        let snapshot_path = crate::session::session_path("session_quit_midturn_1")
+            .expect("snapshot path resolves");
+        let older = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&snapshot_path)
+            .expect("open snapshot to backdate")
+            .set_times(std::fs::FileTimes::new().set_modified(older))
+            .expect("backdate snapshot mtime");
         assert!(mid.detect_crash(), "dead PID updates status");
         assert!(
             matches!(mid.status, SessionStatus::Crashed { .. }),
@@ -1141,8 +1157,10 @@ mod batch_crash_tests {
         std::fs::write(&jpath, format!("{entry}\n")).expect("write journal entry");
 
         // Load: this replays the entry, then discards the journal. That is the
-        // exact sequence that used to strand the message in RAM.
-        let mut loaded = Session::load(session_id).expect("clean load replays");
+        // exact sequence that used to strand the message in RAM. `load_for_restore`
+        // because this test is EXERCISING the restore path (and then saves) —
+        // `Session::load` is deliberately `Inspect` now and would not truncate.
+        let mut loaded = Session::load_for_restore(session_id).expect("clean load replays");
         assert!(
             loaded
                 .messages
@@ -1242,7 +1260,7 @@ then truncated — a crash here loses the message permanently."
         });
         std::fs::write(&jpath, format!("{entry}\n")).expect("write journal entry");
 
-        Session::load(session_id).expect("clean load replays");
+        Session::load_for_restore(session_id).expect("clean load replays");
 
         assert_eq!(
             std::fs::metadata(&jpath).expect("journal present").len(),
@@ -1311,7 +1329,7 @@ found no backup in {:?}",
             }
         });
         std::fs::write(&jpath, format!("{}\n", entry)).expect("valid journal entry");
-        let loaded = Session::load("session_replay_discard_1").expect("clean load replays");
+        let loaded = Session::load_for_restore("session_replay_discard_1").expect("clean load replays");
         assert_eq!(
             std::fs::metadata(&jpath).expect("journal still present").len(),
             0,
