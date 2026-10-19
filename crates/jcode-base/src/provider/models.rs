@@ -644,7 +644,13 @@ pub fn populate_context_limits_from_config_value(cfg: &crate::config::Config) {
 /// Cache keys under which a configured per-model `context_window` must be
 /// discoverable so every runtime lookup shape resolves to it. See
 /// [`populate_context_limits_from_config_value`].
-pub(crate) fn config_context_limit_cache_keys(profile_id: &str, model_id: &str) -> Vec<String> {
+///
+/// Public because the OpenAI-compatible provider runtime uses the SAME key
+/// convention when it seeds the cache from a LIVE `/v1/models` catalog. A
+/// live-catalog window and a configured window must be discoverable under one
+/// set of keys, or the two sources disagree depending on which one happened
+/// to be written last.
+pub fn config_context_limit_cache_keys(profile_id: &str, model_id: &str) -> Vec<String> {
     let id = model_id.trim().to_ascii_lowercase();
     if id.is_empty() {
         return Vec::new();

@@ -30,4 +30,11 @@ tokio = { version = "1", features = ["sync", "time", "macros", "io-util"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["sync", "macros", "rt", "net", "io-util"] }
-tokio-tungstenite = { version = "0.24", default-features = false }
+# The `handshake` feature is required: `ws_deflate_tests.rs` uses
+# `tungstenite::client::IntoClientRequest` and
+# `tungstenite::handshake::derive_accept_key`, both of which live behind it.
+# With `default-features = false` and no `handshake`, the whole `jcode-provider-core`
+# lib-test target FAILED TO COMPILE, so not one test in this crate could run.
+# This is the same class of defect as the `jcode-tui` build-enabler fixed in
+# `f4f5f901f` — it hides behind `#[cfg(test)]`, so `cargo check` never sees it.
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }

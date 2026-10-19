@@ -355,6 +355,7 @@ pub use self::models::{
     populate_account_models, populate_anthropic_models, populate_anthropic_models_for_scope,
     populate_context_limits, populate_context_limits_from_config,
     populate_context_limits_from_config_value, provider_for_model, provider_for_model_with_hint,
+    config_context_limit_cache_keys,
     provider_unavailability_detail_for_account, provider_unavailability_detail_for_account_label,
     record_model_unavailable_for_account, record_provider_unavailable_for_account,
     record_provider_unavailable_for_account_label, refresh_openai_model_catalog_in_background,

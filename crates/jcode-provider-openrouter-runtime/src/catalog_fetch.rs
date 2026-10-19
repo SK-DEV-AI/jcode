@@ -91,6 +91,51 @@ pub(super) async fn fetch_models_from_api(
         save_disk_cache_with_source(&models, Some(&api_base));
     }
 
+    // Seed the process-wide context-limit cache from the LIVE catalog.
+    //
+    // Why this exists: the `/v1/models` endpoint of an OpenAI-compatible
+    // gateway is the authoritative source for a model's context window, and it
+    // reports it (as `context_length` / `context_window` / `metadata.
+    // context_window`). Before this, the live catalog was fetched, persisted
+    // to disk with its `context_length` intact, and then IGNORED for window
+    // resolution — the resolver fell through to a static family table, and
+    // when the static table was wrong the model's real window was lost.
+    //
+    // The concrete failure this fixed (2026-10-19): `minimax-m3.1-flash-free`
+    // is a 1,000,000-token model, and the proxy reports exactly that. The
+    // static family classifier matched the bare substring "minimax" and
+    // returned the M2 family's 204,800. The session then compacted at 80% of
+    // 204,800 instead of 80% of 1,000,000 — the "my context keeps getting
+    // lost" symptom, on a model that had a 1M window the whole time.
+    //
+    // The cache is seeded under the SAME key convention the config path uses
+    // (`config_context_limit_cache_keys`), so a live window and a configured
+    // window are discoverable through one lookup. The config path runs at
+    // startup and the live path runs on every catalog refresh, so a live
+    // refresh naturally OVERWRITES a stale configured value — which is the
+    // right precedence: the gateway knows what it serves today.
+    if let Some(namespace) = ns {
+        let live_limits: std::collections::HashMap<String, usize> = models
+            .iter()
+            .filter_map(|model| {
+                let id = model.id.trim().to_ascii_lowercase();
+                if id.is_empty() {
+                    return None;
+                }
+                let window = model.context_length?;
+                (window > 0).then_some((id, window as usize))
+            })
+            .flat_map(|(id, window)| {
+                jcode_base::provider::config_context_limit_cache_keys(namespace, &id)
+                    .into_iter()
+                    .map(move |key| (key, window))
+            })
+            .collect();
+        if !live_limits.is_empty() {
+            jcode_base::provider::populate_context_limits(live_limits);
+        }
+    }
+
     if let Some(now) = current_unix_secs() {
         let mut cache = models_cache.write().await;
         cache.models = models.clone();

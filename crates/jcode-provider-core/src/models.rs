@@ -421,9 +421,29 @@ pub fn open_weight_family_context_limit(model: &str) -> Option<usize> {
         return Some(262_144);
     }
 
-    // --- MiniMax M2 family: 204,800 context ---
-    if m.contains("minimax") {
-        return Some(204_800);
+    // --- MiniMax family ---
+    // Version-aware, NOT a bare substring match. The M2 family has a 204,800
+    // window, but M3 and later do not: the live proxy reports `minimax-m3` at
+    // 512,000 and `minimax-m3.1-flash-free` at 1,000,000. A bare
+    // `m.contains("minimax")` gave EVERY MiniMax model the M2 window, so
+    // `minimax-m3.1-flash-free` was resolved to 204,800 — a 1M model reported
+    // as 204k in the panel, with the compaction budget pinned to match. The
+    // 1M route then hard-compacted at 80% of 204,800 instead of 80% of
+    // 1,000,000, which is what produced the "my context keeps getting lost"
+    // pattern on the free 1M models.
+    //
+    // Order matters: the M3+ check must come BEFORE the M2 check, and the M2
+    // check must still come before nothing else claims "minimax".
+    if let Some((major, minor)) = minimax_generation(m) {
+        // M3.1 and later ship a 1M window; M3 ships 512k; the M2 family
+        // (including M2.7) keeps 204,800.
+        return Some(if (major, minor) >= (3, 1) {
+            1_000_000
+        } else if major >= 3 {
+            512_000
+        } else {
+            204_800
+        });
     }
 
     // --- Celeris celeris-1: 131,072 total (prompt + completion) window ---
@@ -530,6 +550,64 @@ fn kimi_generation(model: &str) -> Option<u32> {
     None
 }
 
+/// Parse the MiniMax generation from ids like `minimax-m2.7`, `minimax-m3`,
+/// `minimax-m3.1-flash-free`, `minimax-m2-7-highspeed`, or
+/// `MiniMaxAI/MiniMax-M3`.
+///
+/// Returns `(major, minor)`: `minimax-m2.7` → `(2, 7)`, `minimax-m3` →
+/// `(3, 0)`, `minimax-m3.1-flash-free` → `(3, 1)`.
+///
+/// The generation marker is the family name followed by a separator, an
+/// optional `m` prefix, the major digits, and an optional minor component
+/// separated by EITHER `.` or `-` (the real roster contains both:
+/// `minimax-m2.7` and `minimax-m2-7-highspeed`).
+///
+/// Every `minimax` occurrence in the id is tried, because an id like
+/// `MiniMaxAI/MiniMax-M3` contains the family name twice and only the second
+/// one is followed by a generation.
+fn minimax_generation(model: &str) -> Option<(u32, u32)> {
+    let lower = model.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(found) = lower[search_from..].find("minimax") {
+        let family_end = search_from + found + "minimax".len();
+        let mut cursor = family_end;
+        // Skip separators between the family name and the generation.
+        while cursor < lower.len()
+            && matches!(lower.as_bytes()[cursor], b'-' | b'_' | b'/' | b' ' | b'.')
+        {
+            cursor += 1;
+        }
+        // Skip the optional `m` prefix of the generation marker (`m3`).
+        if cursor < lower.len() && lower.as_bytes()[cursor] == b'm' {
+            cursor += 1;
+        }
+        let major: String = lower[cursor..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if major.is_empty() {
+            search_from = family_end;
+            continue;
+        }
+        let major_value: u32 = major.parse().ok()?;
+        cursor += major.len();
+        // An optional minor component, separated by `.` or `-`.
+        let mut minor_value = 0u32;
+        if cursor < lower.len() && matches!(lower.as_bytes()[cursor], b'.' | b'-') {
+            let after_sep = cursor + 1;
+            let minor: String = lower[after_sep..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if !minor.is_empty() {
+                minor_value = minor.parse().unwrap_or(0);
+            }
+        }
+        return Some((major_value, minor_value));
+    }
+    None
+}
+
 pub fn context_limit_for_model_with_provider(
     model: &str,
     provider_hint: Option<&str>,
@@ -624,6 +702,66 @@ mod tests {
     #[test]
     fn celeris_family_resolves_to_131k_context() {
         assert_eq!(open_weight_family_context_limit("celeris-1"), Some(131_072));
+    }
+
+    /// Regression for the 2026-10-19 "my context keeps getting lost" symptom.
+    ///
+    /// The MiniMax branch used to be a bare `m.contains("minimax")`, so EVERY
+    /// MiniMax model got the M2 family's 204,800 window — including
+    /// `minimax-m3.1-flash-free`, which the gateway reports as a
+    /// 1,000,000-token model. The session then compacted at 80% of 204,800
+    /// instead of 80% of 1,000,000.
+    ///
+    /// The values below are the ones the live proxy actually reports in
+    /// `/v1/models` (verified 2026-10-19), not guesses.
+    #[test]
+    fn minimax_family_resolves_to_its_own_generation_window() {
+        // M2 family: 204,800 (the proxy reports this for m2.5 and m2.7).
+        assert_eq!(open_weight_family_context_limit("minimax-m2.5"), Some(204_800));
+        assert_eq!(open_weight_family_context_limit("minimax-m2.7"), Some(204_800));
+        assert_eq!(
+            open_weight_family_context_limit("minimax-m2-7-highspeed"),
+            Some(204_800)
+        );
+        assert_eq!(
+            open_weight_family_context_limit("minimax-m2-7"),
+            Some(204_800)
+        );
+        // M3: 512,000.
+        assert_eq!(open_weight_family_context_limit("minimax-m3"), Some(512_000));
+        assert_eq!(
+            open_weight_family_context_limit("MiniMaxAI/MiniMax-M3"),
+            Some(512_000)
+        );
+        // M3.1 and later: 1,000,000. THIS is the model that was broken.
+        assert_eq!(
+            open_weight_family_context_limit("minimax-m3.1-flash-free"),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            open_weight_family_context_limit("minimax-m3.1"),
+            Some(1_000_000)
+        );
+    }
+
+    /// A model whose id merely CONTAINS "minimax" but carries no generation
+    /// marker must not be classified into the MiniMax family at all — and a
+    /// model from a DIFFERENT family must get its own window, not MiniMax's.
+    #[test]
+    fn non_minimax_ids_do_not_borrow_the_minimax_window() {
+        // "minimax" with no generation marker is not a MiniMax model.
+        assert_eq!(open_weight_family_context_limit("minimax"), None);
+        // An unknown model gets nothing.
+        assert_eq!(open_weight_family_context_limit("some-unknown-model"), None);
+        // MiMo and GLM have their OWN branches and keep their own windows.
+        assert_eq!(
+            open_weight_family_context_limit("mimo-v2.6-flash"),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            open_weight_family_context_limit("glm-5.3-flash"),
+            Some(1_000_000)
+        );
     }
 
     #[test]
