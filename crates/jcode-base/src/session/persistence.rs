@@ -276,6 +276,43 @@ pub(super) fn pre_wipe_backup_path_for_journal(path: &Path, timestamp: i64) -> P
     Session::pre_wipe_backup_path(path, timestamp)
 }
 
+/// What a caller intends to DO with a loaded session.
+///
+/// CRITICAL (2026-10-19): `load_from_path` truncates the session's journal after
+/// replaying it. That is only safe when the caller will WRITE the session back —
+/// `discard_replayed_journal` marks the replayed messages full-dirty so the next
+/// save checkpoints them, but a caller that never saves leaves the journal
+/// destroyed and the messages RAM-only. Two production callers were doing
+/// exactly that and losing data on every invocation:
+///
+///   * `prewarm` (`session/prewarm.rs`) — loads on a background thread at
+///     startup, then DROPS the session without saving. Zero `save()` calls in
+///     the production file. Because prewarm runs on `sessions_owned_by(pid)`
+///     (the stale-PID set left by a crash), this destroyed the journal of every
+///     crashed session on every boot.
+///   * `session_search` (`tool/session_search.rs:951`) — loads EVERY candidate
+///     session in a worker thread (up to `MAX_LIMIT` = 50), reads it, never
+///     saves. A single search truncated up to 50 journals. This is reachable
+///     from an ordinary user action.
+///
+/// So the destructive behaviour is now OPT-IN, and the safe direction is the
+/// one you get by default. A new caller cannot lose data by forgetting an
+/// argument.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum LoadPurpose {
+    /// Read the transcript; the caller will not write it back. NEVER truncates
+    /// the journal. The default, deliberately.
+    #[default]
+    Inspect,
+    /// Restore a session into a live, writable handle. The caller owns it and
+    /// is expected to save; truncating the replayed journal is then safe
+    /// because `discard_replayed_journal` has already forced the messages
+    /// durable. This is `Session::load`'s behaviour and must stay so — the
+    /// L-P2-1(b) stale-journal hole depends on it.
+    Restore,
+}
+
+
 impl Session {
     /// Replace every stored inline image with a text note, after a provider
     /// deterministically rejected an image (#1712). Persisted on next save.
@@ -399,7 +436,14 @@ impl Session {
         ));
     }
 
-    pub fn load_from_path(path: &Path) -> Result<Self> {
+    /// `Restore` keeps the original behaviour for live handles (`Session::load`).
+/// `Inspect` never truncates the journal, so it is safe for callers that only
+/// read — prewarm, session search, replay tooling.
+pub fn load_from_path(path: &Path) -> Result<Self> {
+        Self::load_from_path_with(path, LoadPurpose::Restore)
+    }
+
+    pub fn load_from_path_with(path: &Path, purpose: LoadPurpose) -> Result<Self> {
         let load_start = Instant::now();
         let snapshot_bytes = file_len_or_zero(path);
         let snapshot_start = Instant::now();
@@ -461,7 +505,25 @@ impl Session {
                 // never reach the snapshot — silent, total transcript loss on
                 // the next crash. See the CRITICAL note on the callee.
                 let replayed_messages = session.messages.len().saturating_sub(messages_before_replay);
-                session.discard_replayed_journal(replayed_messages);
+                if purpose == LoadPurpose::Restore {
+                    session.discard_replayed_journal(replayed_messages);
+                } else {
+                    // Inspect: keep the journal so the next real load replays it.
+                    // Its mtime stays newer than the snapshot, so
+                    // `journal_has_unsaved_entries` is TRUE for this session,
+                    // which makes `detect_crash` stamp Crashed rather than
+                    // Closed for a session that was merely READ. That is a
+                    // MISLABEL, not a loss, and it is strictly better than the
+                    // alternative (destroying the only copy). Log it loudly
+                    // rather than leaving it to be discovered as a mystery.
+                    if replayed_messages > 0 {
+                        crate::logging::warn(&format!(
+                            "session {} inspected without restore: {replayed_messages} replayed \
+message(s) left in the journal for the next load (load purpose Inspect)",
+                            session.id
+                        ));
+                    }
+                }
             }
         }
         if snapshot_duplicates > 0 || dedupe.found_duplicates() {
@@ -565,6 +627,27 @@ impl Session {
         // a full snapshot rewrite, so the journal holds the latest metadata.
         apply_latest_journal_meta(&mut session, &session_journal_path_from_snapshot(&path));
         session.reset_persist_state(true);
+        // CRITICAL (2026-10-19): this loader applies the journal's LATEST
+        // METADATA but never replays `append_messages`, so this handle's
+        // message list is exactly the on-disk snapshot's.
+        //
+        // When the journal is EMPTY that is fine and `reset_persist_state(true)`
+        // is correct — there is nothing unaccounted for. When the journal is
+        // NON-EMPTY it holds a message tail this handle does not have, yet the
+        // stamp above says "everything is durable". A later save from this
+        // handle — `Agent::checkpoint_idle_runtime_upgrade` calls
+        // `save_prepared()` — then checkpoints a snapshot that silently omits
+        // that tail. Mark the vector Full in that case only, which forces a
+        // snapshot carrying the handle's complete (snapshot-derived) list and
+        // reconciles the journal.
+        //
+        // Deliberately NOT unconditional: forcing a snapshot on a clean load
+        // lets a stale handle's save checkpoint its stale
+        // `agent_model_overrides` and revive a pin cleared out of band, which
+        // `session_agent_models_isolate_clear_inherit_and_resume` pins.
+        if file_len_or_zero(&session_journal_path_from_snapshot(&path)) > 0 {
+            session.mark_messages_full_dirty();
+        }
         session.refresh_agent_model_overrides()?;
         Ok(session)
     }
@@ -600,6 +683,15 @@ impl Session {
         session.refresh_agent_model_overrides()?;
         session.backfill_prompt_title();
         session.reset_persist_state(path.exists());
+        // CRITICAL (2026-10-19): this loader DOES replay `append_messages`, but
+        // `reset_persist_state` immediately above stamps the post-replay length
+        // as durable — the same ordering defect fixed on the `load_from_path`
+        // path (see `discard_replayed_journal`). Unlike that path this one does
+        // NOT truncate the journal, so the bytes survive; but a later
+        // `checkpoint_snapshot` from this handle would still write a snapshot
+        // built from an empty delta. Marking Full makes the next save carry a
+        // complete message list. Breaks no existing test.
+        session.mark_messages_full_dirty();
         session.reset_provider_messages_cache();
         session.mark_memory_profile_dirty();
         let finalize_ms = finalize_start.elapsed().as_millis();

@@ -195,7 +195,15 @@ fn prewarm_one(session_id: &str) {
         }
     }
     let before = fingerprint(session_id);
-    let result = session_path(session_id).and_then(|path| Session::load_from_path(&path));
+    // CRITICAL (2026-10-19): Inspect, never Restore. Prewarm loads on a
+    // background thread and then DROPS the session without ever saving it, so a
+    // Restore would truncate the journal with no save to make the replayed
+    // messages durable — silent loss of every crashed session's tail on every
+    // boot. Inspect replays into memory and leaves the journal for the real
+    // resume load to fold in. Verified: this file has zero production `save()`
+    // calls (only the #[cfg(test)] helper at line 319).
+    let result = session_path(session_id)
+        .and_then(|path| Session::load_from_path_with(&path, super::LoadPurpose::Inspect));
     let after = fingerprint(session_id);
     let mut entries = lock_entries();
     // A write during the parse would make this copy ambiguous. Drop it.
@@ -318,6 +326,70 @@ mod tests {
         });
         session.save().unwrap();
         session
+    }
+
+    /// REGRESSION (2026-10-19, data loss): a prewarm parse must NOT destroy the
+    /// journal it replayed.
+    ///
+    /// Prewarm loads a session on a background thread and then DROPS it without
+    /// ever saving, so a truncating (Restore) load destroyed the only on-disk
+    /// copy of the replayed messages. Because prewarm is fed
+    /// `sessions_owned_by(pid)` — exactly the sessions a crash left behind —
+    /// every boot truncated the journal of every crashed session, and the
+    /// oomd-restart loop made that self-amplifying.
+    ///
+    /// This asserts the JOURNAL still exists and is non-empty after a prewarm.
+    /// It fails if the call reverts to `LoadPurpose::Restore`.
+    #[test]
+    fn prewarm_never_truncates_the_replayed_journal() {
+        let _home = Home::new();
+        let id = "session_prewarm_keeps_journal";
+        saved_session(id, "in snapshot");
+        let path = session_path(id).unwrap();
+        let journal_path = session_journal_path_from_snapshot(&path);
+
+        // Put a REAL message in the journal only — the shape a crash leaves.
+        let entry = serde_json::json!({
+            "meta": {
+                "parent_id": null, "title": "prewarm keeps journal",
+                "updated_at": "2099-01-01T00:00:00Z", "compaction": null,
+                "provider_session_id": null, "provider_key": null, "model": null,
+                "subagent_model": null, "improve_mode": null,
+                "autoreview_enabled": null, "autojudge_enabled": null,
+                "is_canary": false, "testing_build": null, "working_dir": null,
+                "short_name": null, "status": "Active", "last_pid": null,
+                "last_active_at": null, "is_debug": false, "saved": false,
+                "save_label": null
+            },
+            "append_messages": [{
+                "id": "msg-prewarm-journal-only",
+                "role": "user",
+                "content": [{"type": "text", "text": "JOURNAL-ONLY MESSAGE"}]
+            }]
+        });
+        std::fs::write(&journal_path, format!("{entry}\n")).unwrap();
+        assert!(journal_path.metadata().unwrap().len() > 0, "precondition");
+
+        lock_entries().insert(id.to_string(), Entry::Queued);
+        prewarm_one(id);
+
+        // The in-memory copy saw the journal message (prewarm still works).
+        if let Some(Entry::Ready { session, .. }) = lock_entries().get(id) {
+            assert!(
+                session.messages.iter().any(|m| m.content.iter().any(|b| matches!(
+                    b,
+                    ContentBlock::Text { text, .. } if text.contains("JOURNAL-ONLY MESSAGE")
+                ))),
+                "prewarm must still replay the journal into its cached copy"
+            );
+        }
+
+        // THE ASSERTION: the journal survived.
+        assert!(
+            journal_path.exists() && journal_path.metadata().unwrap().len() > 0,
+            "REGRESSION: prewarm truncated the journal it replayed. Prewarm never saves, so \
+the replayed messages now exist in NO artefact. Use LoadPurpose::Inspect."
+        );
     }
 
     fn wait_ready(id: &str) {

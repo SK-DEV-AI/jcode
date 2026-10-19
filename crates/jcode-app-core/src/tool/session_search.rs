@@ -948,7 +948,15 @@ fn score_candidates_parallel(
             handles.push(scope.spawn(move || {
                 let mut outcome = SearchWorkerOutcome::default();
                 for candidate in chunk {
-                    match Session::load_from_path(&candidate.snapshot_path) {
+                    // CRITICAL (2026-10-19): Inspect, never Restore. This worker only READS
+                    // each candidate to score it and never saves, so a Restore
+                    // load truncated the journal of every session it touched —
+                    // up to MAX_LIMIT (50) journals per search, reachable from
+                    // an ordinary user action. Inspect leaves the journal intact.
+                    match Session::load_from_path_with(
+                        &candidate.snapshot_path,
+                        jcode_base::session::LoadPurpose::Inspect,
+                    ) {
                         Ok(session) => {
                             append_session_results(&mut outcome.results, &session, query, options)
                         }
