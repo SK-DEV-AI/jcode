@@ -1783,6 +1783,98 @@ work-in-flight, or a real crash would be silently closed."
         Ok(())
     }
 
+    /// REGRESSION (2026-10-19, CRITICAL): a checkpoint must not delete a
+    /// journal that holds messages the snapshot does not.
+    ///
+    /// `checkpoint_snapshot` writes the snapshot from the IN-RAM vector and
+    /// then DELETES the journal. If the in-RAM vector is missing messages the
+    /// journal still holds, that write destroys the only other copy of them —
+    /// total, silent loss (`exec/session-file-audit/REPORT.md` §6 item #3).
+    ///
+    /// The shape that triggers it: a handle whose message list came from the
+    /// snapshot only (an `Inspect` load, or any loader that did not replay
+    /// the journal) while the journal still holds newer messages.
+    ///
+    /// The guard: the snapshot must not be SHORTER than the journal it
+    /// replaces. If it is, the journal is KEPT and the handle is marked
+    /// full-dirty so the next save writes a complete snapshot.
+    ///
+    /// This test FAILS without the guard.
+    #[test]
+    fn a_checkpoint_keeps_a_journal_it_would_truncate() -> anyhow::Result<()> {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir()?;
+        crate::env::set_var("JCODE_HOME", temp.path());
+        std::fs::create_dir_all(temp.path().join("sessions"))?;
+
+        let session_id = "session_checkpoint_guard";
+        let mut session = Session::create_with_id(
+            session_id.to_string(),
+            None,
+            Some("checkpoint guard".to_string()),
+        );
+        session.status = SessionStatus::Active;
+        session.add_message(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "in the snapshot".to_string(),
+                cache_control: None,
+            }],
+        );
+        session.save().expect("initial snapshot");
+
+        // A journal holding THREE messages — more than the snapshot's one.
+        let jpath = crate::session::session_journal_path(session_id).expect("journal path");
+        let entry = serde_json::json!({
+            "meta": {
+                "parent_id": null,
+                "title": "checkpoint guard",
+                "updated_at": "2099-01-01T00:00:00Z",
+                "compaction": null,
+                "provider_session_id": null,
+                "provider_key": null,
+                "model": null,
+                "subagent_model": null,
+                "improve_mode": null,
+                "autoreview_enabled": null,
+                "autojudge_enabled": null,
+                "is_canary": false,
+                "testing_build": null,
+                "working_dir": null,
+                "short_name": null,
+                "status": "Active",
+                "last_pid": null,
+                "last_active_at": null,
+                "is_debug": false,
+                "saved": false,
+                "save_label": null
+            },
+            "append_messages": [
+                {"id": "msg-j1", "role": "user", "content": [{"type": "text", "text": "JOURNAL ONE"}]},
+                {"id": "msg-j2", "role": "user", "content": [{"type": "text", "text": "JOURNAL TWO"}]},
+                {"id": "msg-j3", "role": "user", "content": [{"type": "text", "text": "JOURNAL THREE"}]}
+            ]
+        });
+        std::fs::write(&jpath, format!("{entry}\n")).expect("write journal entry");
+
+        // A handle whose in-RAM list is SHORTER than the journal: the shape an
+        // `Inspect` load produces (snapshot-only messages, journal untouched).
+        let mut stale = Session::load(session_id).expect("load");
+        stale.messages.truncate(1);
+        stale.save().expect("save the stale handle");
+
+        // The journal must still exist: it holds two messages the snapshot
+        // does not.
+        assert!(
+            jpath.exists() && std::fs::metadata(&jpath).expect("journal present").len() > 0,
+            "REGRESSION: the checkpoint DELETED a journal that held messages the snapshot \
+did not. Those messages now exist nowhere — total, silent loss."
+        );
+
+        crate::env::remove_var("JCODE_HOME");
+        Ok(())
+    }
+
     /// L-P2-1(b) closer: a clean load that replays journal entries must
     /// discard the journal, so a later clean quit cannot misread the same
     /// bytes as work-in-flight.

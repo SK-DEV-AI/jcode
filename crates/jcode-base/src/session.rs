@@ -1307,6 +1307,31 @@ pub(crate) fn journal_carries_messages_absent_from_snapshot(
     Some(false)
 }
 
+/// How many messages do the journal's entries contribute?
+///
+/// Returns `None` when the journal cannot be read or parsed — the caller
+/// then treats the journal as potentially holding work (fail noisy) rather
+/// than deleting it.
+///
+/// This is the count used by the `checkpoint_snapshot` guard: the snapshot
+/// about to be written must not be SHORTER than the journal it replaces, or
+/// deleting the journal destroys the only copy of the difference.
+pub(crate) fn journal_entry_message_count(journal_path: &Path) -> Option<usize> {
+    let body = std::fs::read_to_string(journal_path).ok()?;
+    let mut count = 0usize;
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let entry: serde_json::Value = serde_json::from_str(line).ok()?;
+        if let Some(messages) = entry.get("append_messages").and_then(|m| m.as_array()) {
+            count += messages.len();
+        }
+    }
+    Some(count)
+}
+
 /// A missing/unreadable journal, or a journal older than the snapshot
 /// it was already folded into, counts as no evidence (fail toward
 /// Closed: a crash label needs positive evidence, not absence of data).

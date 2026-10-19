@@ -404,6 +404,42 @@ impl Session {
         }
         self.guard_snapshot_shrink(snapshot_path, journal_path);
         self.trim_env_snapshots();
+        // CRITICAL (2026-10-19, `exec/session-file-audit/REPORT.md` §6 item #3):
+        // the snapshot is written from the IN-RAM vector, and the journal is
+        // then DELETED. If the in-RAM vector is missing messages the journal
+        // still holds, that write destroys the only other copy of them.
+        //
+        // When can that happen? A handle loaded with `LoadPurpose::Inspect`
+        // (or any loader that did not replay the journal) has a message list
+        // that is a SUBSET of what the journal holds, while
+        // `persist_state.messages_len` says "everything is durable". A
+        // checkpoint from that handle writes a short snapshot and deletes the
+        // journal — total, silent loss.
+        //
+        // The guard: before deleting the journal, confirm the snapshot we just
+        // wrote holds at least as many messages as the journal's entries
+        // contribute. If it does not, DO NOT delete the journal, and force the
+        // handle to full-dirty so the NEXT save writes a complete snapshot.
+        //
+        // The comparison is by COUNT, which is the conservative check: the
+        // snapshot must not be shorter than what it replaces.
+        let journal_message_count = Session::journal_entry_message_count(journal_path);
+        let snapshot_message_count = self.messages.len();
+        if let Some(journal_messages) = journal_message_count
+            && snapshot_message_count < journal_messages
+        {
+            crate::logging::warn(&format!(
+                "refusing to delete the journal for session {}: the snapshot holds \
+{snapshot_message_count} messages but the journal holds {journal_messages}. The journal is \
+kept and the next save will checkpoint a full snapshot.",
+                self.id
+            ));
+            // Keep the journal, and make sure the next save writes a COMPLETE
+            // snapshot rather than an append delta.
+            self.mark_messages_full_dirty();
+            self.reset_persist_state(true);
+            return Ok(());
+        }
         storage::write_json_fast(snapshot_path, self)?;
         if journal_path.exists() {
             let _ = std::fs::remove_file(journal_path);
