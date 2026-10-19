@@ -1,5 +1,30 @@
 use super::*;
 
+/// The log fields the recovery copy emits when it dropped blocks.
+///
+/// Same event name, same `phase=` marker and the same field names as the base
+/// crash-recovery copy (`crates/jcode-base/src/session/crash.rs`), so the two
+/// recovery paths can be grepped with ONE query. Extracted into a function so
+/// the shape is testable without scraping the log file.
+pub(super) fn recovery_copy_dropped_log_fields(
+    session_id: &str,
+    source_session_id: &str,
+    dropped_blocks: usize,
+) -> Vec<(String, String)> {
+    vec![
+        ("phase".to_string(), "recovery_copy_blocks_dropped".to_string()),
+        ("session_id".to_string(), session_id.to_string()),
+        ("source_session_id".to_string(), source_session_id.to_string()),
+        ("dropped_blocks".to_string(), dropped_blocks.to_string()),
+        (
+            "note".to_string(),
+            "provider-signed/encrypted blocks and inline images are not \
+carried into a recovery copy; the original session still has them"
+                .to_string(),
+        ),
+    ]
+}
+
 impl App {
     pub(super) fn ensure_provider_messages_hydrated(&mut self) {
         if !self.is_remote || !self.messages.is_empty() || self.session.messages.is_empty() {
@@ -753,7 +778,29 @@ impl App {
         repaired
     }
 
-    /// Rebuild current session into a new one without tool calls
+    /// Rebuild the current session into a new one, keeping the tool-driven
+    /// part of the transcript.
+    ///
+    /// HIGH (2026-10-19, `exec/recovery-copy-loss/REPORT.md` §3 item #8): this
+    /// path used to keep ONLY `ContentBlock::Text`, so every tool call, tool
+    /// result and reasoning block was silently dropped from the recovered
+    /// session — the same defect the base crash-recovery copy had
+    /// (`crates/jcode-base/src/session/crash.rs`), and the same one the audit
+    /// named as the SECOND site the #8 fix had to land in.
+    ///
+    /// The keep-list, the 2 KB tool-payload truncation and the dropped-count
+    /// log line below MIRROR `crash.rs` exactly (same block kinds, same
+    /// truncation, same `phase=` marker). The base crate does NOT expose a
+    /// shared helper for this (the keep-list is inline in the private
+    /// `recover_loaded_crashed_sessions`), so the rule is duplicated here.
+    /// If the two ever drift, the two recovery copies of the SAME session
+    /// would disagree about what it contains — hoist the rule into a shared
+    /// `jcode-base` helper and call it from both.
+    ///
+    /// The ORIGINAL session is not deleted, so this is a loss in the COPY, not
+    /// in the corpus — the user can open the original and see everything. But
+    /// the copy is what the recovery flow points the user at, so it must be a
+    /// faithful-ish copy.
     pub(super) fn recover_session_without_tools(&mut self) {
         let old_session = self.session.clone();
         let old_messages = old_session.messages.clone();
@@ -792,13 +839,74 @@ impl App {
             crate::side_panel::snapshot_for_session(&self.session.id).unwrap_or_default(),
         );
 
+        // The keep-list below MIRRORS `crates/jcode-base/src/session/crash.rs`
+        // (the base crash-recovery copy, fixed in commit `23690ea5d`). The
+        // blocks that are conversation are kept:
+        //   - Text, ToolUse, ToolResult, ReasoningTrace, ToolReference
+        // The blocks that are meaningless outside the original provider session
+        // (the copy clears the provider session id above, so signed/encrypted
+        // payloads cannot be replayed) or that are bulk (base64 images) are
+        // dropped.
+        //
+        // Tool inputs and results are TRUNCATED to a bounded size so a 40 MB
+        // tool payload does not bloat the copy.
+        const RECOVERY_BLOCK_MAX_CHARS: usize = 2 * 1024;
+        let mut dropped_blocks = 0usize;
         for msg in old_messages {
             let role = msg.role.clone();
-            let kept_blocks: Vec<ContentBlock> = msg
-                .content
-                .into_iter()
-                .filter(|block| matches!(block, ContentBlock::Text { .. }))
-                .collect();
+            let mut kept_blocks: Vec<ContentBlock> = Vec::new();
+            for block in msg.content {
+                match block {
+                    ContentBlock::Text { .. } => kept_blocks.push(block),
+                    ContentBlock::ToolUse {
+                        id,
+                        name,
+                        input,
+                        thought_signature,
+                    } => {
+                        let mut input = input;
+                        if input.to_string().len() > RECOVERY_BLOCK_MAX_CHARS {
+                            input = serde_json::json!({
+                                "truncated": true,
+                                "reason": "tool input exceeded the recovery copy limit",
+                                "original_bytes": input.to_string().len(),
+                            });
+                        }
+                        kept_blocks.push(ContentBlock::ToolUse {
+                            id,
+                            name,
+                            input,
+                            thought_signature,
+                        });
+                    }
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } => {
+                        let mut content = content;
+                        if content.len() > RECOVERY_BLOCK_MAX_CHARS {
+                            // Char-boundary-safe: the base copy calls
+                            // `String::truncate`, which PANICS when byte 2048 is
+                            // not a UTF-8 char boundary. The result is identical
+                            // for ASCII payloads (the overwhelmingly common case)
+                            // and differs only where the base would have
+                            // crashed, so the TUI path never panics mid-recovery.
+                            content = crate::util::truncate_str(&content, RECOVERY_BLOCK_MAX_CHARS)
+                                .to_string();
+                            content.push_str("... [truncated in the recovery copy]");
+                        }
+                        kept_blocks.push(ContentBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            is_error,
+                        });
+                    }
+                    ContentBlock::ToolReference { .. } => kept_blocks.push(block),
+                    ContentBlock::ReasoningTrace { .. } => kept_blocks.push(block),
+                    _ => dropped_blocks += 1,
+                }
+            }
             if kept_blocks.is_empty() {
                 continue;
             }
@@ -808,31 +916,44 @@ impl App {
                 timestamp: None,
                 tool_duration_ms: None,
             });
-            self.push_display_message(DisplayMessage {
-                role: match role {
-                    Role::User => "user".to_string(),
-                    Role::Assistant => "assistant".to_string(),
-                },
-                content: kept_blocks
-                    .iter()
-                    .filter_map(|b| match b {
-                        ContentBlock::Text { text, .. } => Some(text.clone()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                tool_calls: vec![],
-                duration_secs: None,
-                title: None,
-                tool_data: None,
-            });
             let _ = self.session.add_message(role, kept_blocks);
         }
         let _ = self.session.save();
 
+        // Render the recovered transcript through the CANONICAL renderer
+        // (`crate::session::render_messages`), the same one a normal resume
+        // uses. The tool calls and results the copy now holds therefore appear
+        // in the transcript exactly as they would in the original session,
+        // instead of a second, hand-rolled rendering rule that could drift.
+        for rendered in crate::session::render_messages(&self.session) {
+            self.push_display_message(DisplayMessage {
+                role: rendered.role,
+                content: rendered.content,
+                tool_calls: rendered.tool_calls,
+                duration_secs: None,
+                title: None,
+                tool_data: rendered.tool_data,
+            });
+        }
+
+        if dropped_blocks > 0 {
+            // Say how much was left out, so the copy is never silently degraded.
+            // Same event name, same `phase=` marker and the same field names as
+            // the base crash-recovery copy (`crates/jcode-base/src/session/crash.rs`).
+            crate::logging::event_warn(
+                "SESSION_PERSISTENCE",
+                recovery_copy_dropped_log_fields(
+                    &self.session.id,
+                    &old_session.id,
+                    dropped_blocks,
+                ),
+            );
+        }
+
         self.push_display_message(DisplayMessage::system(format!(
-            "Recovery complete. New session: {}. Tool calls stripped; context preserved.",
-            self.session.id
+            "Recovery complete. New session: {}. Tool calls and results preserved; \
+{} provider-bound block(s) dropped.",
+            self.session.id, dropped_blocks
         )));
         self.set_status_notice("Recovered session");
     }
