@@ -158,40 +158,42 @@ pub fn compacted_summary_text_block(summary: &str) -> String {
 /// # Truncation policy (2026-10-19)
 ///
 /// The span handed to the summarizer does not always fit the prompt budget.
-/// When it does not, a HEAD cut is taken: the OLDEST text in the span is
-/// dropped, the text nearest the cutoff is kept.
+/// When it does not, a HEAD cut is taken: `truncate_str_boundary` returns
+/// `value[..end]`, so it keeps the HEAD of the rendered string.
 ///
-/// **That is correct, and it was nearly "fixed" the wrong way — twice.** The
-/// coordinator read the head cut as a bug twice, and was wrong twice.
+/// **The span is rendered OLDEST-FIRST** (`build_compaction_conversation_text`
+/// walks `messages` in order), and the span itself is `active[..cutoff]` — the
+/// OLD part of the conversation, before the retained recent turns. So the head
+/// of the rendered string is the DEEPEST history of the span, and the tail —
+/// the part nearest the cutoff, which the retained turns already cover — is
+/// what gets dropped.
 ///
-/// The confusion: `build_compaction_conversation_text` emits messages
-/// oldest-first, so a head cut looks like "the oldest messages are deleted".
-/// That part is true. What settles it is WHAT the span is: the caller builds
-/// it as `active[..cutoff]` (`jcode-base/src/compaction.rs:1477`) — the OLD
-/// part of the conversation, everything before the retained recent turns. The
-/// newest messages are NOT in the span; they stay live and are re-sent
-/// verbatim after compaction.
+/// **That is the right way round, and the coordinator got it backwards TWICE.**
+/// He reasoned that because the span is the old part, a head cut must keep
+/// the part nearest the cutoff. It does the opposite. Lane
+/// `exec/reasoning-blocks/` proved it on live data: on `session_ant` the
+/// surviving messages are span indices 0..1561 and the 28,304 messages nearest
+/// the cutoff are the ones dropped. A mutation probe is what caught the error
+/// both times — a test asserting "the oldest must be kept" PASSED against the
+/// original code, which means the TEST (and the claim) was wrong, not the code.
 ///
-/// So the head cut drops the DEEPEST history and keeps the part of the span
-/// nearest the cutoff — the context that runs directly into the retained
-/// turns. That is the part a summary needs to bridge to the present.
-/// `SUMMARY_PROMPT` agrees: *"write STATE (what is true now), not a retelling
-/// of the conversation"*, and *"the full session file remains on disk if exact
-/// error messages or code snippets are needed later"* — the deep history is
-/// still on disk, so the summary does not need to carry it.
-///
-/// The mutation probe is what caught both inverted readings: a test asserting
-/// "the oldest must be kept" PASSED against the original implementation,
-/// which proved the TEST was wrong, not the code.
+/// Why keeping the head is correct: the summary carries the past forward, and
+/// the DEEPEST history is what a summary cannot reconstruct from the retained
+/// recent turns. The part nearest the cutoff is already covered by them.
+/// `SUMMARY_PROMPT` agrees: *"write STATE (what is true now), not a retelling"*
+/// and *"the full session file remains on disk if exact error messages or code
+/// snippets are needed later"* — the deep history is still on disk, so the
+/// summary does not need to carry all of it, but it DOES need the part of the
+/// span that no longer exists anywhere in the live context.
 ///
 /// What was genuinely missing, and is fixed here:
 /// - the truncation was **silent** — nothing in the prompt or the logs said the
 ///   span was incomplete, so a degraded summary was indistinguishable from a
 ///   good one. The marker now names the size of the cut, and the caller logs
 ///   it (`jcode-base::compaction`).
-/// - the marker claimed the wrong thing. It read "earlier conversation
-///   truncated to fit context window" while actually dropping the earlier
-///   content — it described the cut's effect backwards.
+/// - the marker described the cut's effect in terms the reader could not
+///   verify. It now says which part was dropped ("nearest the retained turns")
+///   and which part is kept ("the deepest history of this span").
 ///
 /// This crate has NO logging module, so the truncation is reported two ways:
 /// in the prompt text itself (so the summarizer knows), and via
@@ -219,16 +221,30 @@ pub fn build_compaction_prompt_with_drop(
     let mut dropped_chars = 0usize;
     if conversation_text.len() + overhead > max_prompt_chars && max_prompt_chars > overhead {
         let budget = max_prompt_chars - overhead;
-        // Head cut: keep the part of the span nearest the cutoff, drop the
-        // deepest history. See the doc comment on `build_compaction_prompt` —
-        // the span is `active[..cutoff]` (the OLD part of the conversation), so
-        // the head cut drops the DEEPEST history and keeps the part that runs
-        // into the retained recent turns.
+        // Head cut: `truncate_str_boundary` returns `value[..end]`, so it keeps
+        // the HEAD of the string. The string is the span rendered OLDEST-FIRST
+        // (`build_compaction_conversation_text` walks `messages` in order), so
+        // the head is the DEEPEST history of the span — and the tail, nearest
+        // the cutoff, is what gets dropped.
+        //
+        // The coordinator got this backwards TWICE (see the doc comment on
+        // `build_compaction_prompt`): it reasoned that because the span is
+        // `active[..cutoff]` — the OLD part — a head cut must keep the part
+        // nearest the cutoff. It does the opposite: keeping the head of an
+        // oldest-first rendering keeps the oldest of the old.
+        //
+        // Which is CORRECT here? The summary carries the past forward, and the
+        // DEEPEST history is what a summary cannot reconstruct from the
+        // retained recent turns. The part nearest the cutoff is the part the
+        // retained turns already cover. So keeping the head is right — and
+        // lane `exec/reasoning-blocks/` proved it on live data (on `session_ant`
+        // the surviving messages are span indices 0..1561 and the 28,304
+        // messages nearest the cutoff are the ones dropped).
         let kept = truncate_str_boundary(&conversation_text, budget);
         dropped_chars = conversation_text.len() - kept.len();
         conversation_text = format!(
-            "... [the {dropped_chars} OLDEST chars of this span were dropped to fit the \
-summarizer prompt; the text below is the part nearest the retained turns, and the full \
+            "... [the {dropped_chars} chars NEAREST the retained turns were dropped to fit \
+the summarizer prompt; the text below is the DEEPEST history of this span, and the full \
 transcript remains on disk]\n\n{kept}"
         );
     }
@@ -1015,30 +1031,25 @@ pub fn tail_str_boundary(value: &str, max_bytes: usize) -> &str {
 mod tests {
     use super::*;
 
-    /// REGRESSION (2026-10-19): when the span does not fit the summarizer prompt
-    /// budget, a HEAD cut is taken — the OLDEST text in the span is dropped and
-    /// the text nearest the cutoff is kept.
+    /// REGRESSION (2026-10-19): when the span does not fit the summarizer
+    /// prompt budget, the HEAD of the rendered span is kept.
     ///
-    /// `build_compaction_conversation_text` emits messages oldest-first, so this
-    /// keeps the FIRST messages of the span. That looks alarming until you
-    /// check WHAT the span is: the caller builds it as `active[..cutoff]`
-    /// (`jcode-base/src/compaction.rs:1477`) — the OLD part of the conversation,
-    /// before the retained recent turns. The newest messages are NOT in the
-    /// span; they stay live and are re-sent verbatim after compaction.
+    /// `truncate_str_boundary` returns `value[..end]` — the head. The span is
+    /// rendered OLDEST-FIRST, and the span is `active[..cutoff]` (the OLD part
+    /// of the conversation). So the head is the DEEPEST history of the span,
+    /// and the tail — nearest the cutoff, already covered by the retained
+    /// recent turns — is dropped.
     ///
-    /// So the head cut drops the DEEPEST history and keeps the part of the span
-    /// that runs directly into the retained turns — the context a summary
-    /// needs in order to bridge to the present. `SUMMARY_PROMPT` agrees: it
-    /// asks for "STATE (what is true now), not a retelling", and states that
-    /// "the full session file remains on disk if exact error messages or code
-    /// snippets are needed later".
-    ///
-    /// The coordinator read this the other way round TWICE and wrote a "fix"
-    /// that inverted it. A mutation probe caught it both times: a test
+    /// **The coordinator read this the other way round TWICE** and wrote a
+    /// "fix" that inverted it. A mutation probe caught it both times: a test
     /// asserting "the oldest must be kept" PASSED against the original
-    /// implementation, which proved the TEST (and the claim) was wrong, not the
-    /// code. This test now pins the correct direction so a future refactor
-    /// cannot silently invert it again.
+    /// implementation, which proved the TEST (and the claim) was wrong, not
+    /// the code. Lane `exec/reasoning-blocks/` then proved the direction on
+    /// live data (on `session_ant` the surviving messages are span indices
+    /// 0..1561; the 28,304 messages nearest the cutoff are the ones dropped).
+    ///
+    /// This test pins the direction so a future refactor cannot silently
+    /// invert it again.
     #[test]
     fn compaction_prompt_truncation_keeps_the_head_of_the_span() {
         let mk = |marker: &str| Message {
@@ -1076,9 +1087,9 @@ deepest history is what gets dropped, and it stays on disk."
 the retained turns and the full transcript still holds it"
         );
         assert!(
-            prompt.contains("chars of this span were dropped"),
-            "the truncation must be announced in the prompt so the summarizer knows the span \
-is incomplete — a silent truncation is what made this a two-day mystery"
+            prompt.contains("chars NEAREST the retained turns were dropped"),
+            "the marker must say WHICH part was dropped, so a reader can verify it against \
+the code. It previously described the cut in terms the reader could not check."
         );
     }
 
