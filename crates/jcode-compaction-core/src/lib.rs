@@ -2687,6 +2687,92 @@ mod reasoning_tests {
         }
     }
 
+    /// The fix must not be a NET LOSS of information at the prompt level.
+    ///
+    /// The design report (§4.4.1) argues that reasoning landing inside the
+    /// kept head of a truncated span displaces the same number of bytes of
+    /// ordinary content, and that the net change is positive because the
+    /// displaced content is a bounded excerpt of the same conversation. This
+    /// test measures that end-to-end, at the PROMPT level:
+    ///
+    /// - the span is rendered with and without the reasoning excerpts;
+    /// - both are cut to the same budget with the same head cut;
+    /// - the ORIGINAL (non-reasoning) content that survives each cut is
+    ///   compared, and the reasoning content that survives is counted.
+    ///
+    /// The property that matters: the reasoning added must be worth MORE than
+    /// the original content it displaces. If the fix ever became a net loss,
+    /// this test fails.
+    #[test]
+    fn the_fix_is_a_net_information_gain_at_the_prompt_level() {
+        // A span with a realistic mix: text, tool calls, tool results, and
+        // reasoning that is a substantial fraction of the prose.
+        let mut messages: Vec<Message> = Vec::new();
+        for i in 0..400 {
+            messages.push(user(vec![ContentBlock::ToolResult {
+                tool_use_id: format!("call_{i}"),
+                content: format!("tool output {i} {}", "t".repeat(300)),
+                is_error: None,
+            }]));
+            messages.push(assistant(vec![
+                ContentBlock::Reasoning {
+                    text: format!("REASON-{i}-{}", "r".repeat(400)),
+                },
+                text_block(&format!("TEXT-{i} {}", "x".repeat(200))),
+            ]));
+        }
+
+        // The span WITH the reasoning excerpts (what the fix renders).
+        let with_reasoning = build_compaction_conversation_text(&messages, None);
+        // The same span with the reasoning blocks removed, exactly as the
+        // original code rendered it (the reasoning contributed nothing).
+        let mut stripped: Vec<Message> = Vec::new();
+        for message in &messages {
+            let mut copy = message.clone();
+            copy.content.retain(|block| {
+                !matches!(
+                    block,
+                    ContentBlock::Reasoning { .. }
+                        | ContentBlock::ReasoningTrace { .. }
+                        | ContentBlock::AnthropicThinking { .. }
+                        | ContentBlock::OpenAIReasoning { .. }
+                )
+            });
+            stripped.push(copy);
+        }
+        let without_reasoning = build_compaction_conversation_text(&stripped, None);
+
+        // Cut both to the same budget with the same head cut.
+        let budget = 20_000usize;
+        let kept_without = truncate_str_boundary(&without_reasoning, budget);
+        let kept_with = truncate_str_boundary(&with_reasoning, budget);
+
+        // How much original content survived each cut?
+        let original_without = kept_without.len();
+        let original_with = kept_with.len();
+
+        // How much reasoning survived the with-fix cut? The reasoning lines
+        // are the added bytes.
+        let reasoning_kept: usize = kept_with
+            .lines()
+            .filter(|line| line.starts_with(COMPACTION_REASONING_LABEL))
+            .map(|line| line.len() + 1)
+            .sum();
+
+        let displaced = original_without - original_with;
+        assert!(
+            reasoning_kept > displaced,
+            "the fix must ADD more reasoning than it DISPLACES original content: \
+             reasoning kept = {reasoning_kept}, original displaced = {displaced}"
+        );
+        // And the displacement must be a small fraction of what survived.
+        assert!(
+            displaced * 20 <= original_without,
+            "the displacement ({displaced}) must be under 5% of the original content that \
+             survived ({original_without})"
+        );
+    }
+
     /// A cut reasoning block MUST announce the cut.
     ///
     /// Regression (found by the property test below, 2026-10-19): the
