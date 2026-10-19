@@ -1285,6 +1285,100 @@ found no backup in {:?}",
         Ok(())
     }
 
+    /// REGRESSION (2026-10-19, CRITICAL): a caller that only READS a session
+    /// must never truncate its journal.
+    ///
+    /// `Session::load` is the loader ~90% of call sites use. It used to be
+    /// hard-wired to `LoadPurpose::Restore`, which means "this handle owns the
+    /// transcript and will save it" — so truncating the replayed journal is
+    /// safe. But at least nine callers load a session, read it, and drop the
+    /// handle without ever saving: `conversation_search`, `replay`,
+    /// `discover`, `agentgrep/context`, `ambient/prompt`, `session_picker`,
+    /// `workspace_client`, `tui_launch`. For those, the journal was truncated
+    /// and the replayed messages existed only in RAM with nothing to write
+    /// them back — silent, deterministic data loss triggered by an ordinary
+    /// tool call (`exec/persistence-audit/REPORT.md` §1 H1).
+    ///
+    /// This test FAILS if `Session::load` is changed back to `Restore`.
+    #[test]
+    fn a_read_only_load_never_truncates_the_journal() -> anyhow::Result<()> {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir()?;
+        crate::env::set_var("JCODE_HOME", temp.path());
+        std::fs::create_dir_all(temp.path().join("sessions"))?;
+
+        let session_id = "session_read_only_load";
+        let mut session = Session::create_with_id(
+            session_id.to_string(),
+            None,
+            Some("read only load".to_string()),
+        );
+        session.status = SessionStatus::Active;
+        session.add_message(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "seed".to_string(),
+                cache_control: None,
+            }],
+        );
+        session.save().expect("initial snapshot");
+
+        // A journal carrying a REAL message, as a crashed process would leave.
+        let jpath = crate::session::session_journal_path(session_id).expect("journal path");
+        let entry = serde_json::json!({
+            "meta": {
+                "parent_id": null,
+                "title": "read only load",
+                "updated_at": "2099-01-01T00:00:00Z",
+                "compaction": null,
+                "provider_session_id": null,
+                "provider_key": null,
+                "model": null,
+                "subagent_model": null,
+                "improve_mode": null,
+                "autoreview_enabled": null,
+                "autojudge_enabled": null,
+                "is_canary": false,
+                "testing_build": null,
+                "working_dir": null,
+                "short_name": null,
+                "status": "Active",
+                "last_pid": null,
+                "last_active_at": null,
+                "is_debug": false,
+                "saved": false,
+                "save_label": null
+            },
+            "append_messages": [{
+                "id": "msg-readonly-1",
+                "role": "user",
+                "content": [{"type": "text", "text": "THE READ-ONLY MESSAGE"}]
+            }]
+        });
+        std::fs::write(&jpath, format!("{entry}\n")).expect("write journal entry");
+
+        // The read-only path: load, read, drop. No save anywhere.
+        let loaded = Session::load(session_id).expect("read-only load");
+        assert!(
+            loaded.messages.iter().any(|m| m.content.iter().any(|b| matches!(
+                b,
+                ContentBlock::Text { text, .. } if text.contains("THE READ-ONLY MESSAGE")
+            ))),
+            "precondition: the journal message was replayed into memory"
+        );
+        drop(loaded);
+
+        assert!(
+            jpath.exists() && std::fs::metadata(&jpath).expect("journal present").len() > 0,
+            "REGRESSION: a read-only load TRUNCATED the journal. The replayed messages now \
+exist only in RAM and nothing will write them back — the next crash loses them \
+permanently. `Session::load` must default to `LoadPurpose::Inspect`."
+        );
+
+        crate::env::remove_var("JCODE_HOME");
+        Ok(())
+    }
+
     /// L-P2-1(b) closer: a clean load that replays journal entries must
     /// discard the journal, so a later clean quit cannot misread the same
     /// bytes as work-in-flight.

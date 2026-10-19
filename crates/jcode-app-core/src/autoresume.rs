@@ -458,7 +458,12 @@ pub fn evaluate_candidate(
     enabled: bool,
     boot_budget: usize,
 ) -> Option<AutoResumeRecord> {
-    let mut session = match Session::load(session_id) {
+    // EXPLICIT `Restore`: this handle is SAVED below (`detect_crash` stamps the
+    // status and `session.save()` persists it), so it owns the transcript and
+    // may truncate the replayed journal. `Session::load` is deliberately
+    // `Inspect` so read-only callers cannot lose data, so a caller that
+    // writes must ask for `Restore` by name.
+    let mut session = match Session::load_for_restore(session_id) {
         Ok(session) => session,
         Err(error) => {
             crate::logging::warn(&format!(
