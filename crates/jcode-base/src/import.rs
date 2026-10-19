@@ -1013,7 +1013,10 @@ fn finalize_imported_session(
     // Never overwrite a jcode-side continuation with a shorter external
     // transcript. This protection applies to every importer, not only Claude.
     if crate::session::session_exists(&session.id)
-        && let Ok(mut existing) = Session::load(&session.id)
+        // EXPLICIT `Restore`: this handle is SAVED below, so it owns the transcript.
+        // `Session::load` is `Inspect` (read-only callers must not truncate a
+        // journal), so a live-handle site must ask for `Restore` by name.
+        && let Ok(mut existing) = Session::load_for_restore(&session.id)
         && existing.messages.len() > session.messages.len()
     {
         if normalize_imported_history(&mut existing, false) {

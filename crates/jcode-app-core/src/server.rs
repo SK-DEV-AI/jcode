@@ -968,7 +968,11 @@ impl Server {
 
         for session_id in sessions_to_restore {
             stats.candidates += 1;
-            let session = match crate::session::Session::load(&session_id) {
+            // EXPLICIT `Restore`: the handle goes to `Agent::new_with_session`, which
+            // OWNS the transcript and saves it. `Session::load` is deliberately
+            // `Inspect` so read-only callers cannot lose data, so a live-handle
+            // site must ask for `Restore` by name.
+            let session = match crate::session::Session::load_for_restore(&session_id) {
                 Ok(session) => session,
                 Err(error) => {
                     stats.failed_to_load += 1;
@@ -1364,7 +1368,10 @@ impl Server {
     /// place to run. Registers the same interrupt/shutdown plumbing the reload
     /// recovery path does.
     async fn restore_crashed_session_agent(&self, session_id: &str) -> anyhow::Result<()> {
-        let session = crate::session::Session::load(session_id)?;
+        // EXPLICIT `Restore`: the handle becomes a live `Agent` that owns the
+        // transcript and saves it. `Session::load` is `Inspect` (read-only
+        // callers must not truncate a journal), so a live-handle site asks by name.
+        let session = crate::session::Session::load_for_restore(session_id)?;
         let provider = self.provider.fork();
         let registry = crate::tool::Registry::new(provider.clone()).await;
         if session.is_canary {

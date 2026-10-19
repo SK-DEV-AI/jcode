@@ -1503,7 +1503,10 @@ pub fn run_session_rename_command(
     json: bool,
 ) -> Result<()> {
     let resolved_id = session::find_session_by_name_or_id(session_ref)?;
-    let mut session = session::Session::load(&resolved_id)?;
+    // EXPLICIT `Restore`: this handle is SAVED below, so it owns the transcript.
+        // `Session::load` is `Inspect` (read-only callers must not truncate a
+        // journal), so a live-handle site must ask for `Restore` by name.
+        let mut session = session::Session::load_for_restore(&resolved_id)?;
 
     if clear {
         session.rename_title(None);

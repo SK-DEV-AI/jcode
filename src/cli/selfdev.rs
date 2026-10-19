@@ -108,7 +108,10 @@ pub async fn run_self_dev(should_build: bool, resume_session: Option<String>) ->
     startup_profile::mark("selfdev_session_create");
     let is_resume = resume_session.is_some();
     let session_id = if let Some(id) = resume_session {
-        if let Ok(mut session) = session::Session::load(&id)
+        // EXPLICIT `Restore`: this handle is SAVED below, so it owns the transcript.
+        // `Session::load` is `Inspect` (read-only callers must not truncate a
+        // journal), so a live-handle site must ask for `Restore` by name.
+        if let Ok(mut session) = session::Session::load_for_restore(&id)
             && !session.is_canary
         {
             session.set_canary("self-dev");

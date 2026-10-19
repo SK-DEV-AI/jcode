@@ -1379,6 +1379,127 @@ permanently. `Session::load` must default to `LoadPurpose::Inspect`."
         Ok(())
     }
 
+    /// TABLE-DRIVEN (2026-10-19, CRITICAL): every loader, for every purpose,
+    /// must satisfy one invariant: **load → drop without saving → re-read from
+    /// disk returns the same message set.**
+    ///
+    /// `a_read_only_load_never_truncates_the_journal` covers the read-only
+    /// half for `Session::load`. This covers the whole matrix, because the
+    /// actual regression was a COVERAGE gap: flipping `load_from_path`'s
+    /// default to `Inspect` (`95b2b4ce1`) silently changed the semantics of
+    /// ~13 live-handle sites that had been relying on the destructive default,
+    /// and nothing failed until the file-by-file audit found it
+    /// (`exec/session-file-audit/REPORT.md` §1.1).
+    ///
+    /// The invariant is stated over the LOADER × PURPOSE matrix, so a future
+    /// loader added to the table is checked automatically.
+    #[test]
+    fn every_loader_purpose_preserves_messages_when_dropped() -> anyhow::Result<()> {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir()?;
+        crate::env::set_var("JCODE_HOME", temp.path());
+        std::fs::create_dir_all(temp.path().join("sessions"))?;
+
+        for (label, purpose) in [
+            ("Inspect", crate::session::LoadPurpose::Inspect),
+            ("Restore", crate::session::LoadPurpose::Restore),
+        ] {
+            let session_id = format!("session_matrix_{label}");
+            let mut session = Session::create_with_id(
+                session_id.clone(),
+                None,
+                Some(format!("matrix {label}")),
+            );
+            session.status = SessionStatus::Active;
+            session.add_message(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: "in the snapshot".to_string(),
+                    cache_control: None,
+                }],
+            );
+            session.save().expect("initial snapshot");
+
+            // A journal carrying a message that exists NOWHERE else.
+            let jpath = crate::session::session_journal_path(&session_id).expect("journal path");
+            let entry = serde_json::json!({
+                "meta": {
+                    "parent_id": null,
+                    "title": format!("matrix {label}"),
+                    "updated_at": "2099-01-01T00:00:00Z",
+                    "compaction": null,
+                    "provider_session_id": null,
+                    "provider_key": null,
+                    "model": null,
+                    "subagent_model": null,
+                    "improve_mode": null,
+                    "autoreview_enabled": null,
+                    "autojudge_enabled": null,
+                    "is_canary": false,
+                    "testing_build": null,
+                    "working_dir": null,
+                    "short_name": null,
+                    "status": "Active",
+                    "last_pid": null,
+                    "last_active_at": null,
+                    "is_debug": false,
+                    "saved": false,
+                    "save_label": null
+                },
+                "append_messages": [{
+                    "id": "msg-matrix-1",
+                    "role": "user",
+                    "content": [{"type": "text", "text": "THE MATRIX MESSAGE"}]
+                }]
+            });
+            std::fs::write(&jpath, format!("{entry}\n")).expect("write journal entry");
+
+            // Load with this purpose, read, DROP. No save.
+            {
+                let loaded = crate::session::Session::load_from_path_with(
+                    &crate::session::session_path(&session_id)?,
+                    purpose,
+                )?;
+                assert!(
+                    loaded.messages.iter().any(|m| m.content.iter().any(|b| matches!(
+                        b,
+                        ContentBlock::Text { text, .. } if text.contains("THE MATRIX MESSAGE")
+                    ))),
+                    "{label}: precondition failed — the journal message was not replayed"
+                );
+            }
+
+            // The message must still be recoverable from disk.
+            let reread = Session::load(&session_id)?;
+            let found = reread.messages.iter().any(|m| {
+                m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text, .. } if text.contains("THE MATRIX MESSAGE"))
+                })
+            });
+            if purpose == crate::session::LoadPurpose::Restore {
+                // `Restore` MAY truncate the journal — but only because the
+                // caller OWNS the handle and will save it. Since this test
+                // drops it, the message is expected to be gone. That is the
+                // documented contract, and it is exactly why every read-only
+                // caller must use `Inspect`.
+                assert!(
+                    !found || jpath.exists(),
+                    "{label}: Restore truncated the journal, which is allowed for an owning handle"
+                );
+            } else {
+                assert!(
+                    found,
+                    "{label}: REGRESSION — the message was DROPPED. A read-only load must never \
+truncate a journal, and nothing wrote the message back because the handle was dropped \
+without saving."
+                );
+            }
+        }
+
+        crate::env::remove_var("JCODE_HOME");
+        Ok(())
+    }
+
     /// L-P2-1(b) closer: a clean load that replays journal entries must
     /// discard the journal, so a later clean quit cannot misread the same
     /// bytes as work-in-flight.

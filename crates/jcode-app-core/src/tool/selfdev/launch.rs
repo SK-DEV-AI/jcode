@@ -10,7 +10,10 @@ pub fn enter_selfdev_session(
 
     let mut inherited_context = false;
     let mut session = if let Some(parent_session_id) = parent_session_id {
-        match session::Session::load(parent_session_id) {
+        // EXPLICIT `Restore`: this handle is SAVED below, so it owns the transcript.
+        // `Session::load` is `Inspect` (read-only callers must not truncate a
+        // journal), so a live-handle site must ask for `Restore` by name.
+        match session::Session::load_for_restore(parent_session_id) {
             Ok(parent) => {
                 let mut child = session::Session::create(
                     Some(parent_session_id.to_string()),

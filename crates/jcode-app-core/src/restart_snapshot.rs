@@ -142,7 +142,10 @@ pub fn capture_current_snapshot() -> Result<RestartSnapshot> {
             continue;
         }
 
-        let Ok(mut session) = crate::session::Session::load(&session_id) else {
+        // EXPLICIT `Restore`: this handle is SAVED below, so it owns the transcript.
+        // `Session::load` is `Inspect` (read-only callers must not truncate a
+        // journal), so a live-handle site must ask for `Restore` by name.
+        let Ok(mut session) = crate::session::Session::load_for_restore(&session_id) else {
             continue;
         };
 
