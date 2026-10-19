@@ -44,6 +44,10 @@ mod memory_profile;
 mod model;
 mod parallel_messages;
 mod persistence;
+// The journal guard in `session.rs` (`discard_replayed_journal`) backs the
+// journal up before truncating it, and reuses this helper so there is ONE
+// backup-naming convention (and one retention/prune path) rather than two.
+pub(super) use persistence::pre_wipe_backup_path_for_journal;
 pub mod prewarm;
 mod render;
 mod storage_paths;
@@ -1475,7 +1479,7 @@ fn journal_has_unsaved_entries(session_id: &str) -> bool {
         if replayed_messages > 0 {
             // The backup helper lives beside the other snapshot/journal guards
             // in the `persistence` sibling module.
-            let backup_path = crate::session::persistence::pre_wipe_backup_path_for_journal(
+            let backup_path = pre_wipe_backup_path_for_journal(
                 &journal_path,
                 Utc::now().timestamp_millis(),
             );

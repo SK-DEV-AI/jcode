@@ -272,7 +272,7 @@ fn replay_journal_lines(
 /// `discard_replayed_journal` in `session.rs` therefore reaches it through here.
 /// One definition means one naming scheme AND one prune/retention path
 /// (`prune_old_session_backups`) rather than two that can drift.
-pub(super) fn pre_wipe_backup_path_for_journal(path: &Path, timestamp: i64) -> PathBuf {
+pub(crate) fn pre_wipe_backup_path_for_journal(path: &Path, timestamp: i64) -> PathBuf {
     Session::pre_wipe_backup_path(path, timestamp)
 }
 
