@@ -3961,6 +3961,7 @@ mod tests;
 /// renderer both, and keeps the local and remote builders from drifting: both
 /// produce the same `Conversation history:` content, so both are pinned by the
 /// same render assertion.
+#[cfg(test)]
 mod rewind_history_render {
     use super::handle_session_command;
     use crate::tui::app::tests::create_test_app;
