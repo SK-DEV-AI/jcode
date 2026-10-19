@@ -41,7 +41,7 @@ pub const COMPACTION_TOOL_RESULT_MAX_CHARS: usize = 500;
 
 /// Max chars RENDERED for a single reasoning block in the summarizer's span.
 ///
-/// This bounds the WHOLE rendered block — the `[reasoning] ` label on every
+/// This bounds the WHOLE rendered block — the reasoning label on every
 /// line, the body, and the `... (truncated)` marker. It is therefore also the
 /// worst-case cost of one reasoning block to the summarizer's prompt.
 ///
@@ -122,10 +122,11 @@ appeared — never paraphrase an identifier.
   security-relevant instructions — copied WORD FOR WORD. These must survive
   compaction unchanged; do not summarize them away.
 
-Reasoning is included in the transcript below, marked `[reasoning]`. It is the
-model's own earlier deliberation, not user or tool text: extract from it the
-DECISION it reached, the FACT it proved, and the ALTERNATIVE it rejected — put
-those in Decisions / Discoveries / Failed attempts. Do not retell the thinking.
+Reasoning is included in the transcript below, marked `[Model reasoning]`. It
+is the model's own earlier deliberation, not user or tool text: extract from
+it the DECISION it reached, the FACT it proved, and the ALTERNATIVE it
+rejected — put those in Decisions / Discoveries / Failed attempts.
+Do not retell the thinking.
 
 Be concise but preserve important details. The full session file remains on disk
 if exact error messages or code snippets are needed later."#;
@@ -389,6 +390,51 @@ pub fn build_compaction_conversation_text(
     conversation_text
 }
 
+/// The marker that labels a reasoning excerpt in the summarizer's span.
+///
+/// The span is a flat text blob whose structure is carried entirely by
+/// LINE-LEADING markers, and EVERY other source of text in it is rendered
+/// verbatim: user text, assistant text, tool inputs, and tool results (which
+/// are arbitrary program output — file contents, log lines, other agents'
+/// transcripts).
+///
+/// So a marker is only safe if it cannot occur in the text it is meant to
+/// distinguish. Measured over 3,191,189 non-empty lines of user text, tool
+/// input and tool output in the live corpus:
+///
+/// | marker | collisions |
+/// |---|---|
+/// | `**User:**` / `**Assistant:**` / `[Tool:` / `[Result:` / `[Image]` | **0** |
+/// | `[reasoning]` | **349** |
+/// | `[Model reasoning]` | **0** |
+///
+/// The original `[reasoning]` label collided 349 times: other agents'
+/// transcripts serialise reasoning blocks as `[reasoning] {"type": "reasoning",
+/// ...}`, and those lines reached a real compaction span 251 times — in the
+/// worst session, 34 FAKE reasoning lines against 24 real ones. The
+/// summarizer would have read the fake ones as deliberation, and the
+/// `SUMMARY_PROMPT` instruction that names the marker would have applied to
+/// text that was not reasoning at all.
+///
+/// `[Model reasoning]` meets the bar the existing markers already meet, and
+/// the capital `M` makes it read as a proper noun for a distinct span
+/// element.
+///
+/// This is the BARE marker (no trailing space). The label that prefixes a
+/// reasoning line is [`COMPACTION_REASONING_LABEL`].
+pub const COMPACTION_REASONING_MARKER: &str = "[Model reasoning]";
+
+/// The prefix every rendered reasoning line carries.
+///
+/// It is [`COMPACTION_REASONING_MARKER`] plus a space. The two are separate
+/// constants because the bare marker is what the `SUMMARY_PROMPT` names (mid
+/// sentence, no trailing space) and what a consumer would match on, while the
+/// label is what the renderer writes. A test pins them together.
+pub const COMPACTION_REASONING_LABEL: &str = "[Model reasoning] ";
+
+/// The truncation marker appended to a reasoning excerpt that was cut.
+pub const COMPACTION_REASONING_TRUNCATED: &str = "[Model reasoning] ... (truncated)";
+
 /// Reasoning blocks that carry no information, only a provider placeholder.
 ///
 /// Matched by EXACT match on the whole trimmed, lowercased payload. A
@@ -423,7 +469,7 @@ const REASONING_PLACEHOLDERS: &[&str] = &[
 /// **Every line of the body is labelled.** 79.3% of the substantive reasoning
 /// blocks in the live corpus are multi-line, which is ~110,000 continuation
 /// lines. The span is a LINE-ORIENTED format and `SUMMARY_PROMPT` tells the
-/// summarizer that a `[reasoning]` marker means "the model's own earlier
+/// summarizer that the reasoning marker means "the model's own earlier
 /// deliberation" — so an unlabelled continuation line is indistinguishable
 /// from plain assistant prose, and the summarizer may narrate it. That is
 /// exactly the failure the label exists to prevent.
@@ -438,8 +484,8 @@ const REASONING_PLACEHOLDERS: &[&str] = &[
 /// labels and truncation marker included: one reasoning block costs at most
 /// that many characters of the summarizer's prompt.
 fn push_reasoning_excerpt(out: &mut String, text: &str) {
-    const LABEL: &str = "[reasoning] ";
-    const TRUNCATED: &str = "[reasoning] ... (truncated)";
+    const LABEL: &str = COMPACTION_REASONING_LABEL;
+    const TRUNCATED: &str = COMPACTION_REASONING_TRUNCATED;
 
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -461,7 +507,7 @@ fn push_reasoning_excerpt(out: &mut String, text: &str) {
     for line in trimmed.lines() {
         if line.trim().is_empty() {
             // A blank body line is a PARAGRAPH BREAK, not content. Rendering
-            // it as `[reasoning] ` would emit a labelled-but-empty line: pure
+            // it as the label would emit a labelled-but-empty line: pure
             // prompt noise, and 12 chars of budget each. Measured on the live
             // corpus, 37.8% of all reasoning body lines are blank (48,165 of
             // them), so this is not a rare shape.
@@ -1302,7 +1348,7 @@ the code. It previously described the cut in terms the reader could not check."
     /// SUMMARY_PROMPT.len() + 50`, so a literal budget (this test used a bare
     /// `2000`) silently disables the whole truncation path the moment
     /// `SUMMARY_PROMPT` grows. The prompt grew by 316 chars when the
-    /// `[reasoning]` instruction was added (2026-10-19), and the hard-coded
+    /// reasoning instruction was added (2026-10-19), and the hard-coded
     /// 2000 fell below the 2048 overhead — so the test failed for a reason
     /// that had nothing to do with the truncation logic.
     ///
@@ -1895,8 +1941,8 @@ mod reasoning_tests {
     fn reasoning_line(rendered: &str) -> &str {
         rendered
             .lines()
-            .find(|line| line.starts_with("[reasoning] "))
-            .expect("no [reasoning] line in the rendered span")
+            .find(|line| line.starts_with(COMPACTION_REASONING_LABEL))
+            .expect("no reasoning line in the rendered span")
     }
 
     /// REQ 1a: a `Reasoning` block's text REACHES the rendered span.
@@ -1910,7 +1956,7 @@ mod reasoning_tests {
         let rendered = build_compaction_conversation_text(&messages, None);
 
         assert!(
-            rendered.contains("[reasoning] "),
+            rendered.contains(COMPACTION_REASONING_LABEL),
             "the reasoning block rendered as nothing — the summarizer cannot see the 'why': {rendered}"
         );
         assert!(
@@ -1946,7 +1992,7 @@ mod reasoning_tests {
             rendered.len()
         );
         assert!(
-            rendered.contains("[reasoning] ... (truncated)"),
+            rendered.contains(COMPACTION_REASONING_TRUNCATED),
             "a truncated block must say so: {rendered}"
         );
     }
@@ -2047,7 +2093,7 @@ mod reasoning_tests {
                 "the placeholder {placeholder:?} must contribute ZERO characters"
             );
             assert!(
-                !rendered.contains("[reasoning]"),
+                !rendered.contains(COMPACTION_REASONING_MARKER),
                 "the placeholder {placeholder:?} must not be rendered: {rendered}"
             );
         }
@@ -2172,7 +2218,7 @@ mod reasoning_tests {
             "the dropped count must still be reported: {prompt}"
         );
         assert!(
-            prompt.contains("[reasoning] "),
+            prompt.contains(COMPACTION_REASONING_LABEL),
             "the reasoning must reach the summarizer prompt: {prompt}"
         );
         assert!(
@@ -2207,7 +2253,7 @@ mod reasoning_tests {
         let rendered = build_compaction_conversation_text(&messages, None);
         let reasoning_chars: usize = rendered
             .lines()
-            .filter(|line| line.starts_with("[reasoning] "))
+            .filter(|line| line.starts_with(COMPACTION_REASONING_LABEL))
             .map(|line| line.len())
             .sum();
 
@@ -2230,14 +2276,14 @@ mod reasoning_tests {
     #[test]
     fn summary_prompt_tells_the_summarizer_how_to_use_reasoning() {
         assert!(
-            SUMMARY_PROMPT.contains("[reasoning]"),
+            SUMMARY_PROMPT.contains(COMPACTION_REASONING_MARKER),
             "the prompt must name the marker the span uses"
         );
         assert!(
             SUMMARY_PROMPT.contains("Do not retell the thinking"),
             "the prompt must forbid retelling the deliberation — the summary is a STATE \
              document, and narrating the thinking is exactly the failure mode the \
-             `[reasoning]` label invites"
+             reasoning label invites"
         );
         assert!(
             SUMMARY_PROMPT.contains("Decisions") && SUMMARY_PROMPT.contains("Discoveries"),
@@ -2271,12 +2317,12 @@ mod reasoning_tests {
         );
     }
 
-    /// EVERY line of a multi-line reasoning block must carry the `[reasoning]`
+    /// EVERY line of a multi-line reasoning block must carry the reasoning
     /// label.
     ///
     /// The span is a LINE-ORIENTED format (`[Tool: ...]`, `[Result: ...]`,
     /// `[Image]`, `**User:**`), and the prompt tells the summarizer that a
-    /// `[reasoning]` marker means "the model's own earlier deliberation". A
+    /// reasoning marker means "the model's own earlier deliberation". A
     /// multi-line body rendered as a labelled first line plus UNLABELLED
     /// continuation lines breaks that contract: the continuation lines are
     /// indistinguishable from plain assistant prose, so the summarizer may
@@ -2300,7 +2346,7 @@ mod reasoning_tests {
 
         let reasoning_lines: Vec<&str> = rendered
             .lines()
-            .filter(|line| line.starts_with("[reasoning] "))
+            .filter(|line| line.starts_with(COMPACTION_REASONING_LABEL))
             .collect();
 
         assert_eq!(
@@ -2311,7 +2357,7 @@ mod reasoning_tests {
         for (line, body) in reasoning_lines.iter().zip(body_lines.iter()) {
             assert_eq!(
                 *line,
-                format!("[reasoning] {body}"),
+                format!("{COMPACTION_REASONING_LABEL}{body}"),
                 "the body line must be labelled with the marker: {rendered}"
             );
         }
@@ -2385,12 +2431,12 @@ mod reasoning_tests {
     /// first line.
     ///
     /// A body of many short lines is much more than `CAP` characters once
-    /// every line carries the `[reasoning] ` label, so the bound has to be
+    /// every line carries the reasoning label, so the bound has to be
     /// applied to the rendered form.
     #[test]
     fn the_cap_bounds_the_whole_rendered_reasoning_block() {
         // 30 short lines = ~810 chars of body, UNDER the 1,000 cap on its own
-        // but OVER it once every line carries the `[reasoning] ` label.
+        // but OVER it once every line carries the reasoning label.
         let body = (0..30)
             .map(|i| format!("line {i} of the deliberation"))
             .collect::<Vec<_>>()
@@ -2399,7 +2445,7 @@ mod reasoning_tests {
             body.len() < COMPACTION_REASONING_MAX_CHARS,
             "the body alone must be under the cap for this test to discriminate"
         );
-        let labelled_cost = 30 * ("[reasoning] ".len() + "line 0 of the deliberation".len() + 1);
+        let labelled_cost = 30 * (COMPACTION_REASONING_LABEL.len() + "line 0 of the deliberation".len() + 1);
         assert!(
             labelled_cost > COMPACTION_REASONING_MAX_CHARS,
             "the labelled form must exceed the cap for this test to discriminate"
@@ -2410,7 +2456,7 @@ mod reasoning_tests {
 
         let reasoning_chars: usize = rendered
             .lines()
-            .filter(|line| line.starts_with("[reasoning] "))
+            .filter(|line| line.starts_with(COMPACTION_REASONING_LABEL))
             .map(|line| line.len() + 1)
             .sum();
 
@@ -2442,7 +2488,7 @@ mod reasoning_tests {
         );
         let reasoning_chars: usize = rendered
             .lines()
-            .filter(|line| line.starts_with("[reasoning] "))
+            .filter(|line| line.starts_with(COMPACTION_REASONING_LABEL))
             .map(|line| line.len() + 1)
             .sum();
         assert!(
@@ -2455,7 +2501,7 @@ mod reasoning_tests {
     /// An `OpenAIReasoning` with an EMPTY summary contributes nothing.
     ///
     /// The summary is joined and trimmed before rendering, so an empty summary
-    /// must not produce a bare, empty `[reasoning] ` line — that would be
+    /// must not produce a bare, empty reasoning line — that would be
     /// prompt noise that looks like a labelled but empty deliberation.
     #[test]
     fn openai_reasoning_with_an_empty_summary_renders_nothing() {
@@ -2478,14 +2524,14 @@ mod reasoning_tests {
 
     /// A blank line in a reasoning body is a PARAGRAPH BREAK, not content.
     ///
-    /// It must render as an EMPTY line, not as a bare `[reasoning] ` label.
+    /// It must render as an EMPTY line, not as a bare label.
     /// A labelled-but-empty line is pure prompt noise, and it costs 12 chars
     /// of the budget each — measured on the live corpus, **37.8%** of all
     /// reasoning body lines are blank (48,165 of 127,547), so this is the
     /// single most common line shape in the corpus's reasoning.
     ///
     /// It must also not be a labelled line at all, because a line that is
-    /// exactly `[reasoning] ` reads to the summarizer as a labelled but empty
+    /// exactly the label reads to the summarizer as a labelled but empty
     /// deliberation.
     #[test]
     fn a_blank_reasoning_line_renders_as_an_empty_line_not_a_bare_label() {
@@ -2496,21 +2542,109 @@ mod reasoning_tests {
         let rendered = build_compaction_conversation_text(&messages, None);
 
         assert!(
-            !rendered.contains("[reasoning] \n"),
+            !rendered.contains(&format!("{COMPACTION_REASONING_LABEL}\n")),
             "a blank body line must not become a bare label: {rendered:?}"
         );
         assert!(
-            !rendered.lines().any(|line| line == "[reasoning] "),
+            !rendered.lines().any(|line| line == COMPACTION_REASONING_LABEL),
             "a blank body line must not become a bare label: {rendered:?}"
         );
         // The paragraph break is preserved as an empty line.
         assert!(
-            rendered.contains("[reasoning] first paragraph\n\n[reasoning] second paragraph"),
+            rendered.contains(&format!(
+            "{COMPACTION_REASONING_LABEL}first paragraph\n\n{COMPACTION_REASONING_LABEL}second paragraph"
+        )),
             "the paragraph break must be preserved: {rendered:?}"
         );
         // And the content is intact.
         assert!(rendered.contains("first paragraph"));
         assert!(rendered.contains("second paragraph"));
+    }
+
+    /// The reasoning marker must be one that CANNOT occur in the text it
+    /// distinguishes.
+    ///
+    /// The span's structure is carried by line-leading markers, and every
+    /// other text in the span (user text, assistant text, tool inputs, tool
+    /// results) is rendered VERBATIM. Tool results are arbitrary program
+    /// output — file contents, log lines, other agents' transcripts — so a
+    /// marker that can occur in them is not a marker at all.
+    ///
+    /// Measured over 3,191,189 non-empty lines of user text, tool input and
+    /// tool output in the live corpus, the span's existing markers
+    /// (`**User:**`, `**Assistant:**`, `[Tool:`, `[Result:`, `[Image]`) have
+    /// ZERO collisions. The original `[reasoning]` label had **349** — other
+    /// agents' transcripts serialise reasoning blocks as
+    /// `[reasoning] {"type": "reasoning", ...}` — and 251 of those lines
+    /// reached a real compaction span, with one session carrying 34 FAKE
+    /// reasoning lines against 24 real ones.
+    #[test]
+    fn the_reasoning_marker_is_distinct_from_the_span_markers() {
+        // The label is the marker plus a space.
+        assert_eq!(
+            COMPACTION_REASONING_LABEL,
+            format!("{COMPACTION_REASONING_MARKER} "),
+            "the label must be the bare marker plus a single space"
+        );
+        // The prompt names the marker the renderer writes, so the
+        // summarizer's instruction applies to exactly the labelled lines.
+        assert!(
+            SUMMARY_PROMPT.contains(COMPACTION_REASONING_MARKER),
+            "SUMMARY_PROMPT must name the marker the renderer writes: {SUMMARY_PROMPT}"
+        );
+        // The marker must not be confusable with any other span marker.
+        for other in ["**User:**", "**Assistant:**", "[Tool:", "[Result:", "[Image]"] {
+            assert!(
+                !COMPACTION_REASONING_MARKER.starts_with(other),
+                "the reasoning marker must not be confused with {other:?}"
+            );
+        }
+        // And it must not be a PREFIX of any other span marker either.
+        for other in ["**User:**", "**Assistant:**", "[Tool:", "[Result:", "[Image]"] {
+            assert!(
+                !other.starts_with(COMPACTION_REASONING_MARKER),
+                "no span marker may start with the reasoning marker: {other:?}"
+            );
+        }
+    }
+
+    /// A tool result that CONTAINS a reasoning marker must not be mistaken
+    /// for the model's deliberation.
+    ///
+    /// This is the collision the marker change fixes. A tool result holding
+    /// another agent's transcript contains lines that literally start with
+    /// `[reasoning] {"type": "reasoning", ...}`. With the old marker those
+    /// lines were indistinguishable from the model's own reasoning; with the
+    /// new marker they are just tool output.
+    #[test]
+    fn a_tool_result_cannot_masquerade_as_reasoning() {
+        // The tool result is MULTI-LINE, and the collision happens on its
+        // SECOND line: the first line is prefixed with `[Result: `, but the
+        // later lines keep their own line starts, so a line beginning with
+        // `[reasoning]` would land line-leading in the span.
+        let messages = vec![user(vec![ContentBlock::ToolResult {
+            tool_use_id: "call_1".to_string(),
+            content: "another agent's transcript:\n\
+                      [reasoning] {\"type\": \"reasoning\", \"text\": \"[redacted thinking]\"}\n\
+                      [reasoning] {\"type\": \"reasoning\", \"text\": \"the real deliberation\"}"
+                .to_string(),
+            is_error: None,
+        }])];
+
+        let rendered = build_compaction_conversation_text(&messages, None);
+
+        // The tool output is still rendered verbatim.
+        assert!(
+            rendered.contains("[reasoning] {"),
+            "the tool output must still be rendered: {rendered}"
+        );
+        // But no line of it may land line-leading as a reasoning line.
+        assert!(
+            !rendered
+                .lines()
+                .any(|line| line.starts_with(COMPACTION_REASONING_LABEL)),
+            "a tool result must not be rendered as a reasoning line: {rendered}"
+        );
     }
 
     /// A cut reasoning block MUST announce the cut.
@@ -2540,7 +2674,7 @@ mod reasoning_tests {
 
                 let reasoning_chars: usize = rendered
                     .lines()
-                    .filter(|line| line.starts_with("[reasoning]"))
+                    .filter(|line| line.starts_with(COMPACTION_REASONING_MARKER))
                     .map(|line| line.len() + 1)
                     .sum();
                 assert!(
@@ -2550,16 +2684,16 @@ mod reasoning_tests {
                 );
 
                 // What the block would cost if every line fit whole.
-                let whole_cost = line_count * ("[reasoning] ".len() + line_len + 1);
+                let whole_cost = line_count * (COMPACTION_REASONING_LABEL.len() + line_len + 1);
                 if whole_cost > COMPACTION_REASONING_MAX_CHARS {
                     assert!(
-                        rendered.contains("[reasoning] ... (truncated)"),
+                        rendered.contains(COMPACTION_REASONING_TRUNCATED),
                         "a cut block must announce the cut: line_len={line_len} \
                          line_count={line_count}"
                     );
                 } else {
                     assert!(
-                        !rendered.contains("[reasoning] ... (truncated)"),
+                        !rendered.contains(COMPACTION_REASONING_TRUNCATED),
                         "a block that fits whole must not carry a truncation marker: \
                          line_len={line_len} line_count={line_count}"
                     );
@@ -2577,7 +2711,7 @@ mod reasoning_tests {
     /// cases every run).
     ///
     /// The invariants:
-    /// - **I1** every rendered reasoning line carries the `[reasoning] ` label;
+    /// - **I1** every rendered reasoning line carries the reasoning label;
     /// - **I2** the whole rendered reasoning block is within
     ///   `COMPACTION_REASONING_MAX_CHARS`;
     /// - **I3** the rendered block is valid UTF-8 (the cut must be
@@ -2585,7 +2719,7 @@ mod reasoning_tests {
     /// - **I4** the content is preserved: the reconstructed body is the WHOLE
     ///   original body when it fits, and a PREFIX of it when it is truncated;
     /// - **I5** no rendered line leads with a span marker other than
-    ///   `[reasoning] `, so a body can never fake a user turn or a tool call;
+    ///   the label, so a body can never fake a user turn or a tool call;
     /// - **I6** rendering is deterministic.
     #[test]
     fn reasoning_renderer_holds_its_invariants_over_adversarial_bodies() {
@@ -2603,7 +2737,7 @@ mod reasoning_tests {
         const ALPHABET: &[&str] = &[
             "a", "b", "z", " ", "?", ".", "-", "\u{e9}", "\u{5c3e}", "\u{1f600}",
             "**User:**", "**Assistant:**", "[Tool: read - {\"f\":1}]", "[Result: ok]",
-            "[Image]", "[reasoning] x", "[OpenAI native compaction]",
+            "[Image]", "[Model reasoning] x", "[OpenAI native compaction]",
         ];
 
         let mut bodies: Vec<String> = vec![
@@ -2651,7 +2785,7 @@ mod reasoning_tests {
             let rendered = build_compaction_conversation_text(&messages, None);
             let reasoning_lines: Vec<&str> = rendered
                 .lines()
-                .filter(|line| line.starts_with("[reasoning]"))
+                .filter(|line| line.starts_with(COMPACTION_REASONING_MARKER))
                 .collect();
 
             // I3: the rendered span is valid UTF-8 (it is a Rust String, so
@@ -2677,16 +2811,16 @@ mod reasoning_tests {
             // labelled.)
             for line in &reasoning_lines {
                 assert!(
-                    line.starts_with("[reasoning] "),
+                    line.starts_with(COMPACTION_REASONING_LABEL),
                     "I1 violated for body {body:?}: {line:?}"
                 );
             }
 
             // I5: no rendered reasoning LINE leads with a span marker other
-            // than `[reasoning] `. The body may contain anything — it is
+            // than the label. The body may contain anything — it is
             // never line-leading, so it cannot be read as a span element.
             // (This is why the check is on the line, not on the body: a line
-            // `[reasoning] [Tool: read - {...}]` is perfectly safe, because
+            // `[Model reasoning] [Tool: read - {...}]` is perfectly safe, because
             // the LINE leads with the label.)
             for line in &reasoning_lines {
                 for marker in ["**User:**", "**Assistant:**", "[Tool:", "[Result:", "[Image]"] {
@@ -2716,10 +2850,10 @@ mod reasoning_tests {
                 .join("\n");
             // `strip_prefix` removes EXACTLY one label. `trim_start_matches`
             // would remove repeated ones, which would corrupt a body that
-            // itself starts with "[reasoning] ".
+            // itself starts with the marker.
             let reconstructed: Vec<&str> = reasoning_lines
                 .iter()
-                .map(|line| line.strip_prefix("[reasoning] ").unwrap_or(line))
+                .map(|line| line.strip_prefix(COMPACTION_REASONING_LABEL).unwrap_or(line))
                 .filter(|rest| *rest != "... (truncated)")
                 .collect();
             let reconstructed = reconstructed.join("\n");
@@ -2760,7 +2894,7 @@ mod reasoning_tests {
     fn truncated(lines: &[&str]) -> bool {
         lines
             .iter()
-            .any(|line| line.trim_end() == "[reasoning] ... (truncated)")
+            .any(|line| line.trim_end() == COMPACTION_REASONING_TRUNCATED)
     }
 }
 
