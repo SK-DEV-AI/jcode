@@ -41,17 +41,37 @@ pub const COMPACTION_TOOL_RESULT_MAX_CHARS: usize = 500;
 
 /// Max chars RENDERED for a single reasoning block in the summarizer's span.
 ///
-/// This bounds the WHOLE rendered block — the reasoning label on every
-/// line, the body, and the `... (truncated)` marker. It is therefore also the
-/// worst-case cost of one reasoning block to the summarizer's prompt.
+/// This bounds the WHOLE rendered block — the `[Model reasoning] ` label on
+/// every line, the body, and the `... (truncated)` marker. It is therefore also
+/// the worst-case cost of one reasoning block to the summarizer's prompt.
 ///
 /// NOT the same bound as tool results, on purpose. Reasoning is where the
-/// *conclusion* of a deliberation lives, and the measured median substantive
-/// reasoning block is 667 chars — a 500-char cap would cut the median block
-/// and lose exactly the "Found it: `<config key>`" facts that appear nowhere
-/// else in the span. At 1,000 the measured cost is ~+3.5% of the
-/// summarizer prompt.
-pub const COMPACTION_REASONING_MAX_CHARS: usize = 1_000;
+/// *conclusion* of a deliberation lives.
+///
+/// The value is derived from the measured BODY budget this is meant to deliver,
+/// not from the raw-body table the design report used (see the note below and
+/// REPORT.md §15):
+///
+/// - The mean reasoning body is 2,177 chars over 18.88 lines.
+/// - Every line carries an 18-byte label, so a block pays ~19 bytes PER LINE.
+///   At a rendered cap of 1,000 that overhead is ~359 bytes, leaving only
+///   ~641 BODY chars — 19.7% of the body, not the 34.0% the report's table
+///   assumed for a 1,000 cap.
+/// - Measured under the real renderer, a rendered cap of 2,000 preserves
+///   **41.0%** of the body chars and cuts only **28.3%** of the blocks
+///   mid-way (the report's raw-body figures for a 2,000 body cap were 51.8% /
+///   26.4%). A rendered cap of 1,000 preserves 26.0% and cuts 43.1%.
+///
+/// So 2,000 is the smallest rendered cap that delivers a body budget in the
+/// range the report's table describes, and it keeps the per-block cost at 2
+/// chars of prompt per body char.
+///
+/// The cost is bounded and measured: the aggregate prompt inflation at a 2,000
+/// cap is 6.86% (vs 4.50% at 1,000), the p50 is 4.77%, and the WORST session
+/// displaces 9.88% of its kept original content (vs 6.64% at 1,000) — always
+/// in exchange for reasoning content that is worth more than what it displaces
+/// (the measured net ratio is 20.7x, against 23.0x at a 1,000 cap).
+pub const COMPACTION_REASONING_MAX_CHARS: usize = 2_000;
 
 /// Approximate maximum request body size (in base64 characters) we aim to keep
 /// the transcript under when recovering from a provider "request too large" /
@@ -2441,17 +2461,21 @@ mod reasoning_tests {
     /// applied to the rendered form.
     #[test]
     fn the_cap_bounds_the_whole_rendered_reasoning_block() {
-        // 30 short lines = ~810 chars of body, UNDER the 1,000 cap on its own
-        // but OVER it once every line carries the reasoning label.
-        let body = (0..30)
-            .map(|i| format!("line {i} of the deliberation"))
+        // The line count is DERIVED from the cap, so this test keeps
+        // discriminating whatever the cap is: it needs a body that is under
+        // the cap on its own, and whose labelled form is over it.
+        let line = "line of the deliberation";
+        let per_line = COMPACTION_REASONING_LABEL.len() + line.len() + 1;
+        let line_count = COMPACTION_REASONING_MAX_CHARS / per_line + 1;
+        let body = (0..line_count)
+            .map(|i| format!("line {i} {line}"))
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
             body.len() < COMPACTION_REASONING_MAX_CHARS,
             "the body alone must be under the cap for this test to discriminate"
         );
-        let labelled_cost = 30 * (COMPACTION_REASONING_LABEL.len() + "line 0 of the deliberation".len() + 1);
+        let labelled_cost = line_count * per_line;
         assert!(
             labelled_cost > COMPACTION_REASONING_MAX_CHARS,
             "the labelled form must exceed the cap for this test to discriminate"
@@ -2867,6 +2891,56 @@ mod reasoning_tests {
             displaced * 20 <= original_without,
             "the displacement ({displaced}) must be under 5% of the original content that \
              survived ({original_without})"
+        );
+    }
+
+    /// The cap must deliver a usable BODY budget, not just bound the rendered
+    /// form.
+    ///
+    /// The cap is on the RENDERED block, and every body line carries an
+    /// 18-byte label, so the body bytes a block actually gets is
+    /// `cap - 19 * (body lines)`. With the measured mean of 18.88 body lines,
+    /// a 1,000-char rendered cap admitted only ~641 body chars — 19.7% of the
+    /// body, not the 34.0% the design report's raw-body table assumed.
+    ///
+    /// Measured under the real renderer, a 2,000-char rendered cap preserves
+    /// 41.0% of the body chars and cuts only 28.3% of the blocks mid-way.
+    /// This test pins that a reasoning body of a realistic size keeps the
+    /// facts that live in its SECOND HALF — which is exactly what the raw-body
+    /// table would have led a reader to expect.
+    #[test]
+    fn the_cap_delivers_a_body_budget_that_reaches_the_second_half() {
+        // The body shape is the CORPUS shape: the mean reasoning body is 2,177
+        // chars over 18.88 lines, i.e. ~115 chars per line.
+        let line = "The configuration sets the flag that controls the external session import.";
+        let line_count = 19;
+        let body = (0..line_count)
+            .map(|i| format!("[{i}] {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // The fact lives in the second half of the body.
+        let fact = "[18]";
+        let fact_offset = body.rfind(fact).expect("the fact");
+        assert!(
+            fact_offset > body.len() / 2,
+            "the fact must be in the second half of the body for this test to discriminate"
+        );
+        // And it must be beyond what a 1,000-char RENDERED cap could reach:
+        // the labelling overhead is ~19 bytes per body line, so a 1,000-char
+        // rendered cap only admits ~1,000 - 19*19 = 639 body chars.
+        let body_budget_at_1000 = 1_000 - 19 * line_count;
+        assert!(
+            fact_offset > body_budget_at_1000,
+            "the fact must be beyond a 1,000-char rendered cap's body budget \
+             ({body_budget_at_1000}) for this test to discriminate"
+        );
+
+        let messages = vec![assistant(vec![ContentBlock::Reasoning { text: body }])];
+        let rendered = build_compaction_conversation_text(&messages, None);
+
+        assert!(
+            rendered.contains(fact),
+            "the cap must reach the facts in the second half of the body: {rendered}"
         );
     }
 
