@@ -30,6 +30,25 @@ pub const EMERGENCY_TOOL_RESULT_MAX_CHARS: usize = 4000;
 /// huge raw image in the recent tail.
 pub const EMERGENCY_IMAGE_MAX_CHARS: usize = 1024;
 
+/// Max chars rendered for a single tool result in the summarizer's span.
+///
+/// Tool results are the bulk of the raw characters in a compaction span
+/// (measured: 72.28% of all raw characters across the live corpus), so this
+/// bound decides how much of the conversation the summarizer actually sees.
+/// It used to be a bare `500` literal in two places; naming it makes the
+/// bound visible to the next person who wants to change it.
+pub const COMPACTION_TOOL_RESULT_MAX_CHARS: usize = 500;
+
+/// Max chars rendered for a single reasoning block in the summarizer's span.
+///
+/// NOT the same bound as tool results, on purpose. Reasoning is where the
+/// *conclusion* of a deliberation lives, and the measured median substantive
+/// reasoning block is 667 chars — a 500-char cap would cut the median block
+/// and lose exactly the "Found it: `<config key>`" facts that appear nowhere
+/// else in the span. At 1,000 the measured cost is ~+3.5% of the
+/// summarizer prompt.
+pub const COMPACTION_REASONING_MAX_CHARS: usize = 1_000;
+
 /// Approximate maximum request body size (in base64 characters) we aim to keep
 /// the transcript under when recovering from a provider "request too large" /
 /// 413 payload error. Anthropic rejects requests whose serialized body exceeds
@@ -98,6 +117,11 @@ appeared — never paraphrase an identifier.
 - **Preserve verbatim:** User preferences, promises made, and any
   security-relevant instructions — copied WORD FOR WORD. These must survive
   compaction unchanged; do not summarize them away.
+
+Reasoning is included in the transcript below, marked `[reasoning]`. It is the
+model's own earlier deliberation, not user or tool text: extract from it the
+DECISION it reached, the FACT it proved, and the ALTERNATIVE it rejected — put
+those in Decisions / Discoveries / Failed attempts. Do not retell the thinking.
 
 Be concise but preserve important details. The full session file remains on disk
 if exact error messages or code snippets are needed later."#;
@@ -293,8 +317,11 @@ pub fn build_compaction_conversation_text(
                         item,
                         native_call_inputs.get(&display.id),
                     ) {
-                        let truncated = if text.len() > 500 {
-                            format!("{}... (truncated)", truncate_str_boundary(&text, 500))
+                        let truncated = if text.len() > COMPACTION_TOOL_RESULT_MAX_CHARS {
+                            format!(
+                                "{}... (truncated)",
+                                truncate_str_boundary(&text, COMPACTION_TOOL_RESULT_MAX_CHARS)
+                            )
                         } else {
                             text
                         };
@@ -309,18 +336,44 @@ pub fn build_compaction_conversation_text(
                     conversation_text.push_str(&format!("[Tool: {} - {}]\n", name, input));
                 }
                 ContentBlock::ToolResult { content, .. } => {
-                    let truncated = if content.len() > 500 {
-                        format!("{}... (truncated)", truncate_str_boundary(content, 500))
+                    let truncated = if content.len() > COMPACTION_TOOL_RESULT_MAX_CHARS {
+                        format!(
+                            "{}... (truncated)",
+                            truncate_str_boundary(content, COMPACTION_TOOL_RESULT_MAX_CHARS)
+                        )
                     } else {
                         content.clone()
                     };
                     conversation_text.push_str(&format!("[Result: {}]\n", truncated));
                 }
-                ContentBlock::Reasoning { .. }
-                | ContentBlock::ReasoningTrace { .. }
-                | ContentBlock::AnthropicThinking { .. }
-                | ContentBlock::OpenAIReasoning { .. }
-                | ContentBlock::ToolReference { .. } => {}
+                // REASONING. The model's own deliberation is the "why" behind
+                // the visible transcript, and it is where the identifiers
+                // (config keys, filenames, paths) live: measured, 76% of
+                // substantive-reasoning messages carry identifier-shaped facts
+                // that appear NOWHERE else in the span. The summarizer is asked
+                // for `Decisions` / `Discoveries` / `Failed attempts` — so it
+                // has to be able to see the deliberation. Rendered as a
+                // BOUNDED, LABELLED excerpt, never a retelling.
+                ContentBlock::Reasoning { text } => {
+                    push_reasoning_excerpt(&mut conversation_text, text);
+                }
+                ContentBlock::ReasoningTrace { text } => {
+                    push_reasoning_excerpt(&mut conversation_text, text);
+                }
+                ContentBlock::AnthropicThinking { thinking, .. } => {
+                    // `signature` is a replay token, NOT content — never render it.
+                    push_reasoning_excerpt(&mut conversation_text, thinking);
+                }
+                ContentBlock::OpenAIReasoning { summary, .. } => {
+                    // `id` / `encrypted_content` / `status` are provider tokens,
+                    // NOT content — never render them. Only the human-readable
+                    // `summary` is.
+                    push_reasoning_excerpt(&mut conversation_text, &summary.join("\n"));
+                }
+                // `ToolReference` is a deferred-tool-activation marker, not
+                // reasoning: it names a tool that became callable and carries
+                // no conversational content. It stays in the empty arm.
+                ContentBlock::ToolReference { .. } => {}
                 ContentBlock::Image { .. } => conversation_text.push_str("[Image]\n"),
                 ContentBlock::OpenAICompaction { .. } => {
                     conversation_text.push_str("[OpenAI native compaction]\n")
@@ -330,6 +383,61 @@ pub fn build_compaction_conversation_text(
         conversation_text.push('\n');
     }
     conversation_text
+}
+
+/// Reasoning blocks that carry no information, only a provider placeholder.
+///
+/// Matched by EXACT match on the whole trimmed, lowercased payload. A
+/// substring or `starts_with` match would silently drop legitimate reasoning
+/// that merely mentions the word (e.g. "the provider printed [redacted
+/// thinking] here, but the real answer is …").
+///
+/// Measured on the live corpus: 61.92% of all reasoning blocks are the literal
+/// `[redacted thinking]` and 4.34% more are `toolcall` — the provider already
+/// withheld the thinking, so rendering them would inject ~11.5k lines of pure
+/// noise into the summarizer prompt and displace real content under the
+/// truncation budget.
+const REASONING_PLACEHOLDERS: &[&str] = &[
+    "[redacted thinking]",
+    "[redacted]",
+    "[thinking redacted]",
+    "redacted thinking",
+    "toolcall",
+    "tool call",
+    "toolcall!",
+];
+
+/// Render one reasoning block into the summarizer's span as a bounded,
+/// labelled excerpt.
+///
+/// The excerpt is NOT a retelling: it is the evidence the summarizer needs for
+/// its `Decisions` / `Discoveries` / `Failed attempts` sections, which the
+/// visible transcript does not carry (measured: 76% of substantive-reasoning
+/// messages carry identifier-shaped facts that appear nowhere else in the
+/// span).
+///
+/// The body is bounded by [`COMPACTION_REASONING_MAX_CHARS`]; the
+/// `[reasoning] ` label and the `... (truncated)` marker are additional.
+fn push_reasoning_excerpt(out: &mut String, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if REASONING_PLACEHOLDERS.iter().any(|placeholder| lowered == *placeholder) {
+        return;
+    }
+    let body = if trimmed.len() > COMPACTION_REASONING_MAX_CHARS {
+        format!(
+            "{}... (truncated)",
+            truncate_str_boundary(trimmed, COMPACTION_REASONING_MAX_CHARS)
+        )
+    } else {
+        trimmed.to_string()
+    };
+    out.push_str("[reasoning] ");
+    out.push_str(&body);
+    out.push('\n');
 }
 
 pub fn truncate_str_boundary(value: &str, max_bytes: usize) -> &str {
@@ -1094,6 +1202,18 @@ the code. It previously described the cut in terms the reader could not check."
     }
 
     /// The marker must be present but the prompt must still fit its budget.
+    ///
+    /// The budget is DERIVED from the prompt's own overhead, not hard-coded:
+    /// the truncation branch only fires when `max_prompt_chars >
+    /// SUMMARY_PROMPT.len() + 50`, so a literal budget (this test used a bare
+    /// `2000`) silently disables the whole truncation path the moment
+    /// `SUMMARY_PROMPT` grows. The prompt grew by 316 chars when the
+    /// `[reasoning]` instruction was added (2026-10-19), and the hard-coded
+    /// 2000 fell below the 2048 overhead — so the test failed for a reason
+    /// that had nothing to do with the truncation logic.
+    ///
+    /// The sibling test `compaction_prompt_truncation_keeps_the_head_of_the_span`
+    /// already derives its budget this way. This one now matches.
     #[test]
     fn compaction_prompt_truncation_stays_within_budget() {
         let messages: Vec<Message> = (0..50)
@@ -1107,10 +1227,10 @@ the code. It previously described the cut in terms the reader could not check."
                 tool_duration_ms: None,
             })
             .collect();
-        let budget = 2000usize;
+        let overhead = SUMMARY_PROMPT.len() + 50;
+        let budget = overhead + 2_000;
         let (prompt, dropped) = build_compaction_prompt_with_drop(&messages, None, budget);
         assert!(dropped > 0, "the span did not fit");
-        let overhead = SUMMARY_PROMPT.len() + 50;
         assert!(
             prompt.len() <= budget + overhead + 200,
             "prompt exceeded the budget: {} > {}",
@@ -1630,6 +1750,421 @@ the code. It previously described the cut in terms the reader could not check."
         let stripped = emergency_strip_large_images(&mut messages, 2000);
         assert_eq!(stripped, 1);
         assert!(matches!(messages[0].content[0], ContentBlock::Text { .. }));
+    }
+}
+
+/// REGRESSION (2026-10-19): the compaction span must carry the model's
+/// REASONING to the summarizer.
+///
+/// The defect: `build_compaction_conversation_text` mapped `Reasoning`,
+/// `ReasoningTrace`, `AnthropicThinking` and `OpenAIReasoning` to the EMPTY
+/// STRING. Measured on the live corpus, reasoning is 11.38% of all content
+/// blocks and 32.3% of all prose, and 76% of substantive-reasoning messages
+/// carry identifier-shaped facts (config keys, filenames, paths) that appear
+/// NOWHERE else in the span. The summarizer was asked for `Decisions` /
+/// `Discoveries` — and the "why" and the "evidence" lived in the reasoning it
+/// could not see.
+///
+/// The design is `exec/reasoning-blocks/REPORT.md` §4 / §6 ("Option C"): a
+/// BOUNDED, LABELLED excerpt, never a retelling, with the provider's
+/// placeholder texts filtered out.
+#[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+
+    fn assistant(content: Vec<ContentBlock>) -> Message {
+        Message {
+            role: Role::Assistant,
+            content,
+            timestamp: None,
+            tool_duration_ms: None,
+        }
+    }
+
+    fn user(content: Vec<ContentBlock>) -> Message {
+        Message {
+            role: Role::User,
+            content,
+            timestamp: None,
+            tool_duration_ms: None,
+        }
+    }
+
+    fn text_block(text: &str) -> ContentBlock {
+        ContentBlock::Text {
+            text: text.to_string(),
+            cache_control: None,
+        }
+    }
+
+    /// The rendered line for one reasoning excerpt, without its trailing newline.
+    fn reasoning_line(rendered: &str) -> &str {
+        rendered
+            .lines()
+            .find(|line| line.starts_with("[reasoning] "))
+            .expect("no [reasoning] line in the rendered span")
+    }
+
+    /// REQ 1a: a `Reasoning` block's text REACHES the rendered span.
+    /// RED against the original code (the arm rendered the empty string).
+    #[test]
+    fn reasoning_text_reaches_the_summarizer_span() {
+        let messages = vec![assistant(vec![ContentBlock::Reasoning {
+            text: "Found it: `[display] external_sessions = true` in the config.".to_string(),
+        }])];
+
+        let rendered = build_compaction_conversation_text(&messages, None);
+
+        assert!(
+            rendered.contains("[reasoning] "),
+            "the reasoning block rendered as nothing — the summarizer cannot see the 'why': {rendered}"
+        );
+        assert!(
+            rendered.contains("external_sessions = true"),
+            "the reasoning text must reach the span verbatim: {rendered}"
+        );
+    }
+
+    /// REQ 1b: the excerpt is BOUNDED by the named cap.
+    /// RED against the original code (nothing rendered at all).
+    #[test]
+    fn reasoning_excerpt_is_bounded_by_the_named_cap() {
+        let long = "x".repeat(50_000);
+        let messages = vec![assistant(vec![ContentBlock::Reasoning { text: long }])];
+
+        let rendered = build_compaction_conversation_text(&messages, None);
+        let line = reasoning_line(&rendered);
+
+        assert_eq!(
+            line.len(),
+            "[reasoning] ".len() + COMPACTION_REASONING_MAX_CHARS + "... (truncated)".len(),
+            "the excerpt must be bounded by COMPACTION_REASONING_MAX_CHARS"
+        );
+        assert!(
+            rendered.len() < 5_000,
+            "a 50k reasoning block must not be rendered whole ({} chars)",
+            rendered.len()
+        );
+    }
+
+    /// REQ 2: `AnthropicThinking` renders its `thinking` but NEVER its
+    /// `signature` (a replay token, not content).
+    /// RED against the original code (the whole arm rendered nothing).
+    #[test]
+    fn anthropic_thinking_renders_thinking_but_never_the_signature() {
+        let messages = vec![assistant(vec![ContentBlock::AnthropicThinking {
+            thinking: "The user wants the summary to carry the rationale.".to_string(),
+            signature: "SIGNATURE-REPLAY-TOKEN-must-never-appear".to_string(),
+        }])];
+
+        let rendered = build_compaction_conversation_text(&messages, None);
+
+        assert!(
+            rendered.contains("carry the rationale"),
+            "the thinking text must reach the span: {rendered}"
+        );
+        assert!(
+            !rendered.contains("SIGNATURE-REPLAY-TOKEN"),
+            "the Anthropic signature is a replay token, not content — it must never be \
+             rendered: {rendered}"
+        );
+    }
+
+    /// REQ 3: `OpenAIReasoning` renders its `summary` but NEVER its `id` /
+    /// `encrypted_content` / `status` (provider tokens, not content).
+    /// RED against the original code (the whole arm rendered nothing).
+    #[test]
+    fn openai_reasoning_renders_summary_but_never_provider_tokens() {
+        let messages = vec![assistant(vec![ContentBlock::OpenAIReasoning {
+            id: "rs_9f3c2b1a-PROVIDER-ID".to_string(),
+            summary: vec![
+                "Checked the config file for the display flags.".to_string(),
+                "The flag that matters is `external_sessions`.".to_string(),
+            ],
+            encrypted_content: Some("ENCRYPTED-BLOB-must-never-appear".to_string()),
+            status: Some("completed-token-must-not-appear".to_string()),
+        }])];
+
+        let rendered = build_compaction_conversation_text(&messages, None);
+
+        assert!(
+            rendered.contains("Checked the config file for the display flags."),
+            "the OpenAI reasoning summary must reach the span: {rendered}"
+        );
+        assert!(
+            rendered.contains("external_sessions"),
+            "every summary part must reach the span: {rendered}"
+        );
+        assert!(
+            !rendered.contains("ENCRYPTED-BLOB"),
+            "encrypted_content is a provider token, not content: {rendered}"
+        );
+        assert!(
+            !rendered.contains("PROVIDER-ID"),
+            "the reasoning item id is a provider token, not content: {rendered}"
+        );
+        assert!(
+            !rendered.contains("completed-token-must-not-appear"),
+            "the status is a provider token, not content: {rendered}"
+        );
+    }
+
+    /// REQ 4: a placeholder-only reasoning block renders NOTHING.
+    ///
+    /// This is the anti-noise guard, NOT a defect test: 61.92% of the reasoning
+    /// blocks in the live corpus are the provider's literal `[redacted
+    /// thinking]`, and 4.34% more are `toolcall`. Rendering them would inject
+    /// ~11.5k lines of noise into the summarizer prompt and displace real
+    /// content under the truncation budget.
+    ///
+    /// It PASSES against the original code (which rendered everything as
+    /// nothing) and is here to stop the fix from over-rendering.
+    #[test]
+    fn placeholder_only_reasoning_renders_nothing() {
+        for placeholder in [
+            "[redacted thinking]",
+            "[redacted]",
+            "[thinking redacted]",
+            "redacted thinking",
+            "toolcall",
+            "tool call",
+            "toolcall!",
+        ] {
+            let with_placeholder = vec![assistant(vec![ContentBlock::Reasoning {
+                text: placeholder.to_string(),
+            }])];
+            let without = vec![assistant(vec![])];
+
+            let rendered = build_compaction_conversation_text(&with_placeholder, None);
+            let baseline = build_compaction_conversation_text(&without, None);
+
+            assert_eq!(
+                rendered, baseline,
+                "the placeholder {placeholder:?} must contribute ZERO characters"
+            );
+            assert!(
+                !rendered.contains("[reasoning]"),
+                "the placeholder {placeholder:?} must not be rendered: {rendered}"
+            );
+        }
+    }
+
+    /// REQ 5: a reasoning block that merely CONTAINS a placeholder phrase as a
+    /// SUBSTRING must NOT be dropped.
+    ///
+    /// This is the exact-match rule: a substring match would silently drop
+    /// legitimate reasoning that happens to mention the word. It also
+    /// discriminates the exact-match implementation from a substring one
+    /// (mutation probe: `lowered.contains(p)` makes this test FAIL).
+    /// RED against the original code (nothing was rendered at all).
+    #[test]
+    fn reasoning_containing_placeholder_words_is_not_dropped() {
+        let messages = vec![assistant(vec![ContentBlock::Reasoning {
+            text: "The provider printed [redacted thinking] here, but the real answer is in \
+                   ~/.config/app.toml under [display]."
+                .to_string(),
+        }])];
+
+        let rendered = build_compaction_conversation_text(&messages, None);
+
+        assert!(
+            rendered.contains("~/.config/app.toml"),
+            "reasoning that merely mentions a placeholder phrase must survive: {rendered}"
+        );
+        assert!(
+            rendered.contains("real answer"),
+            "the whole legitimate reasoning block must survive: {rendered}"
+        );
+    }
+
+    /// REQ 6: a long tool result is truncated to the NAMED constant, and the
+    /// constant is what the rendering actually uses.
+    ///
+    /// The assertion is written against the constant, so if the rendering ever
+    /// diverges from the constant the test fails (mutation probe: change the
+    /// rendering to a hard-coded number while the constant stays, and this
+    /// test fails).
+    #[test]
+    fn tool_result_is_truncated_to_the_named_cap() {
+        let cap = COMPACTION_TOOL_RESULT_MAX_CHARS;
+        // Distinct chars so the cut point is observable.
+        let content = format!("{}B{}", "a".repeat(cap), "b".repeat(500));
+
+        let messages = vec![user(vec![ContentBlock::ToolResult {
+            tool_use_id: "call_1".to_string(),
+            content,
+            is_error: None,
+        }])];
+
+        let rendered = build_compaction_conversation_text(&messages, None);
+        let line = rendered
+            .lines()
+            .find(|line| line.starts_with("[Result: "))
+            .expect("no [Result: ] line in the rendered span");
+
+        assert_eq!(
+            line.len(),
+            "[Result: ".len() + cap + "... (truncated)".len() + 1,
+            "the tool result must be truncated to COMPACTION_TOOL_RESULT_MAX_CHARS"
+        );
+        assert!(
+            !line.contains('B'),
+            "the tail past the cap must not be rendered: {line}"
+        );
+        assert!(
+            line.contains(&"a".repeat(cap)),
+            "the head up to the cap must be rendered: {line}"
+        );
+    }
+
+    /// REQ 6b: a tool result UNDER the cap is not truncated at all.
+    #[test]
+    fn short_tool_result_is_not_truncated() {
+        let messages = vec![user(vec![ContentBlock::ToolResult {
+            tool_use_id: "call_1".to_string(),
+            content: "ok".to_string(),
+            is_error: None,
+        }])];
+
+        let rendered = build_compaction_conversation_text(&messages, None);
+        assert!(
+            rendered.contains("[Result: ok]"),
+            "a short tool result must be rendered whole: {rendered}"
+        );
+        assert!(
+            !rendered.contains("truncated"),
+            "a short tool result must not be marked as truncated: {rendered}"
+        );
+    }
+
+    /// REQ 7: the prompt budget still works with reasoning excerpts present.
+    /// The span grows, the head cut still fires, and the dropped count is
+    /// still reported.
+    /// RED against the original code (the reasoning never reached the prompt).
+    #[test]
+    fn reasoning_excerpts_do_not_break_the_prompt_budget() {
+        let messages: Vec<Message> = (0..20)
+            .map(|i| {
+                assistant(vec![
+                    ContentBlock::Reasoning {
+                        text: format!("REASON-{i}-{}", "r".repeat(2_000)),
+                    },
+                    text_block(&format!("TEXT-{i} {}", "t".repeat(500))),
+                ])
+            })
+            .collect();
+
+        let overhead = SUMMARY_PROMPT.len() + 50;
+        let inner_budget = 2_000usize;
+        let max_prompt_chars = overhead + inner_budget;
+
+        let (prompt, dropped) = build_compaction_prompt_with_drop(&messages, None, max_prompt_chars);
+
+        assert!(dropped > 0, "the span did not fit, so something must have been dropped");
+        assert!(
+            prompt.contains(&format!(
+                "{dropped} chars NEAREST the retained turns were dropped"
+            )),
+            "the dropped count must still be reported: {prompt}"
+        );
+        assert!(
+            prompt.contains("[reasoning] "),
+            "the reasoning must reach the summarizer prompt: {prompt}"
+        );
+        assert!(
+            prompt.contains("REASON-0-"),
+            "the head cut keeps the DEEPEST history of the span, so the first message's \
+             reasoning must survive: {prompt}"
+        );
+        assert!(
+            prompt.len() <= inner_budget + overhead + 200,
+            "prompt exceeded the budget: {} > {}",
+            prompt.len(),
+            inner_budget + overhead
+        );
+    }
+
+    /// The reasoning share of the rendered span must stay bounded — the fix
+    /// must not blow the budget.
+    /// RED against the original code (the reasoning share was 0).
+    #[test]
+    fn reasoning_share_of_the_span_stays_bounded() {
+        let mut content = Vec::new();
+        for _ in 0..5 {
+            content.push(ContentBlock::Reasoning {
+                text: "r".repeat(COMPACTION_REASONING_MAX_CHARS),
+            });
+        }
+        for _ in 0..5 {
+            content.push(text_block(&"t".repeat(5_000)));
+        }
+        let messages = vec![assistant(content)];
+
+        let rendered = build_compaction_conversation_text(&messages, None);
+        let reasoning_chars: usize = rendered
+            .lines()
+            .filter(|line| line.starts_with("[reasoning] "))
+            .map(|line| line.len())
+            .sum();
+
+        assert!(
+            reasoning_chars > 0,
+            "the reasoning must actually be rendered: {rendered}"
+        );
+        let share = reasoning_chars as f64 / rendered.len() as f64;
+        assert!(
+            share <= 0.40,
+            "reasoning must not dominate the span: {:.1}% of {} chars",
+            share * 100.0,
+            rendered.len()
+        );
+    }
+
+    /// The summarizer must be TOLD that the reasoning is there and what to do
+    /// with it — the fix gives evidence; the prompt gives the instruction.
+    /// RED against the original code (the prompt said nothing about reasoning).
+    #[test]
+    fn summary_prompt_tells_the_summarizer_how_to_use_reasoning() {
+        assert!(
+            SUMMARY_PROMPT.contains("[reasoning]"),
+            "the prompt must name the marker the span uses"
+        );
+        assert!(
+            SUMMARY_PROMPT.contains("Do not retell the thinking"),
+            "the prompt must forbid retelling the deliberation — the summary is a STATE \
+             document, and narrating the thinking is exactly the failure mode the \
+             `[reasoning]` label invites"
+        );
+        assert!(
+            SUMMARY_PROMPT.contains("Decisions") && SUMMARY_PROMPT.contains("Discoveries"),
+            "the prompt must say where the extracted reasoning belongs"
+        );
+    }
+
+    /// `ToolReference` is a tool-availability marker, NOT reasoning. It has no
+    /// conversational content and must stay in the empty arm.
+    ///
+    /// PASSES against the original code (which rendered it as nothing) and is
+    /// here to stop the fix from widening into a catch-all.
+    #[test]
+    fn tool_reference_is_not_rendered() {
+        let with_reference = vec![assistant(vec![ContentBlock::ToolReference {
+            tool_use_id: "call_1".to_string(),
+            tool_name: "mcp__websearch__fetch".to_string(),
+        }])];
+        let without = vec![assistant(vec![])];
+
+        let rendered = build_compaction_conversation_text(&with_reference, None);
+        let baseline = build_compaction_conversation_text(&without, None);
+
+        assert_eq!(
+            rendered, baseline,
+            "a ToolReference contributes no content and must render nothing"
+        );
+        assert!(
+            !rendered.contains("mcp__websearch__fetch"),
+            "the tool-activation marker must not reach the summarizer: {rendered}"
+        );
     }
 }
 
