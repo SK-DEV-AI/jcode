@@ -196,16 +196,97 @@ fn recover_loaded_crashed_sessions(mut crashed: Vec<Session>) -> Result<Vec<Stri
             }],
         );
 
+        // HIGH (2026-10-19, `exec/recovery-copy-loss/REPORT.md` §3 item #8): the
+        // recovered copy used to keep ONLY `ContentBlock::Text`, so every tool
+        // call, tool result and reasoning block was silently dropped. A
+        // tool-heavy session recovered as a series of text turns with the
+        // tool-driven part excised, and nothing said so.
+        //
+        // The ORIGINAL crashed session is not deleted, so this is a loss in the
+        // COPY, not in the corpus — the user can open the original and see
+        // everything. But the copy is what the recovery flow points the user
+        // at, so it must be a faithful-ish copy.
+        //
+        // The keep-list below carries the blocks that are conversation:
+        //   - Text, ToolUse, ToolResult, ReasoningTrace, ToolReference
+        // The drop-list is the blocks that are meaningless outside the original
+        // provider session (the copy explicitly clears the provider session id
+        // at :183, so signed/encrypted payloads cannot be replayed) or that are
+        // bulk (base64 images).
+        //
+        // Tool inputs and results are TRUNCATED to a bounded size so a 40 MB
+        // tool payload does not bloat the copy.
+        const RECOVERY_BLOCK_MAX_CHARS: usize = 2 * 1024;
+        let mut dropped_blocks = 0usize;
         for msg in old.messages.drain(..) {
-            let kept_blocks: Vec<ContentBlock> = msg
-                .content
-                .into_iter()
-                .filter(|block| matches!(block, ContentBlock::Text { .. }))
-                .collect();
+            let mut kept_blocks: Vec<ContentBlock> = Vec::new();
+            for block in msg.content {
+                match block {
+                    ContentBlock::Text { .. } => kept_blocks.push(block),
+                    ContentBlock::ToolUse {
+                        id,
+                        name,
+                        input,
+                        thought_signature,
+                    } => {
+                        let mut input = input;
+                        if input.to_string().len() > RECOVERY_BLOCK_MAX_CHARS {
+                            input = serde_json::json!({
+                                "truncated": true,
+                                "reason": "tool input exceeded the recovery copy limit",
+                                "original_bytes": input.to_string().len(),
+                            });
+                        }
+                        kept_blocks.push(ContentBlock::ToolUse {
+                            id,
+                            name,
+                            input,
+                            thought_signature,
+                        });
+                    }
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } => {
+                        let mut content = content;
+                        if content.len() > RECOVERY_BLOCK_MAX_CHARS {
+                            content.truncate(RECOVERY_BLOCK_MAX_CHARS);
+                            content.push_str("... [truncated in the recovery copy]");
+                        }
+                        kept_blocks.push(ContentBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            is_error,
+                        });
+                    }
+                    ContentBlock::ToolReference { .. } => kept_blocks.push(block),
+                    ContentBlock::ReasoningTrace { .. } => kept_blocks.push(block),
+                    _ => dropped_blocks += 1,
+                }
+            }
             if kept_blocks.is_empty() {
                 continue;
             }
             new_session.add_message(msg.role, kept_blocks);
+        }
+        if dropped_blocks > 0 {
+            // Say how much was left out, so the copy is never silently degraded.
+            crate::logging::event_warn(
+                "SESSION_PERSISTENCE",
+                vec![
+                    ("phase", "recovery_copy_blocks_dropped".to_string()),
+                    ("session_id", new_id.clone()),
+                    ("source_session_id", old.id.clone()),
+                    ("dropped_blocks", dropped_blocks.to_string()),
+                    (
+                        "note",
+                        "provider-signed/encrypted blocks and inline images are not \
+carried into a recovery copy; the original session still has them"
+                            .to_string(),
+                    ),
+                ],
+            );
         }
 
         new_session.save()?;
@@ -1869,6 +1950,89 @@ work-in-flight, or a real crash would be silently closed."
             jpath.exists() && std::fs::metadata(&jpath).expect("journal present").len() > 0,
             "REGRESSION: the checkpoint DELETED a journal that held messages the snapshot \
 did not. Those messages now exist nowhere — total, silent loss."
+        );
+
+        crate::env::remove_var("JCODE_HOME");
+        Ok(())
+    }
+
+    /// REGRESSION (2026-10-19, HIGH): the crash-recovery COPY must keep the
+    /// tool-driven part of the transcript.
+    ///
+    /// `recover_loaded_crashed_sessions` used to keep ONLY
+    /// `ContentBlock::Text`, so every tool call, tool result and reasoning
+    /// block was silently dropped from the recovered session — a tool-heavy
+    /// session recovered as bare text turns with nothing saying so
+    /// (`exec/recovery-copy-loss/REPORT.md` §3 item #8).
+    ///
+    /// The ORIGINAL crashed session is not deleted, so this was a loss in the
+    /// copy, not in the corpus. But the copy is what the recovery flow points
+    /// the user at, so it must carry the tool activity.
+    ///
+    /// This test FAILS with the text-only filter.
+    #[test]
+    fn the_recovery_copy_keeps_tool_calls_and_results() -> anyhow::Result<()> {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir()?;
+        crate::env::set_var("JCODE_HOME", temp.path());
+        std::fs::create_dir_all(temp.path().join("sessions"))?;
+
+        let original_id = "session_recovery_source_tool";
+        let mut original = Session::create_with_id(
+            original_id.to_string(),
+            None,
+            Some("recovery source".to_string()),
+        );
+        original.status = SessionStatus::Active;
+        original.add_message(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "run the tool".to_string(),
+                cache_control: None,
+            }],
+        );
+        original.add_message(
+            Role::Assistant,
+            vec![ContentBlock::ToolUse {
+                id: "call_recovery_1".to_string(),
+                name: "read_file".to_string(),
+                input: serde_json::json!({"path": "x"}),
+                thought_signature: None,
+            }],
+        );
+        original.add_message(
+            Role::User,
+            vec![ContentBlock::ToolResult {
+                tool_use_id: "call_recovery_1".to_string(),
+                content: "file contents".to_string(),
+                is_error: None,
+            }],
+        );
+        original.save().expect("save original");
+
+        let new_ids = recover_loaded_crashed_sessions(vec![original])
+            .expect("recovery produced a copy");
+        assert_eq!(new_ids.len(), 1, "exactly one recovery copy");
+
+        let copy = Session::load(&new_ids[0]).expect("load the recovery copy");
+        let has_tool_use = copy.messages.iter().any(|m| {
+            m.content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolUse { .. }))
+        });
+        let has_tool_result = copy.messages.iter().any(|m| {
+            m.content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+        });
+        assert!(
+            has_tool_use,
+            "REGRESSION: the recovery copy dropped every ToolUse block. A tool-heavy session \
+recovers as bare text turns and nothing says so."
+        );
+        assert!(
+            has_tool_result,
+            "REGRESSION: the recovery copy dropped every ToolResult block."
         );
 
         crate::env::remove_var("JCODE_HOME");

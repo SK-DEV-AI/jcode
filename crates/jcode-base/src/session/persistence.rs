@@ -527,6 +527,18 @@ pub fn load_for_restore(session_id: &str) -> Result<Self> {
         // exactly the number the discard guard needs to decide whether the
         // replayed messages are at risk.
         let messages_before_replay = session.messages.len();
+        // The side vectors are journalled INDEPENDENTLY of the message list
+        // (`record_env_snapshot` `session.rs:974-982`, `record_memory_injection`
+        // `:1906-1927`, `record_replay_display_message` / swarm events
+        // `:1960-2029` each mark only their own vector append-dirty). A journal
+        // carrying ONLY those yields `replayed_messages == 0` while still
+        // holding real data — so the truncate below would destroy it with no
+        // dirty flag and no backup
+        // (`exec/recovery-copy-loss/REPORT.md` §3 item #10). Capture their
+        // lengths BEFORE the replay, for the same reason as the message count.
+        let env_snapshots_before_replay = session.env_snapshots.len();
+        let memory_injections_before_replay = session.memory_injections.len();
+        let replay_events_before_replay = session.replay_events.len();
         let replay_stats = replay_journal_lines(&journal_path, |entry| {
             if let Some(entry) = dedupe.filter(entry) {
                 session.apply_journal_entry(entry);
@@ -572,8 +584,20 @@ pub fn load_for_restore(session_id: &str) -> Result<Self> {
                 // never reach the snapshot — silent, total transcript loss on
                 // the next crash. See the CRITICAL note on the callee.
                 let replayed_messages = session.messages.len().saturating_sub(messages_before_replay);
+                let replayed_side_vectors = session
+                    .env_snapshots
+                    .len()
+                    .saturating_sub(env_snapshots_before_replay)
+                    + session
+                        .memory_injections
+                        .len()
+                        .saturating_sub(memory_injections_before_replay)
+                    + session
+                        .replay_events
+                        .len()
+                        .saturating_sub(replay_events_before_replay);
                 if purpose == LoadPurpose::Restore {
-                    session.discard_replayed_journal(replayed_messages);
+                    session.discard_replayed_journal(replayed_messages, replayed_side_vectors);
                 } else {
                     // Inspect: keep the journal so the next real load replays it.
                     // Its mtime stays newer than the snapshot, so

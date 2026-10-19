@@ -1436,7 +1436,35 @@ fn journal_has_unsaved_entries(session_id: &str) -> bool {
     /// durability flag is not set, and the flag is worthless if the process dies
     /// between flag and truncate. Doing both makes each failure mode recoverable
     /// by the other.
-    pub(super) fn discard_replayed_journal(&mut self, replayed_messages: usize) {
+    ///
+    /// Discard the replayed journal, having first made the replayed state
+    /// durable.
+    ///
+    /// `replayed_messages` is how many MESSAGES the journal replay contributed.
+    /// `replayed_side_vectors` is how many ENV SNAPSHOT / MEMORY INJECTION /
+    /// REPLAY EVENT entries it contributed. Both matter, for different reasons:
+    ///
+    /// - messages: the message list is what the model sees, so losing it loses
+    ///   the conversation. `mark_messages_full_dirty()` forces the next save to
+    ///   checkpoint a COMPLETE snapshot instead of an empty delta.
+    /// - side vectors: the journal is the ONLY copy of them until they are
+    ///   snapshotted. `record_env_snapshot` (`session.rs:974-982`),
+    ///   `record_memory_injection` (`:1906-1927`) and
+    ///   `record_replay_display_message` / `record_swarm_status_event` /
+    ///   `record_swarm_plan_event` (`:1960-2029`) all push into a side vector
+    ///   and mark ONLY that vector append-dirty — so a journal carrying nothing
+    ///   but side-vector entries yields `replayed_messages == 0` while still
+    ///   holding real data. Truncating it with no dirty flag and no backup
+    ///   destroys that data outright
+    ///   (`exec/recovery-copy-loss/REPORT.md` §3 item #10).
+    ///
+    /// Zero for both means the journal was metadata-only, which the metadata
+    /// journal path covers. It is not worth a `.bak` per resume.
+    pub(super) fn discard_replayed_journal(
+        &mut self,
+        replayed_messages: usize,
+        replayed_side_vectors: usize,
+    ) {
         let Ok(journal_path) = session_journal_path(&self.id) else {
             return;
         };
@@ -1448,26 +1476,14 @@ fn journal_has_unsaved_entries(session_id: &str) -> bool {
             .map(|body| body.lines().filter(|line| !line.trim().is_empty()).count())
             .unwrap_or(0);
 
-        // (1) Make the replayed messages durable on the next save. This is the
-        // actual fix: without it the next delta is empty and the messages are
-        // never written back to the snapshot.
+        // (1) Make the replayed state durable on the next save. This is the
+        // actual fix: without it the next delta is empty and the replayed
+        // content is never written back to the snapshot.
         //
-        // ONLY when this journal actually carried messages. A META-ONLY entry
-        // (title/status/compaction churn, no `append_messages`) replays into
-        // `last_meta`, not into `self.messages`, so it is already covered by
-        // the metadata journal path and forcing a full snapshot there would
-        // defeat the `compaction_unchanged` elision optimisation that
-        // `metadata_needs_snapshot` exists to protect — the three
-        // `*_journal_*` tests in `session::tests::cases` fail if it fires
-        // unconditionally.
-        //
-        // So the condition is "did replay grow the message list", not "was
-        // there a journal at all". That is the precise set of entries whose
-        // bytes the truncate below is about to destroy. The count is passed IN
-        // by the load path, which is the only place that knows it: the caller's
-        // `reset_persist_state` overwrites `messages_len`, so by now
-        // `self.messages.len()` can no longer tell what replay contributed.
-        if replayed_messages > 0 {
+        // The flag is set when EITHER messages or side vectors were replayed:
+        // the side vectors are journalled independently of the message list, so
+        // a journal holding only them is still the sole copy of real data.
+        if replayed_messages > 0 || replayed_side_vectors > 0 {
             self.mark_messages_full_dirty();
         }
 
@@ -1476,7 +1492,7 @@ fn journal_has_unsaved_entries(session_id: &str) -> bool {
         // `last_meta` on the next save, so backing it up on every clean load
         // would litter a `.bak` per session per resume for no recovery value —
         // and for a 10-hour session that is thousands of files.
-        if replayed_messages > 0 {
+        if replayed_messages > 0 || replayed_side_vectors > 0 {
             // The backup helper lives beside the other snapshot/journal guards
             // in the `persistence` sibling module.
             let backup_path = pre_wipe_backup_path_for_journal(
@@ -1501,6 +1517,7 @@ fn journal_has_unsaved_entries(session_id: &str) -> bool {
                     ("journal_bytes", bytes_before.to_string()),
                     ("journal_entries", entries_before.to_string()),
                     ("replayed_messages", replayed_messages.to_string()),
+                    ("replayed_side_vectors", replayed_side_vectors.to_string()),
                     ("messages_now_marked_full_dirty", "true".to_string()),
                     ("backup_path", backup_path.display().to_string()),
                 ],
