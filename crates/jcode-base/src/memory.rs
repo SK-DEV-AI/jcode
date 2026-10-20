@@ -3409,6 +3409,29 @@ impl MemoryManager {
             };
         let mut generated = 0usize;
         let mut failed = 0usize;
+        // A batch that produced NO new vectors means the embedding backend is
+        // unavailable (model missing, download failing, provider down). Without
+        // this check the loop re-picks the SAME still-vector-less rows on the
+        // next iteration and spins forever — measured at 84% CPU with no
+        // completion (exec/merge13-trial/REPORT.md §7.4). The loop's only exit
+        // condition used to be "every row has a vector", which is exactly the
+        // condition an unavailable backend can never satisfy.
+        //
+        // A PARTIAL batch (some rows embedded, some not) is progress and the
+        // loop continues: the rows that succeeded are persisted, and the next
+        // iteration picks up the rest. Only a batch with zero successes is
+        // treated as "the backend is gone".
+        let mut consecutive_batches_without_progress = 0usize;
+        // `generated` at the end of the previous batch, so "did this batch add
+        // any vector?" is a comparison rather than a re-derivation.
+        let mut last_generated = 0usize;
+        // The number of rows this run was responsible for, captured on the
+        // first iteration. Every one of them must resolve to exactly one of
+        // generated / failed, so it is the denominator that makes the
+        // no-progress break's accounting exact (the per-embed failure counter
+        // alone would under-report, because rows the loop never got to are
+        // neither generated nor individually counted).
+        let mut scope_total: Option<usize> = None;
         loop {
             // Read-only probe: which rows still lack vectors. No mutation,
             // so even though this takes the lock, the hold is a pure read —
@@ -3420,6 +3443,9 @@ impl MemoryManager {
                 .collect();
             if missing.is_empty() {
                 break;
+            }
+            if scope_total.is_none() {
+                scope_total = Some(missing.len());
             }
             let batch: Vec<(String, String)> = missing
                 .into_iter()
@@ -3461,6 +3487,38 @@ impl MemoryManager {
                 // (generated, failed) counts exact for this run. A retry
                 // resumes — `embedding.is_none()` still matches these rows.
                 failed += batch_ids.len();
+            }
+            // PROGRESS CHECK. `generated` is the only trustworthy signal that
+            // a row actually gained a vector: a row can embed successfully and
+            // still be written by a concurrent writer first, in which case this
+            // run made no net progress on it.
+            let progressed = generated > last_generated;
+            last_generated = generated;
+            if progressed {
+                consecutive_batches_without_progress = 0;
+            } else {
+                consecutive_batches_without_progress += 1;
+                // Two consecutive batches with no progress means the backend is
+                // not going to produce vectors for these rows (every attempt
+                // either failed or was pre-empted). Stop rather than spin.
+                // The rows stay vector-less, so a LATER run resumes them —
+                // the same contract the lock-acquire failure already uses.
+                if consecutive_batches_without_progress >= 2 {
+                    // ACCOUNTING: every row this run was responsible for must
+                    // resolve to exactly one of generated / failed. On the
+                    // no-progress break, the rows we gave up on are neither
+                    // generated nor individually counted, so set `failed` from
+                    // the denominator rather than adding to it (adding would
+                    // double-count the per-embed failures).
+                    let total = scope_total.unwrap_or(0);
+                    failed = total.saturating_sub(generated);
+                    crate::logging::warn(&format!(
+                        "Backfill stopped after {consecutive_batches_without_progress} batches with no embedding progress \
+({generated} generated, {failed} failed of {total} rows): the embedding backend appears unavailable. \
+Rows without vectors are left for a later run."
+                    ));
+                    break;
+                }
             }
         }
         Ok((generated, failed))

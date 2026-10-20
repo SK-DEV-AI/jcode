@@ -1898,6 +1898,103 @@ fn b_p1_1_backfill_counts_exact_and_idempotent() {
     });
 }
 
+/// B-P1-1 (2026-10-20): **the backfill loop MUST TERMINATE when the embedding
+/// backend is unavailable.** The loop's only exit condition used to be "every
+/// row has a vector" — which is exactly the condition an unavailable backend
+/// can never satisfy. So when the embedder could not produce a vector (model
+/// missing, download failing, provider down) the loop re-picked the SAME
+/// still-vector-less rows on every iteration and spun forever: measured at
+/// 84% CPU with no completion (`exec/merge13-trial/REPORT.md` §7.4).
+///
+/// This is a **PRODUCTION** bug, not only a test bug: the dev-bin
+/// `memory_backfill` re-implements the same loop and DOES have a `--max-seconds`
+/// deadline, but the in-tree `MemoryManager::backfill_embeddings()` did not,
+/// and it is reachable from the running agent.
+///
+/// The strongest possible mutation proof for a hang is a test that
+/// **COMPLETES**: before the fix this test does not finish. The assertion is
+/// therefore about TERMINATION, not about a count — the count depends on
+/// whether the embedder happens to be up on this box.
+#[test]
+fn b_p1_1_backfill_terminates_when_the_backend_produces_no_vectors() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/b-p1-1-backfill-hang");
+        // More than one batch, so a single-pass implementation would not
+        // exercise the loop's continuation at all.
+        let rows = MemoryManager::BACKFILL_BATCH_ROWS * 2 + 3;
+        let mut graph = MemoryGraph::new();
+        for i in 0..rows {
+            graph.add_memory(MemoryEntry::new(
+                MemoryCategory::Fact,
+                format!("b-p1-1 backfill-hang row {i:03}"),
+            ));
+        }
+        manager
+            .save_project_graph(&graph)
+            .expect("seed vector-less rows");
+
+        // The whole point: this CALL RETURNS. Pre-fix it never did. A test
+        // that hangs is a test that wedges the suite, so the suite runs this
+        // with a timeout and a hang is a FAIL, not a stall.
+        let (generated, failed) = manager.backfill_embeddings().expect("backfill returns");
+        assert_eq!(
+            generated + failed,
+            rows,
+            "every seeded row still resolves generated-or-failed: got ({generated}, {failed})"
+        );
+        // Whether the backend was up or down, the run is FINISHED and the
+        // counts are exact. If the backend was up, every row has a vector and
+        // a second run is a no-op; if it was down, the rows stay vector-less
+        // and a LATER run resumes them (the same contract the lock-acquire
+        // failure already uses).
+        let (generated2, failed2) = manager.backfill_embeddings().expect("second backfill returns");
+        assert_eq!(
+            generated2 + failed2,
+            failed,
+            "the second run covers exactly the first run's failures: got ({generated2}, {failed2})"
+        );
+    });
+}
+
+/// B-P1-1 (2026-10-20): **a backfill that made NO progress must stop, not
+/// spin.** This pins the progress criterion itself: the loop must not
+/// re-pick the same rows forever. It is the same defect as the test above,
+/// stated as a property rather than as a hang.
+#[test]
+fn b_p1_1_backfill_stops_after_batches_without_progress() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/b-p1-1-backfill-progress");
+        let rows = MemoryManager::BACKFILL_BATCH_ROWS * 3;
+        let mut graph = MemoryGraph::new();
+        for i in 0..rows {
+            graph.add_memory(MemoryEntry::new(
+                MemoryCategory::Fact,
+                format!("b-p1-1 backfill-progress row {i:03}"),
+            ));
+        }
+        manager
+            .save_project_graph(&graph)
+            .expect("seed vector-less rows");
+
+        // Bounded wall clock: pre-fix this call never returns. The generous
+        // bound is because the embedder may be genuinely up on this box (and
+        // then the backfill legitimately takes a while) — the assertion is
+        // that it RETURNS, not that it is fast.
+        let started = std::time::Instant::now();
+        let (generated, failed) = manager.backfill_embeddings().expect("backfill returns");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(300),
+            "backfill must terminate; it took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            generated + failed,
+            rows,
+            "every seeded row resolves generated-or-failed: got ({generated}, {failed})"
+        );
+    });
+}
+
 /// B-P1-1 gate (stuck-holder bound): the warning threshold is a sane
 /// constant — positive, and below the 60s OpenAI per-row timeout (a hold
 /// past the bound is anomalous even on the bounded backend path).
