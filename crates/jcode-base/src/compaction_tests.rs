@@ -176,6 +176,53 @@ impl Provider for MockSummaryProvider {
     }
 }
 
+/// Provider that returns a summary the gate MUST refuse.
+///
+/// This drives the REAL production path — `generate_compaction_artifact` →
+/// the built-in prompt builder → the evidence computation → the gate at the
+/// apply site. It is the only way to prove the evidence is computed from the
+/// span the summarizer actually saw; `inject_completed_result_for_test`
+/// bypasses `generate_compaction_artifact` entirely.
+struct MockBadSummaryProvider;
+
+#[async_trait::async_trait]
+impl Provider for MockBadSummaryProvider {
+    async fn complete(
+        &self,
+        _messages: &[Message],
+        _tools: &[crate::message::ToolDefinition],
+        _system: &str,
+        _resume_session_id: Option<&str>,
+    ) -> Result<EventStream> {
+        Ok(Box::pin(futures::stream::empty()))
+    }
+
+    fn name(&self) -> &str {
+        "mock-bad-summary"
+    }
+
+    fn fork(&self) -> Arc<dyn Provider> {
+        Arc::new(MockBadSummaryProvider)
+    }
+
+    async fn complete_simple(&self, _prompt: &str, _system: &str) -> Result<String> {
+        // A two-character summary of a twenty-message span: the M2 defect,
+        // produced by the real summarizer path.
+        Ok("ok".to_string())
+    }
+
+    async fn complete_simple_with_usage(
+        &self,
+        prompt: &str,
+        system: &str,
+    ) -> Result<(String, jcode_provider_core::SimpleCompletionUsage)> {
+        Ok((
+            self.complete_simple(prompt, system).await?,
+            jcode_provider_core::SimpleCompletionUsage::default(),
+        ))
+    }
+}
+
 fn make_text_message(role: Role, text: &str) -> Message {
     Message {
         role,
@@ -1750,6 +1797,141 @@ not a retelling of the conversation. Terse bullets, not prose.";
     assert!(manager.persisted_state().is_none());
     assert_eq!(manager.summary_refusal_count(), 1);
     assert_eq!(manager.compacted_count, 0);
+}
+
+/// A varied span, so a real summarizer's summary over it is NOT degenerate.
+///
+/// The first version of this fixture used 30 near-identical messages, which
+/// made the summarizer's output genuinely loop-like — and the gate refused
+/// it, correctly: 11 near-identical bullets ARE a degenerate summary. A
+/// fixture that varies its content is what a real transcript looks like.
+fn varied_span(count: usize) -> Vec<Message> {
+    const PATHS: [&str; 6] = [
+        "crates/jcode-base/src/compaction.rs",
+        "crates/jcode-base/src/evidence_fluent.rs",
+        "crates/jcode-app-core/src/agent/compaction.rs",
+        "crates/jcode-tui/src/tui/app/commands.rs",
+        "crates/jcode-compaction-core/src/lib.rs",
+        "crates/jcode-storage/src/lib.rs",
+    ];
+    const ACTIONS: [&str; 6] = [
+        "the summary gate was wired into the apply site",
+        "the length floor was recalibrated against the measured corpus",
+        "the transfer path started refusing a bad summary",
+        "the refusal counter was added to the compaction manager",
+        "the retry guard was deferred until the context grows",
+        "the grounding report was demoted to advisory only",
+    ];
+    (0..count)
+        .map(|index| {
+            let path = PATHS[index % PATHS.len()];
+            let action = ACTIONS[index % ACTIONS.len()];
+            make_text_message(
+                Role::User,
+                &format!(
+                    "step {index}: {action} in {path}, and /var/lib/jcode/cache.db was \
+rewritten with --features embeddings after the EACCES on the retry path"
+                ),
+            )
+        })
+        .collect()
+}
+
+/// A bad summary produced by the REAL summarizer path is refused, and the
+/// messages it would have covered are kept.
+///
+/// This is the end-to-end proof that the gate is wired into the path the
+/// product actually takes: `force_compact_with` → `generate_compaction_artifact`
+/// (which computes the evidence from the span the summarizer was shown) →
+/// the gate at the apply site. The injection-based tests cannot show that,
+/// because they bypass `generate_compaction_artifact` entirely.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bad_summary_from_the_real_summarizer_path_is_refused_and_the_messages_are_kept() {
+    let _lock = crate::storage::lock_test_env();
+    let mut manager = CompactionManager::new().with_budget(4_000);
+    let messages = varied_span(30);
+
+    let provider: Arc<dyn Provider> = Arc::new(MockBadSummaryProvider);
+    manager
+        .force_compact_with(&messages, provider)
+        .expect("manual compaction should start");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        manager.check_and_apply_compaction_with(&messages);
+        if manager.summary_refusal_count() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(
+        manager.summary_refusal_count(),
+        1,
+        "the gate must refuse the real summarizer's bad summary"
+    );
+    assert!(
+        manager.active_summary.is_none(),
+        "a refused summary must not become the active summary"
+    );
+    assert_eq!(
+        manager.compacted_count, 0,
+        "the messages the summary would have covered must NOT be dropped"
+    );
+    let api_messages = manager.messages_for_api_with(&messages);
+    assert_eq!(
+        api_messages.len(),
+        messages.len(),
+        "every kept message must still reach the provider"
+    );
+}
+
+/// A good summary produced by the REAL summarizer path is accepted, stored,
+/// and the compacted messages are dropped from the provider's view.
+///
+/// This is the POSITIVE half of the end-to-end proof: the gate must not
+/// block a healthy session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_good_summary_from_the_real_summarizer_path_is_accepted_and_applied() {
+    let _lock = crate::storage::lock_test_env();
+    let mut manager = CompactionManager::new().with_budget(4_000);
+    let messages = varied_span(30);
+
+    let provider: Arc<dyn Provider> = Arc::new(MockSummaryProvider);
+    manager
+        .force_compact_with(&messages, provider)
+        .expect("manual compaction should start");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        manager.check_and_apply_compaction_with(&messages);
+        if manager.stats().has_summary {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(
+        manager.summary_refusal_count(),
+        0,
+        "a healthy summary must NOT be refused"
+    );
+    let state = manager
+        .persisted_state()
+        .expect("the summary must be stored and applied");
+    assert!(
+        !state.summary_text.trim().is_empty(),
+        "the stored summary must not be empty"
+    );
+    assert!(
+        manager.compacted_count > 0,
+        "an accepted summary must advance the compacted count"
+    );
+    let api_messages = manager.messages_for_api_with(&messages);
+    assert!(
+        api_messages.len() < messages.len(),
+        "the compacted messages must leave the provider's view"
+    );
 }
 
 // ── Budget-shrink rescue (2026-10-17 1336-message drop incident) ─────────
