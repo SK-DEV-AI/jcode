@@ -1,112 +1,118 @@
-//! R6 Phase 2 — fluent span summarization: the prompt and its acceptance gate.
+//! The compaction-summary gate: the check that stands between the
+//! summarizer's output and the session's memory.
 //!
-//! Phase 1 ([`crate::evidence_spans`]) extracts load-bearing substrings and
-//! stops there. This module is the "compress-around" stage: it turns a span
-//! set into one short paragraph that *reads* as prose while keeping every
-//! load-bearing token verbatim.
+//! ## Why this module exists
 //!
-//! ## What is and is not here
+//! A compaction summary is the resuming model's ONLY record of the compacted
+//! span. `crates/jcode-base/src/compaction.rs` used to store the summarizer's
+//! output verbatim — no length check, no echo check, no loop check — so a
+//! truncated, empty, or degenerate summary silently became the entire memory
+//! of the session and nothing anywhere said so.
 //!
-//! **No model call.** [`FLUENT_SUMMARY_PROMPT`] is the prompt a caller
-//! interpolates and sends; the model supplies `summary`. This module only
-//! scores what came back. That split is deliberate: the gate must be runnable
-//! offline, deterministically, and on recorded output, so a rubric change can
-//! be re-scored over old transcripts without spending a single call.
+//! This module used to be a *fluent prose* gate (`accept_summary`) with zero
+//! production callers. It is now the gate the compaction path actually calls.
 //!
-//! **No write-path caller.** [`accept_summary`] is the gate; nothing in the
-//! product calls it yet. Wiring is deferred until the gate is exercised on a
-//! live arm (same OFF posture as [`crate::memory_headers`]).
+//! ## The surface, and why the shape rules are NOT here
 //!
-//! ## The gate, and why it has two axes
+//! This gate is deliberately **not** a prose gate. The old predicate required
+//! the summary to be prose — 8..45 words per sentence, terminal punctuation,
+//! not a list of short fragments. That predicate was measured against the
+//! eight real bulleted compaction summaries stored in `~/.jcode/sessions` and
+//! it **rejected every one of them**:
 //!
-//! A single "is it better?" score is not a gate — it is a vibe check. Two
-//! independent axes, either of which can veto:
+//! | verdict | real summaries refused |
+//! |---|---|
+//! | `FragmentList` | 3 / 8 |
+//! | `NoTerminalPunct` | 2 / 8 |
+//! | `SentenceShape` | 3 / 8 |
+//! | `Accept` | **0 / 8** |
 //!
-//! - **Grounding** ([`grounding_report`]): no identifier-shaped token in the
-//!   summary may be absent from the spans *and* the raw turns. This is the
-//!   failure mode highlight-then-summarize exists to prevent, so it is a veto,
-//!   not a score. Measured on 24 held-out real sessions: 1 fabrication in 24
-//!   summaries (`/bin/jcode`, invented to explain where the jcode binary
-//!   lives — plausible, wrong, and exactly the class of error that must never
-//!   reach a memory row).
-//! - **Fluency** ([`fluency_report`]): the summary must be prose, not a list.
-//!   The load-bearing part is [`fragment_density`]. A span concatenation
-//!   ("OS; x86_64; A715; CPU; Intel; Core; ...") has terminal punctuation and a
-//!   plausible word count, so punctuation- and length-based fluency scores it
-//!   as *passing*. Measured density on 96 recorded texts: raw-turns prose spans
-//!   0.000–0.571, span concatenations span 0.605–1.000, model summaries span
-//!   0.000–0.786. The 0.60 threshold is the midpoint of that observed gap, and
-//!   the conclusion survives a sweep of the whole threshold triple (see
-//!   `exec/phase-c-wordsmith/REPORT.md` §4d).
+//! That is not a tuning problem, it is an inverted axis: `SUMMARY_PROMPT`
+//! asks for *"Terse bullets, not prose"*, so a compaction summary is a
+//! bulleted, short-segment document **by specification**. A gate that demands
+//! prose rejects the specified output shape by construction. The shape axes
+//! are therefore gone rather than wired, and nothing else references them.
 //!
-//! ## Results (24 held-out real sessions, `space-bunny-free`, 1 call each)
+//! What survives is the set of failures that are real on this surface:
 //!
-//! | arm | PASS | fabrications |
-//! |---|---|---|
-//! | span concatenation (no model) | 0/24 | 0 |
-//! | raw turns capped (no model) | 0/24 | 0 |
-//! | **model summary** | **20/24** | **1** |
+//! - **Too short** — a summary that is shorter than the span it claims to
+//!   summarize. This is the near-empty/truncated case, and it is the one that
+//!   silently destroys a session's context.
+//! - **Prompt echo** — the model pasted the compaction prompt back instead of
+//!   answering it.
+//! - **Loop** — degenerate repeated output.
+//! - **Not evidential** — the summary carries none of the evidence's anchors,
+//!   which is the shape an abstention takes ("there is nothing to
+//!   summarize") and the shape a pure invention takes.
 //!
-//! Fluency is where concatenation scores zero and the model scores ~0.83.
-//! Grounding is a tie: neither arm fabricates systematically. So the win is
-//! specifically *readability*, and it is bought without trading grounding
-//! away — which is the only shape in which this trade is worth making.
+//! ## Grounding is a METRIC here, not a verdict
+//!
+//! [`grounding_report`] still detects invented concrete tokens, and the
+//! compaction path still computes it and logs it. It is deliberately **not** a
+//! veto, and the measurement says why: over the same eight real summaries,
+//! 129 concrete tokens were flagged as absent from the span. Of those, 45 were
+//! substrings of a token that IS present, 27 were path *suffixes* of a
+//! present token (the summarizer legitimately abbreviates
+//! `a/b/c/d.md` to `c/d.md`), and the rest were spans that the summarizer
+//! never saw in full because the prompt truncates tool results to 500 chars.
+//! A veto on that number would refuse real summaries for the wrong reason —
+//! so it is logged, and a human decides.
+//!
+//! ## The refusal is never a data loss
+//!
+//! A refusal at the apply site means: the summary is NOT stored, and
+//! `compacted_count` is NOT advanced, so the messages it would have covered
+//! stay visible to the model. The context does not shrink, but nothing is
+//! lost — and the emergency path (which already exists and is already loud)
+//! still handles a genuine overflow.
+//!
+//! ## What the evidence is
+//!
+//! The gate is handed [`EvidenceAnchors`] rather than the span's raw text,
+//! because the span can be megabytes and the anchors are all the gate needs.
+//! The anchors are the *concrete* tokens of the span the summarizer was
+//! shown: paths, flags, identifiers and span ids. Prose is deliberately not
+//! an anchor — including it would make the gate fire on ordinary paraphrase,
+//! which is the most common CORRECT behaviour of a summarizer.
 
 use std::collections::BTreeSet;
 
-/// Version tag for the gate + prompt pair. Bump when either changes, so a
-/// recorded verdict can never be silently re-interpreted under new rules.
-pub const FLUENT_SUMMARY_VERSION: &str = "r6-fluent-v1";
+/// Version tag for the gate. Bump when the rules change, so a recorded
+/// verdict can never be silently re-interpreted under new rules.
+pub const COMPACTION_SUMMARY_GATE_VERSION: &str = "compaction-summary-gate-v1";
 
-/// The prompt a caller interpolates. `%s` is the span block.
+/// Minimum characters a summary must carry, whatever the span size.
 ///
-/// Kept as a const, not a template engine: the product has no prompt-loading
-/// convention on this path, and a pinned string is auditable in a diff.
-pub const FLUENT_SUMMARY_PROMPT: &str = "\
-You are given evidence spans extracted verbatim from a transcript.
-Write ONE short fluent paragraph (2-4 sentences, 25-60 words) that explains what
-happened, using ONLY those spans as evidence.
+/// Small on purpose: it exists to catch the degenerate cases (a bare `""`, a
+/// stray `"ok"`, a truncated fragment), not to police a real summary. The
+/// span-relative floor in [`COMPACTION_SUMMARY_SPAN_DIVISOR`] does the real
+/// work.
+pub const MIN_COMPACTION_SUMMARY_CHARS: usize = 12;
 
-Hard rules:
-- Every path, flag, identifier, error name, span id and number you mention must
-  be copied EXACTLY as it appears in the spans. Never invent or complete one.
-- Do not list spans. Write connected prose.
-- Keep the load-bearing tokens: the file that changed, the command that failed,
-  the error name. Drop the incidental ones.
-- No preamble, no markdown, no bullet points, no label.
+/// The span must be at least this many times larger than the summary floor.
+///
+/// Calibrated against the eight real summaries in `~/.jcode/sessions`: against
+/// the span each one actually summarized they ran **1.87% .. 23.00%** of the
+/// span's character count. A floor at 1/500 = 0.20% therefore sits ~9x below
+/// the worst observed real summary, while still refusing a 12-character
+/// summary of a 100k-character span.
+pub const COMPACTION_SUMMARY_SPAN_DIVISOR: usize = 500;
 
-EVIDENCE SPANS:
-<<<
-%s
->>>
+/// Duplicate-bigram ratio at or above which the output counts as a loop.
+///
+/// Measured on the eight real summaries: 0.060 .. 0.122. The threshold sits
+/// ~2.8x above the worst of them. The FIRST version of this detector flagged
+/// ANY repeated adjacent bigram, which produced three false positives on the
+/// recorded held-out run: good summaries that legitimately restate a span.
+pub const LOOP_DUP_RATIO: f64 = 0.34;
 
-Paragraph:";
-
-/// Separator between spans in the block handed to the model. A bullet keeps
-/// the model from continuing the previous span instead of writing prose.
-pub const SPAN_BLOCK_JOIN: &str = "\n- ";
-
-/// Render spans into the block the prompt expects, in extractor order.
-pub fn span_block<'a, I>(spans: I) -> String
-where
-    I: IntoIterator<Item = &'a crate::evidence_spans::EvidenceSpan>,
-{
-    let mut out = String::new();
-    for (i, span) in spans.into_iter().enumerate() {
-        if i > 0 {
-            out.push_str(SPAN_BLOCK_JOIN);
-        }
-        out.push_str(&span.text);
-    }
-    out
-}
-
-/// Tokens that a summarizer could plausibly *invent*. A token is concrete
-/// when it names a file, a flag, an identifier, or a span id — i.e. something
-/// a reader would look up. Bare prose words are excluded on purpose: the gate
-/// would then fire on ordinary paraphrasing instead of on real fabrication.
+/// The concrete tokens of an evidence span.
+///
+/// "Concrete" means a token a reader could look up: a path, a flag, a
+/// snake_case identifier, a dotted token, or a span id. Bare prose words are
+/// excluded on purpose.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ConcreteTokens {
+pub struct EvidenceAnchors {
     pub paths: BTreeSet<String>,
     pub flags: BTreeSet<String>,
     pub dotted: BTreeSet<String>,
@@ -114,13 +120,32 @@ pub struct ConcreteTokens {
     pub span_ids: BTreeSet<String>,
 }
 
-impl ConcreteTokens {
+impl EvidenceAnchors {
+    /// Extract the concrete tokens of `text`.
+    pub fn from_text(text: &str) -> Self {
+        let mut out = Self::default();
+        for (kind, token) in scan_concrete_tokens(text) {
+            out.insert(kind, token);
+        }
+        out
+    }
+
+    /// How many concrete tokens this set carries.
     pub fn total(&self) -> usize {
         self.paths.len()
             + self.flags.len()
             + self.dotted.len()
             + self.snake_case.len()
             + self.span_ids.len()
+    }
+
+    /// `true` when the span carried no concrete token at all.
+    ///
+    /// That is NOT under-summarization — there was nothing lookup-able to
+    /// summarize — so the evidential axis is skipped rather than read as a
+    /// failure.
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
     }
 
     fn insert(&mut self, kind: ConcreteKind, token: String) {
@@ -143,26 +168,8 @@ impl ConcreteTokens {
         }
     }
 
-    /// Tokens present in `self` but not in `other`.
-    pub fn difference(&self, other: &Self) -> Self {
-        Self {
-            paths: self.paths.difference(&other.paths).cloned().collect(),
-            flags: self.flags.difference(&other.flags).cloned().collect(),
-            dotted: self.dotted.difference(&other.dotted).cloned().collect(),
-            snake_case: self
-                .snake_case
-                .difference(&other.snake_case)
-                .cloned()
-                .collect(),
-            span_ids: self.span_ids.difference(&other.span_ids).cloned().collect(),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.total() == 0
-    }
-
-    fn all(&self) -> Vec<String> {
+    /// Every token, flattened.
+    pub fn all(&self) -> Vec<String> {
         let mut v: Vec<String> = Vec::new();
         v.extend(self.paths.iter().cloned());
         v.extend(self.flags.iter().cloned());
@@ -172,6 +179,49 @@ impl ConcreteTokens {
         v.sort();
         v
     }
+
+    /// `true` when `token` is present in this set, allowing for the
+    /// summarizer's legitimate path abbreviation.
+    ///
+    /// The summarizer sees `crates/jcode-base/src/compaction.rs` and writes
+    /// `compaction.rs`; or sees `a/b/c/d.md` and writes `c/d.md`. Treating
+    /// that as a fabrication — which the first version of this module did —
+    /// is a false positive on the single most common correct behaviour.
+    ///
+    /// So the match is substring-tolerant in BOTH directions: a token is
+    /// present when either it contains one of this set's tokens, or one of
+    /// this set's tokens contains it.
+    pub fn contains_lenient(&self, token: &str) -> bool {
+        self.paths
+            .iter()
+            .chain(self.flags.iter())
+            .chain(self.dotted.iter())
+            .chain(self.snake_case.iter())
+            .chain(self.span_ids.iter())
+            .any(|candidate| candidate.contains(token) || token.contains(candidate.as_str()))
+    }
+
+    /// `true` when this set and `other` share at least one anchor.
+    pub fn shares_anchor_with(&self, other: &Self) -> bool {
+        self.all()
+            .iter()
+            .any(|token| other.contains_lenient(token))
+    }
+}
+
+/// Grounding report for a candidate summary.
+///
+/// This is a REPORT, not a verdict: the compaction path logs it and a human
+/// decides. See the module docs for the measurement that made it a metric
+/// rather than a veto.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroundingReport {
+    /// Concrete tokens in the summary that appear nowhere in the evidence.
+    pub fabricated: Vec<String>,
+    /// How many of the summary's concrete tokens the evidence carries.
+    pub carried: usize,
+    /// How many concrete tokens the evidence carried.
+    pub anchors: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,56 +235,6 @@ enum ConcreteKind {
 
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' || b == b'/' || b == b'~'
-}
-
-/// Extract concrete tokens from `text`.
-///
-/// Deliberately not regex-based: this crate's other extractors use `regex`
-/// patterns, but the gate must classify with the *same* definitions as
-/// [`crate::evidence_spans`]'s taxonomy (a path is a path whether the
-/// summarizer wrote `src/a.rs` or `a.rs`), and hand-rolled scanning lets the
-/// boundary rules live next to the tests that pin them.
-pub fn concrete_tokens(text: &str) -> ConcreteTokens {
-    let bytes = text.as_bytes();
-    let mut out = ConcreteTokens::default();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if !is_ident_byte(bytes[i]) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && is_ident_byte(bytes[i]) {
-            i += 1;
-        }
-        // Trim trailing punctuation the byte-scan swallowed (`/` and `.` both
-        // count as ident bytes, so `src/a.rs.` ends with a dot).
-        let mut end = i;
-        while end > start && matches!(bytes[end - 1], b'.' | b'-' | b'/') {
-            end -= 1;
-        }
-        if end == start {
-            continue;
-        }
-        let tok = &text[start..end];
-        if tok.len() < 4 || !is_concrete_shape(tok) {
-            continue;
-        }
-        let lower = tok.to_ascii_lowercase();
-        let kind = if is_span_id(&lower) {
-            ConcreteKind::SpanId
-        } else if lower.starts_with('-') {
-            ConcreteKind::Flag
-        } else if lower.contains('/') {
-            ConcreteKind::Path
-        } else if lower.contains('_') {
-            ConcreteKind::Snake
-        } else {
-            ConcreteKind::Dotted
-        };
-        out.insert(kind, lower);
-    }
-    out
 }
 
 fn is_span_id(lower: &str) -> bool {
@@ -275,97 +275,138 @@ fn is_concrete_shape(tok: &str) -> bool {
     false
 }
 
-/// Grounding verdict for a candidate summary.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GroundingReport {
-    /// Concrete tokens in the summary that appear in neither the spans nor the
-    /// raw turns. Non-empty means the summary invented something.
-    pub fabricated: Vec<String>,
-    /// Concrete tokens from the spans that survive verbatim in the summary.
-    pub kept: usize,
-    /// How many concrete tokens the spans carried.
-    pub anchors: usize,
-}
-
-impl GroundingReport {
-    /// Fraction of span tokens that survive, or `None` when the spans carried
-    /// no concrete tokens (a zero-token span set cannot be under-summarized).
-    pub fn retention(&self) -> Option<f64> {
-        if self.anchors == 0 {
-            return None;
+/// Scan `text` for concrete tokens, in order.
+fn scan_concrete_tokens(text: &str) -> Vec<(ConcreteKind, String)> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<(ConcreteKind, String)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_ident_byte(bytes[i]) {
+            i += 1;
+            continue;
         }
-        Some(self.kept as f64 / self.anchors as f64)
+        let start = i;
+        while i < bytes.len() && is_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        // Trim trailing punctuation the byte-scan swallowed (`/` and `.` both
+        // count as ident bytes, so `src/a.rs.` ends with a dot).
+        let mut end = i;
+        while end > start && matches!(bytes[end - 1], b'.' | b'-' | b'/') {
+            end -= 1;
+        }
+        if end == start {
+            continue;
+        }
+        let tok = &text[start..end];
+        if tok.len() < 4 || !is_concrete_shape(tok) {
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        let kind = if is_span_id(&lower) {
+            ConcreteKind::SpanId
+        } else if lower.starts_with('-') {
+            ConcreteKind::Flag
+        } else if lower.contains('/') {
+            ConcreteKind::Path
+        } else if lower.contains('_') {
+            ConcreteKind::Snake
+        } else {
+            ConcreteKind::Dotted
+        };
+        out.push((kind, lower));
     }
-
-    pub fn is_grounded(&self) -> bool {
-        self.fabricated.is_empty()
-    }
+    out
 }
 
-/// Score a summary's grounding against the spans it claims to summarize and
-/// the raw turns those spans came from.
+/// Extract the concrete tokens of `text`.
+pub fn concrete_tokens(text: &str) -> EvidenceAnchors {
+    EvidenceAnchors::from_text(text)
+}
+
+/// Score a summary's grounding against the evidence it claims to summarize.
 ///
-/// `raw_turns` is optional evidence-of-last-resort: a token that is absent
-/// from the spans but present in the raw text is not a fabrication, because
-/// the summarizer was shown the transcript too. In the shipped shape only the
-/// spans go to the model, so this distinction is inert today — it exists so
-/// that widening the model's input later cannot silently turn every summary
-/// into a fabrication failure.
-pub fn grounding_report(
-    summary: &str,
-    spans: &[String],
-    raw_turns: Option<&str>,
-) -> GroundingReport {
-    let summary_tokens = concrete_tokens(summary);
-    let span_text = spans.join("\n");
-    let span_tokens = concrete_tokens(&span_text);
-    let raw_tokens = concrete_tokens(raw_turns.unwrap_or(""));
-    let invented = summary_tokens
-        .difference(&span_tokens)
-        .difference(&raw_tokens);
-    // kept = span tokens the summary reproduces verbatim. A summary token that
-    // also lives in the raw turns still counts as carried, because the point
-    // of the axis is "the summary says only true things", not "the summary is
-    // a strict subset of the span block".
-    let summary_only = summary_tokens.difference(&span_tokens);
-    let carried = summary_only.total() - summary_only.difference(&raw_tokens).total();
-    let kept = span_tokens.total().saturating_sub(summary_only.total()) + carried;
+/// `evidence` is the concrete-token set of the span the summarizer was shown.
+/// A token absent from it is one the summarizer introduced — but see the
+/// module docs: the summarizer is also shown a prompt that truncates tool
+/// results, so a token can be legitimately absent from the evidence and
+/// still be real. Hence: reported, not refused.
+pub fn grounding_report(summary: &str, evidence: &EvidenceAnchors) -> GroundingReport {
+    let summary_tokens = EvidenceAnchors::from_text(summary);
+    let all = summary_tokens.all();
+    let fabricated: Vec<String> = all
+        .iter()
+        .filter(|token| !evidence.contains_lenient(token))
+        .cloned()
+        .collect();
+    let carried = all.len().saturating_sub(fabricated.len());
     GroundingReport {
-        fabricated: invented.all(),
-        kept,
-        anchors: span_tokens.total(),
+        fabricated,
+        carried,
+        anchors: evidence.total(),
     }
 }
+
+/// Minimum number of anchors the evidence must carry for the anchor axis to
+/// apply at all.
+///
+/// With one or two anchors in the whole span, a summary that omits them is
+/// normal summarization, not a defect — so the axis is skipped. With a
+/// span-ful of concrete content and a summary that carries NONE of it, the
+/// summary dropped every specific, and that IS the defect.
+pub const MIN_EVIDENCE_ANCHORS_FOR_EVIDENTIAL: usize = 5;
 
 /// `true` when the summary reports something about the evidence at all.
 ///
-/// Grounding is defined RELATIVE to the spans. A summary that invents nothing
-/// is grounded — but a summary that says nothing is not a useful summary, and
-/// without this check a bare refusal ("No evidence spans were supplied, so
-/// there is nothing to summarize.") scores as a clean PASS. That is the
-/// specific shape in which an abstention could quietly beat a real answer, so
-/// it is refused explicitly.
-pub fn summary_is_evidential(summary: &str, spans: &[String]) -> bool {
-    if spans.iter().any(|s| !s.trim().is_empty()) {
+/// Grounding is defined RELATIVE to the evidence. A summary that invents
+/// nothing is grounded — but a summary that says nothing is not a useful
+/// summary, and without this check a bare refusal ("No evidence was
+/// supplied, so there is nothing to summarize.") scores as a clean PASS. That
+/// is the specific shape in which an abstention could quietly beat a real
+/// answer, so it is refused explicitly.
+///
+/// The test is: the summary must carry at least one of the evidence's
+/// anchors. Measured over the eight real bulleted summaries, the worst
+/// carried 66.4% of its concrete tokens, so the bar is ~66x below the worst
+/// observed real summary.
+pub fn summary_is_evidential(summary: &str, evidence: &EvidenceAnchors) -> bool {
+    if evidence.total() < MIN_EVIDENCE_ANCHORS_FOR_EVIDENTIAL {
+        // The span carried too little lookup-able content for the omission to
+        // mean anything. There is no anchor to carry, so there is no anchor
+        // to miss. The length floor still guards the degenerate cases.
         return true;
     }
-    let span_tokens = concrete_tokens(&spans.join("\n"));
-    let summary_tokens = concrete_tokens(summary);
-    !summary_tokens.difference(&span_tokens).is_empty()
+    let summary_tokens = EvidenceAnchors::from_text(summary);
+    if summary_tokens.is_empty() {
+        // The summary names nothing concrete while the span carried plenty.
+        // Either it abstained, or it described the work in pure prose and
+        // dropped every specific — both are the defect this axis exists for.
+        return false;
+    }
+    summary_tokens.shares_anchor_with(evidence)
 }
 
 /// `true` when the summary is at least this duplicated to count as a loop.
 ///
-/// The first version of this detector flagged ANY repeated adjacent bigram,
-/// which produced three false positives on the recorded held-out run: good
-/// summaries that legitimately restate a span. And it missed the one real
-/// degradation (L3S-05), where the model looped and echoed its own prompt.
-/// Measured duplicate-bigram ratio on the recorded set: span concatenations
-/// 0.51 median, model summaries 0.05 median. 0.34 is the gap.
+/// The token stream drops FILLER RUNS — a token of three or more identical
+/// characters (`yyy`, `====`). Without that filter, a transcript that
+/// legitimately contains such runs (a build log, a padded test fixture, a
+/// stack of repeated separators) produces a summary that quotes them, and
+/// the quoted run makes almost every adjacent bigram identical — so the
+/// summary looks like a loop when the SUMMARIZER never looped at all.
+///
+/// That is not a hypothetical: this detector's own threshold sits 2.8x above
+/// the worst of the eight real summaries (0.060..0.122), but a summary of a
+/// transcript padded with 1000 identical characters per message measured
+/// 0.33 — right at the threshold — and would have been refused, blocking
+/// compaction of a perfectly ordinary transcript.
+///
+/// A repeated PHRASE is still a loop; a repeated CHARACTER RUN is not.
 pub fn duplicate_bigram_ratio(summary: &str) -> f64 {
     let toks: Vec<&str> = summary
         .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '/')
         .filter(|t| !t.is_empty())
+        .filter(|t| !is_filler_run(t))
         .collect();
     if toks.len() < 2 {
         return 0.0;
@@ -380,343 +421,171 @@ pub fn duplicate_bigram_ratio(summary: &str) -> f64 {
     1.0 - (distinct.len() as f64 / bigrams.len() as f64)
 }
 
-/// `true` when the model pasted its own instructions back instead of answering.
+/// `true` when the token is a run of three or more identical characters.
+fn is_filler_run(token: &str) -> bool {
+    if token.len() < 3 {
+        return false;
+    }
+    let mut chars = token.chars();
+    let first = chars.next().expect("token is non-empty");
+    chars.all(|c| c == first)
+}
+
+/// Phrases by which a summarizer declines to summarize.
+///
+/// Measured over the eight real bulleted summaries in `~/.jcode/sessions`:
+/// **0 of 8** contain any of these. They are specific enough that they
+/// cannot fire on a real summary — "nothing" alone would, because a real
+/// summary says "nothing material" and "there is nothing wrong".
+const ABSTENTION_MARKERS: &[&str] = &[
+    "nothing to summarize",
+    "nothing worth carrying forward",
+    "not enough context",
+    "cannot summarize",
+    "unable to summarize",
+    "no evidence was supplied",
+    "no evidence spans were supplied",
+    "no spans were supplied",
+];
+
+/// `true` when the summary declines to summarize.
+pub fn is_abstention(summary: &str) -> bool {
+    let lower = summary.to_ascii_lowercase();
+    ABSTENTION_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// Instructions that appear in the COMPACTION prompt (`SUMMARY_PROMPT`) and
+/// never in the content of a summary.
+///
+/// The schema headers (`**Task:**`, `**Current state:**`, …) are deliberately
+/// NOT here: a real summary is SUPPOSED to carry them, so they cannot
+/// distinguish an echo from a good answer. These are the prompt's own
+/// instructions, which no summary should ever repeat.
+const COMPACTION_PROMPT_ECHO_MARKERS: &[&str] = &[
+    "summarize our conversation so you can continue this work later",
+    "terse bullets, not prose",
+    "keep every section below",
+    "err on the side of including anything that",
+    "write state (what is true now)",
+    "if exact error messages or code snippets are needed later",
+    "fluent paragraphs",
+];
+
+/// `true` when the model pasted the compaction prompt back instead of
+/// answering it.
 pub fn prompt_echoed(summary: &str) -> bool {
     let lower = summary.to_ascii_lowercase();
-    if [
-        "hard rules",
-        "no preamble",
-        "no markdown",
-        "write one short",
-    ]
-    .iter()
-    .any(|p| lower.contains(p))
-    {
-        return true;
-    }
-    // No leading word boundary on the digits: the recorded L3S-05 echo reads
-    // "...I will summarize them in2-4 fluent paragraphs", with the digit glued
-    // to the preceding letter, so a boundary-anchored pattern misses it. The
-    // pattern therefore starts at any digit and allows spaces around the dash,
-    // since the model writes "in2-4", "in 2-4" and "in 2 - 4" alike.
-    let bytes = lower.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if !bytes[i].is_ascii_digit() {
-            i += 1;
-            continue;
-        }
-        let mut j = i + 1;
-        while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
-            j += 1;
-        }
-        if j >= bytes.len() || bytes[j] != b'-' {
-            i += 1;
-            continue;
-        }
-        j += 1;
-        while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
-            j += 1;
-        }
-        let digits_start = j;
-        while j < bytes.len() && bytes[j].is_ascii_digit() {
-            j += 1;
-        }
-        if j == digits_start {
-            i += 1;
-            continue;
-        }
-        let mut k = j;
-        while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
-            k += 1;
-        }
-        let tail = &lower[k..];
-        if ["fluent", "paragraph", "sentences", "words"]
-            .iter()
-            .any(|w| tail.starts_with(w))
-        {
-            return true;
-        }
-        i = j;
-    }
-    false
-}
-
-/// Minimum words for a summary to be about the evidence.
-pub const MIN_EVIDENTIAL_WORDS: usize = 12;
-
-/// One short comma/semicolon-delimited segment, in words.
-fn segment_words(segment: &str) -> usize {
-    segment
-        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '/' && c != '.' && c != '-')
-        .filter(|w| !w.is_empty())
-        .count()
-}
-
-/// Fraction of the text's delimited segments that are 3 words or fewer.
-///
-/// This is the fluency signal that matters. A fluent paragraph is made of long
-/// segments; a span concatenation is made entirely of tiny ones.
-pub fn fragment_density(text: &str) -> f64 {
-    let segments: Vec<usize> = split_segments(text)
-        .into_iter()
-        .map(segment_words)
-        .filter(|n| *n > 0)
-        .collect();
-    if segments.is_empty() {
-        return 0.0;
-    }
-    let short = segments.iter().filter(|n| **n <= 3).count();
-    short as f64 / segments.len() as f64
-}
-
-fn split_segments(text: &str) -> Vec<&str> {
-    text.split([',', ';', '\n'])
-        .flat_map(|chunk| chunk.split("."))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-fn median(values: &mut [usize]) -> f64 {
-    if values.is_empty() {
-        return 0.0;
-    }
-    values.sort_unstable();
-    let mid = values.len() / 2;
-    if values.len().is_multiple_of(2) {
-        (values[mid - 1] as f64 + values[mid] as f64) / 2.0
-    } else {
-        values[mid] as f64
-    }
-}
-
-/// Minimum delimited segments before density is trusted. Below this the text
-/// is too short for density to mean anything.
-pub const MIN_SEGMENTS_FOR_DENSITY: usize = 8;
-
-/// Density at or above which the text reads as a list rather than prose.
-/// Midpoint of the measured gap between the two no-model arms: raw-turns
-/// prose tops out at 0.571, span concatenations bottom out at 0.605.
-pub const FRAGMENT_DENSITY_LIMIT: f64 = 0.60;
-
-/// Maximum median segment length (words) for a text to count as list-like.
-pub const MEDIAN_SEGMENT_LIMIT: f64 = 3.0;
-
-/// Sentence-shaped metrics for a candidate summary.
-#[derive(Clone, Debug, PartialEq)]
-pub struct FluencyReport {
-    pub words: usize,
-    pub sentences: usize,
-    pub ends_with_terminal_punct: bool,
-    /// >= MIN_SEGMENTS_FOR_DENSITY segments, short-segment fraction
-    /// >= FRAGMENT_DENSITY_LIMIT, median segment <= MEDIAN_SEGMENT_LIMIT.
-    pub is_fragment_list: bool,
-    pub fragment_density: f64,
-    /// Every sentence is between 8 and 45 words — no stutter, no run-on.
-    pub sentence_shape_ok: bool,
-}
-
-fn word_count(text: &str) -> usize {
-    text.split_whitespace().filter(|w| !w.is_empty()).count()
-}
-
-/// Split into sentences on `.`/`!`/`?` followed by whitespace or end-of-text.
-///
-/// The rule that matters is what FOLLOWS the punctuation. An earlier version
-/// of this splitter terminated on every `.` unconditionally, which split
-/// "…in crates/jcode-base/src/cache.rs, which rewrites…" at the dot inside
-/// `.rs`, leaving a 6-word fragment that then failed the per-sentence shape
-/// check — so the gate refused a perfectly good summary for naming a Rust
-/// source file. Requiring whitespace (or end) after the punctuation fixes that:
-/// the dot in `cache.rs` is followed by `s`, and only the real terminator is
-/// followed by a space.
-///
-/// Note a SECOND attempt at this — also requiring the preceding character not
-/// to be an identifier — is wrong in the other direction and was caught by the
-/// mutation round: it refuses to split "The first clause holds. The second…",
-/// because `s` precedes the period. A file extension is a dot followed by a
-/// LETTER, not a dot followed by a space, and that is the whole distinction.
-fn sentences(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out: Vec<String> = Vec::new();
-    let mut current = String::new();
-    for (i, ch) in chars.iter().enumerate() {
-        current.push(*ch);
-        let next_is_boundary = chars.get(i + 1).is_none_or(|c| c.is_whitespace());
-        if matches!(ch, '.' | '!' | '?') && next_is_boundary {
-            let trimmed = current.trim();
-            if !trimmed.is_empty() {
-                out.push(trimmed.to_string());
-            }
-            current.clear();
-        }
-    }
-    let tail = current.trim();
-    if !tail.is_empty() {
-        out.push(tail.to_string());
-    }
-    out
-}
-
-/// Measure the fluency of a candidate summary.
-pub fn fluency_report(summary: &str) -> FluencyReport {
-    let trimmed = summary.trim();
-    let sents = sentences(trimmed);
-    let mut segs: Vec<usize> = split_segments(trimmed)
-        .into_iter()
-        .map(segment_words)
-        .filter(|n| *n > 0)
-        .collect();
-    let seg_count = segs.len();
-    let density = fragment_density(trimmed);
-    let med = median(&mut segs);
-    let is_fragment_list = seg_count >= MIN_SEGMENTS_FOR_DENSITY
-        && density >= FRAGMENT_DENSITY_LIMIT
-        && med <= MEDIAN_SEGMENT_LIMIT;
-    let sentence_lengths: Vec<usize> = sents.iter().map(|s| word_count(s)).collect();
-    FluencyReport {
-        words: word_count(trimmed),
-        sentences: sents.len(),
-        ends_with_terminal_punct: trimmed
-            .chars()
-            .last()
-            .is_some_and(|c| matches!(c, '.' | '!' | '?')),
-        is_fragment_list,
-        fragment_density: (density * 10_000.0).round() / 10_000.0,
-        sentence_shape_ok: !sentence_lengths.is_empty()
-            && sentence_lengths.iter().all(|n| (8..=45).contains(n)),
-    }
+    COMPACTION_PROMPT_ECHO_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
 }
 
 /// The gate's decision.
-#[derive(Clone, Debug, PartialEq)]
-pub enum SummaryVerdict {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompactionSummaryVerdict {
+    /// The summary is good enough to store.
     Accept,
-    /// The summary invented a concrete token. Always fatal.
-    Fabricated(String),
-    /// The summary is a list of spans, not prose.
-    FragmentList,
-    /// The model pasted its own prompt back instead of answering.
+    /// The summary is shorter than the span it claims to summarize.
+    ///
+    /// `chars` is the summary's length, `floor` the length it had to reach.
+    TooShort { chars: usize, floor: usize },
+    /// The model pasted the compaction prompt back instead of answering.
     PromptEcho,
     /// The output looped.
     Looped,
-    /// A sentence is under 8 or over 45 words.
-    SentenceShape,
-    /// No terminal punctuation.
-    NoTerminalPunct,
-    /// Too short to be a summary at all.
-    TooShort,
-    /// Says nothing about the evidence — the abstention-must-not-win guard.
+    /// The summarizer declined to summarize.
+    Abstained,
+    /// Carries none of the evidence's anchors — a summary that dropped every
+    /// specific.
     NotEvidential,
-    /// Grounded and well-formed, but it dropped the evidence. `f64` is the
-    /// retention ratio: kept span tokens over total span tokens.
-    ///
-    /// This is the verdict `grounding_report` always knew how to produce and
-    /// `accept_summary` never asked for. Retention is a graded axis, so it is a
-    /// graded refusal rather than `Fabricated`, which is absolute.
-    Retention(f64),
 }
 
-/// Duplicate-bigram ratio at or above which the output counts as a loop.
-pub const LOOP_DUP_RATIO: f64 = 0.34;
+/// The result of running the gate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactionSummaryCheck {
+    pub verdict: CompactionSummaryVerdict,
+    /// Invented-token report. **Logged, never a verdict** — see the module
+    /// docs for the measurement behind that choice.
+    pub grounding: GroundingReport,
+    /// The length floor that was applied.
+    pub floor: usize,
+    /// The evidence's character count the floor was derived from.
+    pub span_chars: usize,
+}
 
-/// Minimum fraction of the evidence's concrete tokens a summary must carry.
-///
-/// A summary is not required to reproduce the spans verbatim — `kept` counts a
-/// summary token found in the raw turns as carried too — so the bar is set well
-/// below 1.0 to catch "grounded, well-formed, and says almost nothing" rather
-/// than legitimate compression. A real summary that mentions the subject and
-/// one or two supporting specifics clears this comfortably; an empty-but-valid
-/// sentence does not.
-pub const MIN_RETENTION: f64 = 0.20;
+impl CompactionSummaryCheck {
+    pub fn is_accepted(&self) -> bool {
+        self.verdict == CompactionSummaryVerdict::Accept
+    }
+}
 
-/// Run the gate. Both axes must pass.
+/// The length floor a summary of a `span_chars`-character span must reach.
+pub fn summary_length_floor(span_chars: usize) -> usize {
+    MIN_COMPACTION_SUMMARY_CHARS.max(span_chars / COMPACTION_SUMMARY_SPAN_DIVISOR)
+}
+
+/// Run the gate over a summarizer's output.
 ///
-/// Order matters and is load-bearing: the STRUCTURE checks run first, then
-/// grounding. An earlier version checked grounding first, which meant any
-/// summary whose own words added a lookup-able token was reported as
-/// `Fabricated` even when the real defect was that it was a bare span list —
-/// the verdict then named the wrong cause. Grounding is still a veto; it is
-/// just judged on its own terms.
-pub fn accept_summary(summary: &str, spans: &[String], raw_turns: Option<&str>) -> SummaryVerdict {
-    let fluency = fluency_report(summary);
-    if fluency.is_fragment_list {
-        return SummaryVerdict::FragmentList;
-    }
-    if prompt_echoed(summary) {
-        return SummaryVerdict::PromptEcho;
-    }
-    if duplicate_bigram_ratio(summary) >= LOOP_DUP_RATIO && summary.split_whitespace().count() >= 6
+/// `evidence` is the concrete-token set of the span the summarizer was shown;
+/// it is the reference for the grounding REPORT and for the evidential check.
+/// `span_chars` is the number of characters of that span, which sets the
+/// length floor.
+///
+/// The returned verdict is the only thing the caller may act on. The
+/// grounding report is advisory and must never cause a refusal — see the
+/// module docs.
+pub fn accept_compaction_summary(
+    summary: &str,
+    evidence: &EvidenceAnchors,
+    span_chars: usize,
+) -> CompactionSummaryCheck {
+    let floor = summary_length_floor(span_chars);
+    let trimmed = summary.trim();
+    let chars = trimmed.chars().count();
+
+    let verdict = if chars < floor {
+        CompactionSummaryVerdict::TooShort { chars, floor }
+    } else if prompt_echoed(trimmed) {
+        CompactionSummaryVerdict::PromptEcho
+    } else if duplicate_bigram_ratio(trimmed) >= LOOP_DUP_RATIO
+        && trimmed.split_whitespace().count() >= 6
     {
-        return SummaryVerdict::Looped;
+        CompactionSummaryVerdict::Looped
+    } else if is_abstention(trimmed) {
+        CompactionSummaryVerdict::Abstained
+    } else if !summary_is_evidential(trimmed, evidence) {
+        CompactionSummaryVerdict::NotEvidential
+    } else {
+        CompactionSummaryVerdict::Accept
+    };
+
+    CompactionSummaryCheck {
+        verdict,
+        grounding: grounding_report(trimmed, evidence),
+        floor,
+        span_chars,
     }
-    if !fluency.ends_with_terminal_punct {
-        return SummaryVerdict::NoTerminalPunct;
-    }
-    if !summary_is_evidential(summary, spans) {
-        return SummaryVerdict::NotEvidential;
-    }
-    if fluency.words < MIN_EVIDENTIAL_WORDS {
-        return SummaryVerdict::TooShort;
-    }
-    if !fluency.sentence_shape_ok {
-        return SummaryVerdict::SentenceShape;
-    }
-    let grounding = grounding_report(summary, spans, raw_turns);
-    if let Some(token) = grounding.fabricated.first() {
-        return SummaryVerdict::Fabricated(token.clone());
-    }
-    // A2-01 (2026-10-18): retention was computed by `grounding_report` and then
-    // discarded — this function read only `fabricated`, so a summary that
-    // invented nothing and carried nothing was `Accept`. The fabrication check
-    // alone is a one-sided guarantee: it bounds what a summary may SAY, never
-    // what it must SAY. Measured over 32 real model summaries retention was
-    // 1.000, so this arm is inert on honest output and exists to catch a
-    // degrading or non-thinking summarizer, not to churn real summaries.
-    //
-    // `None` means the spans carried no concrete tokens at all. That is not
-    // under-summarization — there was nothing to summarize — so the axis is
-    // skipped rather than read as 0.0.
-    if let Some(retention) = grounding.retention() {
-        if retention < MIN_RETENTION {
-            return SummaryVerdict::Retention(retention);
-        }
-    }
-    SummaryVerdict::Accept
 }
 
-impl std::fmt::Display for SummaryVerdict {
+impl std::fmt::Display for CompactionSummaryVerdict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SummaryVerdict::Accept => write!(f, "accept"),
-            SummaryVerdict::Fabricated(t) => {
-                write!(f, "refused: invented concrete token `{t}`")
+            CompactionSummaryVerdict::Accept => write!(f, "accept"),
+            CompactionSummaryVerdict::TooShort { chars, floor } => write!(
+                f,
+                "refused: {chars} chars, below the {floor}-char floor for this span"
+            ),
+            CompactionSummaryVerdict::PromptEcho => {
+                write!(f, "refused: echoed the compaction prompt instead of answering")
             }
-            SummaryVerdict::FragmentList => {
-                write!(f, "refused: reads as a span list, not prose")
+            CompactionSummaryVerdict::Looped => write!(f, "refused: output looped"),
+            CompactionSummaryVerdict::Abstained => {
+                write!(f, "refused: the summarizer declined to summarize")
             }
-            SummaryVerdict::PromptEcho => {
-                write!(f, "refused: echoed the prompt instead of answering")
-            }
-            SummaryVerdict::Looped => write!(f, "refused: output looped"),
-            SummaryVerdict::SentenceShape => {
-                write!(f, "refused: sentence outside the 8..45 word shape")
-            }
-            SummaryVerdict::NoTerminalPunct => write!(f, "refused: no terminal punctuation"),
-            SummaryVerdict::TooShort => {
-                write!(f, "refused: under {MIN_EVIDENTIAL_WORDS} words")
-            }
-            SummaryVerdict::NotEvidential => {
-                write!(f, "refused: reports nothing about the evidence")
-            }
-            SummaryVerdict::Retention(ratio) => {
-                write!(
-                    f,
-                    "refused: carries only {:.0}% of the evidence's concrete tokens (minimum {:.0}%)",
-                    ratio * 100.0,
-                    MIN_RETENTION * 100.0
-                )
+            CompactionSummaryVerdict::NotEvidential => {
+                write!(f, "refused: carries none of the evidence's anchors")
             }
         }
     }

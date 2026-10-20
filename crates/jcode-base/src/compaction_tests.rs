@@ -3,6 +3,44 @@ use crate::provider::{EventStream, Provider};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Build a summary that is REALISTIC for the span the summarizer was shown.
+///
+/// A real summarizer writes a bulleted STATE document whose length is a small
+/// fraction of the span it read — measured over the eight real summaries in
+/// `~/.jcode/sessions`, 1.87%..23.00% of the span's character count.
+///
+/// The gate's length floor is calibrated against exactly that ratio, so a
+/// mock that returns a FIXED 20-character string would be REFUSED — and
+/// correctly so: a 20-character summary of a 5MB span IS the defect the gate
+/// exists to catch. The mock has to behave like a summarizer, not like a
+/// stub.
+///
+/// The summary is built from the prompt's own content, which makes it
+/// realistic in the three ways that matter: it is long enough for the span,
+/// it is not a loop, and it carries the span's anchors.
+fn mock_summary(prompt: &str, marker: &str) -> String {
+    // The prompt is `span_text + "\n\n---\n\n" + SUMMARY_PROMPT`.
+    let span = prompt.split("\n\n---\n\n").next().unwrap_or(prompt);
+    // 5% of the span, so the mock sits inside the measured 1.87%..23.00% band.
+    let target = (span.len() / 20).clamp(64, 400_000);
+    let mut out = String::from(marker);
+    out.push_str("\n\n");
+    for line in span.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let clipped: String = line.chars().take(160).collect();
+        out.push_str("- ");
+        out.push_str(&clipped);
+        out.push('\n');
+        if out.len() >= target {
+            break;
+        }
+    }
+    out
+}
+
 struct MockSummaryProvider;
 
 struct UsageOnlyNativeProvider {
@@ -123,7 +161,7 @@ impl Provider for MockSummaryProvider {
     }
 
     async fn complete_simple(&self, prompt: &str, _system: &str) -> Result<String> {
-        Ok(format!("summary({} chars)", prompt.len()))
+        Ok(mock_summary(prompt, "summary of prior work"))
     }
 
     async fn complete_simple_with_usage(
@@ -1512,12 +1550,206 @@ fn apply_path_records_summarizer_and_trigger() {
         })
         .collect();
     let mut manager = CompactionManager::new().with_budget(1_000_000);
-    manager.inject_completed_result_for_test(4, "reactive", "custom summary", "custom");
+    manager.inject_completed_result_for_test(4, "reactive", "custom summary", "custom", &messages[..4]);
     manager.check_and_apply_compaction_with(&messages);
     let state = manager.persisted_state().expect("state applied");
     assert_eq!(state.summary_text, "custom summary");
     assert_eq!(state.trigger.as_deref(), Some("reactive"));
     assert_eq!(state.summarizer.as_deref(), Some("custom"));
+}
+
+// ── The compaction-summary gate (2026-10-19) ──────────────────────────────
+//
+// The summarizer's output used to be stored verbatim: no length check, no
+// echo check, no loop check, no log. A truncated, empty, or degenerate
+// summary silently became the entire memory of the session (the
+// compaction-loss audit's M2). The gate at the apply site fixes that.
+//
+// The contract these tests pin:
+//   (a) a summary the gate refuses is NOT stored, and the messages it would
+//       have covered are NOT lost;
+//   (b) a summary the gate accepts is stored and applied exactly as before;
+//   (c) the gate is genuinely WIRED — removing the call site fails a test;
+//   (d) a realistic near-empty summary is caught.
+
+/// A REAL bulleted compaction summary, abridged but structurally exact.
+///
+/// Taken from `~/.jcode/sessions/session_spider_1791739793579_d7651536fd24fdcd.json`.
+/// The compaction prompt asks for *"Terse bullets, not prose"*, so this IS
+/// the shape a real summary has — and it must be ACCEPTED.
+const REAL_BULLETED_SUMMARY: &str = r#"## Session Consolidation Summary — `session_ant_1789317667267_c17939a1a5960233`
+
+- **Task:** Consolidate the full transcript of session `session_ant_1789317667267_c17939a1a5960233` (title "sup") into project-scope memory, following the ordered protocol: (1) semantic-search memory per candidate predicate, (2) verify survivors against raw transcript + newer rows, (3) tombstone/link on contradiction. Durable facts only; NOOP where nothing material.
+- **Current state:** STILL IN EXTRACTION PHASE — no memory writes made yet. Raw session located and structurally parsed; user-message corpus dumped to `/tmp`; four candidate-predicate memory searches run (all empty). Not yet done: full candidate-fact sweep, tail/mid extraction, verification, writes.
+- **Decisions:**
+  - Work from raw JSON, not compaction summary (protocol: disk beats summaries); summary read only as an index of what to verify.
+  - Filtered automated noise from user turns before fact extraction.
+- **Discoveries (verified this session):**
+  - Session file `~/.jcode/sessions/session_ant_1789317667267_c17939a1a5960233.json` = **65,216,421 bytes**, **23,602 messages** (12,774 user / 10,828 assistant). Backup `.bak` = 65,216,107 bytes.
+  - `session_ant_1789317667267_c17939a1a5960233.journal.jsonl` **does NOT exist** (`wc: ... No such file or directory`, exit 1) — use the `.json` messages array only.
+  - Metadata: title `sup`, status `Closed`, cwd `/home/sk`, created `2026-09-13T16:41:07Z`, updated `2026-10-11T17:29:50Z`, build v0.94.134-dev.
+  - Memory store: `/home/sk/.jcode/memory/projects/`; **500 existing project memories**.
+- **Failed attempts:**
+  - `wc -l` on the `.journal.jsonl` returned exit 1 — the file does not exist.
+- **Next steps:** Run the full candidate-fact sweep over the 1,145 substantive user messages, then verify each survivor against the raw transcript.
+"#;
+
+/// A span with real content, so the gate's length floor and anchor axis
+/// both have something to work with.
+///
+/// The content mirrors what the real bulleted summary above was written
+/// FROM: the same session file, the same paths. That matters — the gate's
+/// anchor axis asks "does the summary carry anything from the span it
+/// claims to summarize?", and a span with no relation to its summary would
+/// (correctly) fail that question for reasons that have nothing to do with
+/// the defect being tested.
+fn gate_span(count: usize) -> Vec<Message> {
+    (0..count)
+        .map(|index| {
+            make_text_message(
+                Role::User,
+                &format!(
+                    "step {index} of the consolidation protocol read the session file \
+~/.jcode/sessions/session_ant_1789317667267_c17939a1a5960233.json and dumped the \
+user corpus to /tmp/user_msgs.txt, then searched /home/sk/.jcode/memory/projects/ \
+for candidates; the nightly sync also touched crates/jcode-base/src/compaction.rs \
+and wrote /var/lib/jcode/cache.db with --features embeddings and EACCES on retry"
+                ),
+            )
+        })
+        .collect()
+}
+
+/// (a) A summary the gate refuses is NOT stored, and the messages it would
+/// have covered are KEPT.
+#[test]
+fn a_refused_summary_is_not_stored_and_the_messages_are_kept() {
+    let _lock = crate::storage::lock_test_env();
+    let messages = gate_span(10);
+    let mut manager = CompactionManager::new().with_budget(1_000_000);
+    // "ok" is below the length floor for this span.
+    manager.inject_completed_result_for_test(6, "reactive", "ok", "custom", &messages[..6]);
+    manager.check_and_apply_compaction_with(&messages);
+
+    assert!(
+        manager.persisted_state().is_none(),
+        "a refused summary must NOT be stored"
+    );
+    assert!(
+        manager.active_summary.is_none(),
+        "a refused summary must not become the active summary"
+    );
+    assert_eq!(
+        manager.compacted_count, 0,
+        "the messages the summary would have covered must NOT be dropped"
+    );
+    // The messages are still what the model would see.
+    let api_messages = manager.messages_for_api_with(&messages);
+    assert_eq!(
+        api_messages.len(),
+        messages.len(),
+        "the kept messages must still reach the provider"
+    );
+}
+
+/// (b) A REAL bulleted summary is stored and applied exactly as before.
+#[test]
+fn a_real_bulleted_summary_is_stored_and_applied() {
+    let _lock = crate::storage::lock_test_env();
+    let messages = gate_span(10);
+    let mut manager = CompactionManager::new().with_budget(1_000_000);
+    manager.inject_completed_result_for_test(
+        6,
+        "reactive",
+        REAL_BULLETED_SUMMARY,
+        "custom",
+        &messages[..6],
+    );
+    manager.check_and_apply_compaction_with(&messages);
+
+    let state = manager.persisted_state().expect("state applied");
+    assert_eq!(
+        state.summary_text, REAL_BULLETED_SUMMARY,
+        "an accepted summary must be stored verbatim"
+    );
+    assert_eq!(manager.compacted_count, 6, "the compacted count must advance");
+    assert_eq!(manager.summary_refusal_count(), 0);
+    // The summary reaches the provider, and the compacted messages do not.
+    let api_messages = manager.messages_for_api_with(&messages);
+    assert_eq!(api_messages.len(), messages.len() - 6 + 1);
+    assert!(
+        api_messages[0]
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Text { text, .. } if text.contains("Session Consolidation Summary"))),
+        "the summary must be the first thing the model sees"
+    );
+}
+
+/// (c) The gate is genuinely WIRED.
+///
+/// This test fails if the gate call is removed from the apply site: with the
+/// call gone, the refused summary would be stored and the refusal counter
+/// would stay at zero.
+#[test]
+fn the_gate_is_wired_into_the_apply_site() {
+    let _lock = crate::storage::lock_test_env();
+    let messages = gate_span(10);
+    let mut manager = CompactionManager::new().with_budget(1_000_000);
+    manager.inject_completed_result_for_test(6, "reactive", "ok", "custom", &messages[..6]);
+    manager.check_and_apply_compaction_with(&messages);
+
+    assert_eq!(
+        manager.summary_refusal_count(),
+        1,
+        "the gate must fire at the apply site — a removed call would leave this at 0"
+    );
+}
+
+/// (d) A realistic near-empty summary is caught.
+///
+/// The compaction prompt asks the model to write "none" in a section when it
+/// is empty. A summary that says "none" in EVERY section, for a span that
+/// carried real content, is a summary that dropped everything — and it must
+/// not become the session's memory.
+#[test]
+fn a_realistic_near_empty_summary_is_caught() {
+    let _lock = crate::storage::lock_test_env();
+    let messages = gate_span(10);
+    let mut manager = CompactionManager::new().with_budget(1_000_000);
+    let near_empty = "## Summary\n\n- **Task:** none\n- **Current state:** none\n- **Decisions:** none\n- **Discoveries:** none\n- **Failed attempts:** none\n";
+    manager.inject_completed_result_for_test(
+        6,
+        "reactive",
+        near_empty,
+        "custom",
+        &messages[..6],
+    );
+    manager.check_and_apply_compaction_with(&messages);
+
+    assert!(
+        manager.persisted_state().is_none(),
+        "a near-empty summary must not be stored"
+    );
+    assert_eq!(manager.summary_refusal_count(), 1);
+    assert_eq!(manager.compacted_count, 0);
+}
+
+/// A prompt echo is caught too — the model pasted the prompt back.
+#[test]
+fn an_echoed_prompt_is_not_stored() {
+    let _lock = crate::storage::lock_test_env();
+    let messages = gate_span(10);
+    let mut manager = CompactionManager::new().with_budget(1_000_000);
+    let echo = "Summarize our conversation so you can continue this work later. \
+The summary is the resuming model's only record: write STATE (what is true now), \
+not a retelling of the conversation. Terse bullets, not prose.";
+    manager.inject_completed_result_for_test(6, "reactive", echo, "custom", &messages[..6]);
+    manager.check_and_apply_compaction_with(&messages);
+
+    assert!(manager.persisted_state().is_none());
+    assert_eq!(manager.summary_refusal_count(), 1);
+    assert_eq!(manager.compacted_count, 0);
 }
 
 // ── Budget-shrink rescue (2026-10-17 1336-message drop incident) ─────────
@@ -1583,11 +1815,11 @@ impl Provider for MockSummarizingProvider {
 
     async fn complete_simple_with_usage(
         &self,
-        _prompt: &str,
+        prompt: &str,
         _system: &str,
     ) -> Result<(String, jcode_provider_core::SimpleCompletionUsage)> {
         Ok((
-            "RESCUE SUMMARY of prior work".to_string(),
+            mock_summary(prompt, "RESCUE SUMMARY of prior work"),
             jcode_provider_core::SimpleCompletionUsage::default(),
         ))
     }

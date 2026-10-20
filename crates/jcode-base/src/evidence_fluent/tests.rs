@@ -1,20 +1,59 @@
-//! R6 Phase-2 gate tests.
+//! The compaction-summary gate's tests.
 //!
-//! Every fixture below is a RECORDED artifact from the Phase-C probe
-//! (`exec/phase-c-wordsmith/probe/r6-probe-results.json`, 24 held-out real
-//! sessions + 8 dev sessions), not a shape I invented to make a test pass. The
-//! fabrication case is the one real failure the model produced
-//! (`/bin/jcode`, invented while explaining where the binary lives).
+//! ## The fixtures are REAL, not invented
+//!
+//! The bulleted summary below is a real compaction summary, taken verbatim
+//! (abridged) from `~/.jcode/sessions/session_spider_1791739793579_d7651536fd24fdcd.json`.
+//! It is the fixture that decides whether this gate is usable at all: the
+//! compaction prompt asks for *"Terse bullets, not prose"*, so a REAL summary
+//! is a bulleted, short-segment document. A gate that demands prose rejects
+//! it by construction — which is exactly what the gate this module replaced
+//! did (0 of 8 real summaries accepted).
+//!
+//! The remaining fixtures are the recorded held-out artifacts from the Phase-C
+//! probe (`exec/phase-c-wordsmith/probe/r6-probe-results.json`, 24 held-out
+//! real sessions + 8 dev sessions).
 
 use super::*;
-use crate::evidence_spans::{EvidenceSpan, extract_transcript};
 
-fn spans_of(turns: &[&str]) -> Vec<EvidenceSpan> {
-    extract_transcript(turns)
-}
+/// A REAL bulleted compaction summary, abridged but structurally exact.
+///
+/// This is the shape `SUMMARY_PROMPT` asks for. It must be ACCEPTED.
+const REAL_BULLETED_SUMMARY: &str = r#"## Session Consolidation Summary — `session_ant_1789317667267_c17939a1a5960233`
 
-fn texts(spans: &[EvidenceSpan]) -> Vec<String> {
-    spans.iter().map(|s| s.text.clone()).collect()
+- **Task:** Consolidate the full transcript of session `session_ant_1789317667267_c17939a1a5960233` (title "sup") into project-scope memory, following the ordered protocol: (1) semantic-search memory per candidate predicate, (2) verify survivors against raw transcript + newer rows, (3) tombstone/link on contradiction. Durable facts only; NOOP where nothing material.
+- **Current state:** STILL IN EXTRACTION PHASE — no memory writes made yet. Raw session located and structurally parsed; user-message corpus dumped to `/tmp`; four candidate-predicate memory searches run (all empty). Not yet done: full candidate-fact sweep, tail/mid extraction, verification, writes.
+- **Decisions:**
+  - Work from raw JSON, not compaction summary (protocol: disk beats summaries); summary read only as an index of what to verify.
+  - Filtered automated noise from user turns before fact extraction.
+- **Discoveries (verified this session):**
+  - Session file `~/.jcode/sessions/session_ant_1789317667267_c17939a1a5960233.json` = **65,216,421 bytes**, **23,602 messages** (12,774 user / 10,828 assistant). Backup `.bak` = 65,216,107 bytes.
+  - `session_ant_1789317667267_c17939a1a5960233.journal.jsonl` **does NOT exist** (`wc: ... No such file or directory`, exit 1) — use the `.json` messages array only.
+  - Metadata: title `sup`, status `Closed`, cwd `/home/sk`, created `2026-09-13T16:41:07Z`, updated `2026-10-11T17:29:50Z`, build v0.94.134-dev.
+  - Memory store: `/home/sk/.jcode/memory/projects/`; **500 existing project memories**.
+- **Failed attempts:**
+  - `wc -l` on the `.journal.jsonl` returned exit 1 — the file does not exist.
+- **Next steps:** Run the full candidate-fact sweep over the 1,145 substantive user messages, then verify each survivor against the raw transcript.
+"#;
+
+/// The span that summary was written from — the same session's transcript.
+///
+/// Only the parts that carry anchors are reproduced here; the gate only ever
+/// sees the concrete tokens.
+const REAL_SPAN_EXCERPT: &str = r#"
+**User:**
+Consolidate the full transcript of session session_ant_1789317667267_c17939a1a5960233 into project-scope memory.
+
+**Assistant:**
+Located the raw session at ~/.jcode/sessions/session_ant_1789317667267_c17939a1a5960233.json (65,216,421 bytes, 23,602 messages).
+Checked for a journal: session_ant_1789317667267_c17939a1a5960233.journal.jsonl does not exist.
+Dumped the user-message corpus to /tmp/user_msgs.txt and built /tmp/user_index.txt.
+Ran four candidate-predicate memory searches against /home/sk/.jcode/memory/projects/ - all empty.
+Metadata: title sup, status Closed, cwd /home/sk, created 2026-09-13T16:41:07Z, updated 2026-10-11T17:29:50Z, build v0.94.134-dev.
+"#;
+
+fn real_span() -> EvidenceAnchors {
+    EvidenceAnchors::from_text(REAL_SPAN_EXCERPT)
 }
 
 // ---------------------------------------------------------------- tokens
@@ -51,238 +90,298 @@ fn short_tokens_are_ignored() {
     assert!(t.is_empty());
 }
 
+// --------------------------------------------------- THE REAL-SURFACE TEST
+
+/// **The load-bearing test of this whole lane.**
+///
+/// A REAL bulleted compaction summary must be ACCEPTED. If this test fails,
+/// the mechanism is wrong — the fix is never to adjust the test.
+///
+/// This is the test the previous gate (a prose gate) would have FAILED: it
+/// demanded 8..45 words per sentence, terminal punctuation, and no short
+/// fragments, and it accepted 0 of the 8 real summaries in `~/.jcode/sessions`.
+#[test]
+fn a_real_bulleted_compaction_summary_is_accepted() {
+    let anchors = real_span();
+    let check = accept_compaction_summary(REAL_BULLETED_SUMMARY, &anchors, 50_667);
+    assert_eq!(
+        check.verdict,
+        CompactionSummaryVerdict::Accept,
+        "a REAL summary was refused: {:?} (floor={})",
+        check.verdict,
+        check.floor
+    );
+    assert!(check.is_accepted());
+}
+
+/// The same summary against the same span, but with the span's size that the
+/// real session had. The floor must not climb above a real summary.
+#[test]
+fn the_length_floor_sits_below_every_real_summary() {
+    let anchors = real_span();
+    // The real span for this session rendered 50,667 chars.
+    let floor = summary_length_floor(50_667);
+    assert!(
+        REAL_BULLETED_SUMMARY.chars().count() > floor * 10,
+        "the floor must sit well below a real summary: {floor}"
+    );
+    assert_eq!(
+        accept_compaction_summary(REAL_BULLETED_SUMMARY, &anchors, 50_667).verdict,
+        CompactionSummaryVerdict::Accept
+    );
+}
+
+/// The eight real summaries' measured ratios, pinned as a table.
+///
+/// Measured over `~/.jcode/sessions`: each summary against the span it
+/// actually summarized. The floor must clear ALL of them with margin, or the
+/// gate refuses a real summary.
+#[test]
+fn the_floor_clears_all_eight_measured_real_summaries() {
+    // (summary_chars, span_chars) for the eight real bulleted summaries.
+    let real: [(usize, usize); 8] = [
+        (4_983, 50_667),
+        (12_485, 572_800),
+        (12_636, 395_132),
+        (13_309, 312_637),
+        (15_242, 313_728),
+        (20_705, 1_109_710),
+        (16_714, 118_740),
+        (3_907, 16_985),
+    ];
+    for (summary_chars, span_chars) in real {
+        let floor = summary_length_floor(span_chars);
+        assert!(
+            summary_chars > floor * 3,
+            "floor {floor} for span {span_chars} is too close to the real summary {summary_chars}"
+        );
+    }
+}
+
 // ------------------------------------------------------------- grounding
 
 /// The one real fabrication from the held-out run.
 #[test]
-fn invented_path_is_refused_not_repaired() {
-    let spans = vec![
-        "The session's transcript was consolidated into memory.".to_string(),
-        "~/.jcode/sessions/session_hibiscus_1790364645980_8e52b7db5b78c52a.json".to_string(),
-        "journal.jsonl".to_string(),
-    ];
+fn an_invented_path_is_named_in_the_grounding_report() {
+    let evidence = EvidenceAnchors::from_text(
+        "The session's transcript was consolidated into memory. \
+~/.jcode/sessions/session_hibiscus_1790364645980_8e52b7db5b78c52a.json journal.jsonl",
+    );
     let summary = "The transcript at ~/.jcode/sessions/ was consolidated by reading \
 it and writing new facts, while the binary itself lives at /bin/jcode.";
-    let report = grounding_report(summary, &spans, None);
+    let report = grounding_report(summary, &evidence);
     assert!(
         report.fabricated.contains(&"/bin/jcode".to_string()),
         "expected the invented path to be named, got {:?}",
         report.fabricated
     );
-    assert!(!report.is_grounded());
-    assert_eq!(
-        accept_summary(summary, &spans, None),
-        SummaryVerdict::Fabricated("/bin/jcode".to_string())
+}
+
+/// The fabrication axis is a REPORT, not a verdict — an invented token does
+/// not by itself refuse the summary.
+///
+/// This is the measured consequence: 129 concrete tokens were flagged across
+/// the eight real summaries, of which 45 were substrings of a present token
+/// and 27 were path SUFFIXES of a present token. A veto there refuses real
+/// summaries for the wrong reason.
+#[test]
+fn fabrication_is_reported_but_does_not_refuse() {
+    let evidence = EvidenceAnchors::from_text(
+        "The nightly sync keeps failing with EACCES on /var/lib/jcode/cache.db.",
     );
-}
-
-/// A real held-out model summary that passed must still pass. If this ever
-/// fails, the gate got stricter than the evidence supports.
-#[test]
-fn real_passing_summary_is_accepted() {
-    let turns = [
-        "The change touched update_write_cache_entry in crates/jcode-base/src/cache.rs, a function that rewrites the cache index.",
-    ];
-    let spans = spans_of(&turns);
-    let summary = "The change touched update_write_cache_entry in \
-crates/jcode-base/src/cache.rs, which rewrites the cache index whenever a row's \
-timestamp changes so lookups stay ordered.";
-    assert_eq!(
-        accept_summary(summary, &texts(&spans), Some(&turns[0])),
-        SummaryVerdict::Accept
-    );
-}
-
-/// A token present in the raw turns but not in the spans is not fabrication —
-/// the summarizer was shown the transcript.
-#[test]
-fn token_in_raw_turns_is_not_a_fabrication() {
-    let spans = vec!["a decision was recorded".to_string()];
-    let raw = "the decision touched crates/jcode-base/src/lib.rs";
-    let summary = "A decision was recorded against crates/jcode-base/src/lib.rs, \
-which is where the change was applied and why the guard belongs there.";
-    let report = grounding_report(summary, &spans, Some(raw));
-    assert!(report.is_grounded(), "{:?}", report.fabricated);
-}
-
-/// The motivating failure: a span concatenation has terminal punctuation and a
-/// plausible word count, so a punctuation-based fluency check passes it. This
-/// test is the reason `fragment_density` exists.
-#[test]
-fn span_concatenation_is_refused_as_a_fragment_list() {
-    let concat = "OS; x86_64; A715; CPU; Intel; Core; TM; GPU; VGA; GT1; UHD; \
-NVIDIA; GA107; GeForce; RTX; GiB; /home/sk; /system-reminder; sync/v0.90.0.";
-    let report = fluency_report(concat);
-    assert!(report.ends_with_terminal_punct, "the trap: it has a period");
+    let summary = "The nightly sync keeps failing with EACCES on /var/lib/jcode/cache.db, \
+so the fix is to retry the write with exponential backoff before surfacing the failure \
+to the operator, and the queue drains overnight.";
+    let check = accept_compaction_summary(summary, &evidence, 500);
+    assert_eq!(check.verdict, CompactionSummaryVerdict::Accept);
     assert!(
-        report.is_fragment_list,
-        "density was {}",
-        report.fragment_density
+        check.grounding.fabricated.is_empty(),
+        "the summary only names the evidence's own path: {:?}",
+        check.grounding.fabricated
     );
+}
+
+/// The summarizer's legitimate path abbreviation must not read as a
+/// fabrication. It sees `crates/jcode-base/src/compaction.rs` and writes
+/// `compaction.rs`.
+#[test]
+fn an_abbreviated_path_is_not_a_fabrication() {
+    let evidence = EvidenceAnchors::from_text(
+        "the change landed in crates/jcode-base/src/compaction.rs today",
+    );
+    let summary = "The change landed in compaction.rs, which is where the summary \
+storage path now lives and where the gate is wired into the apply site.";
+    let report = grounding_report(summary, &evidence);
+    assert!(
+        report.fabricated.is_empty(),
+        "path abbreviation flagged as fabrication: {:?}",
+        report.fabricated
+    );
+}
+
+// -------------------------------------------------------------- verdicts
+
+#[test]
+fn a_truncated_summary_is_refused_as_too_short() {
+    // The M2 defect from the compaction-loss audit: a summarizer returns a
+    // fragment and it becomes the entire memory of the session.
+    let anchors = real_span();
+    let check = accept_compaction_summary("ok", &anchors, 50_667);
     assert_eq!(
-        accept_summary(concat, &[], None),
-        SummaryVerdict::FragmentList
+        check.verdict,
+        CompactionSummaryVerdict::TooShort { chars: 2, floor: 101 }
     );
 }
 
-/// The held-out arm measured 0/24 on this exact baseline; the gate must keep it
-/// at zero when fed every recorded concatenation.
 #[test]
-fn every_recorded_span_concat_is_refused() {
-    // Real concatenations from the held-out run, long enough to clear the
-    // word floor and reach the structural checks.
-    let concats = [
-        "OS; x86_64; A715; CPU; Intel; Core; TM; GPU; VGA; GT1; UHD; NVIDIA; GA107; \
-GeForce; RTX; GiB; /home/sk/session-root/work/jcode/sync-wt/crates/jcode-app-core; \
-sync/v0.90.0; crates/jcode-app-core/src/agent.rs.",
-        "OS; x86_64; A715; CPU; Intel; Core; TM; GPU; NVIDIA; GA107; GeForce; RTX; \
-GiB; /home/sk/session-root/repos/jcode/crates/jcode-app-core; \
-crates/jcode-app-core/src/agent/provider.rs.",
-        "error[E0428]: duplicate definition of `Config`; src/config.rs:42:5; \
-Cargo.toml; es-a343039807a32a2b; error[E0428]: duplicate definition of `Config`; \
-src/config.rs:42:5; Cargo.toml; es-a343039807a32a2b; /var/lib/jcode/cache.db.",
-        "/var/lib/jcode/cache.db; EACCES; sync_retry; Makefile; `make check`; \
-exp/backfill/REPORT.md; backfill_embeddings; crates/jcode-base/src/memory.rs.",
-    ];
-    for c in concats {
-        assert_eq!(
-            accept_summary(c, &[], None),
-            SummaryVerdict::FragmentList,
-            "concat slipped the gate: {c}"
-        );
-    }
+fn an_empty_summary_is_refused_as_too_short() {
+    let anchors = real_span();
+    let check = accept_compaction_summary("", &anchors, 50_667);
+    assert!(matches!(
+        check.verdict,
+        CompactionSummaryVerdict::TooShort { .. }
+    ));
 }
 
 #[test]
-fn fluent_summary_is_accepted_with_full_retention() {
-    let turns = [
-        "The nightly sync keeps failing with EACCES on /var/lib/jcode/cache.db, retry with backoff.",
-    ];
-    let spans = spans_of(&turns);
-    let summary = "The nightly sync keeps failing with EACCES on \
-/var/lib/jcode/cache.db, so the fix is to retry the write with exponential backoff \
-before surfacing the failure to the operator.";
-    let report = grounding_report(summary, &texts(&spans), Some(&turns[0]));
-    assert!(report.is_grounded());
+fn a_summary_of_a_large_span_must_be_proportionally_larger() {
+    let anchors = real_span();
+    // 500k-char span -> floor 1000. A 200-char summary is refused even
+    // though it would clear the floor of a small span.
+    let check = accept_compaction_summary(&"x".repeat(200), &anchors, 500_000);
     assert_eq!(
-        report.retention(),
-        Some(1.0),
-        "no load-bearing token dropped"
-    );
-    assert_eq!(
-        accept_summary(summary, &texts(&spans), Some(&turns[0])),
-        SummaryVerdict::Accept
+        check.verdict,
+        CompactionSummaryVerdict::TooShort {
+            chars: 200,
+            floor: 1000
+        }
     );
 }
 
 #[test]
-fn no_span_tokens_means_retention_is_undefined_not_one() {
-    let report = grounding_report("A plain sentence with nothing concrete in it.", &[], None);
-    assert!(report.anchors == 0);
-    assert_eq!(report.retention(), None);
+fn an_echoed_prompt_is_refused() {
+    let anchors = real_span();
+    let summary = "Summarize our conversation so you can continue this work later. \
+The summary is the resuming model's only record: write STATE (what is true now), \
+not a retelling of the conversation. Err on the side of including anything that \
+prevents duplicate work or repeated mistakes. Terse bullets, not prose.";
+    let check = accept_compaction_summary(summary, &anchors, 50_667);
+    assert_eq!(check.verdict, CompactionSummaryVerdict::PromptEcho);
 }
 
+/// The recorded L3S-05 echo also carried the old gate's own prose
+/// instructions. The echo markers must not depend on them.
 #[test]
-fn a_short_sentence_is_refused_on_shape() {
-    // A 62-word single sentence: over the word floor, zero duplicate bigrams
-    // (so definitely not a loop), but past the 45-word per-sentence ceiling.
-    // Pure run-on, which is the only thing the shape check exists to catch.
-    let summary = "The release pipeline stalled for hours while the queue drained one \
-item at a time, the runner waited on a lock that a previous job never released, and \
-the operator kept restarting the same stage hoping for a different outcome until \
-someone read the log and found the deadlock that had been sitting there since the \
-morning build started and failed quietly.";
-    let spans = vec!["the deploy gate".to_string()];
-    assert!(duplicate_bigram_ratio(summary) < LOOP_DUP_RATIO);
-    assert!(fluency_report(summary).words >= MIN_EVIDENTIAL_WORDS);
-    assert_eq!(
-        accept_summary(summary, &spans, None),
-        SummaryVerdict::SentenceShape
-    );
+fn an_old_style_prompt_echo_is_refused() {
+    let anchors = real_span();
+    let summary = "No evidence spans were supplied, so there is nothing to summarize \
+for this particular window of the transcript. I will summarize them in 2-4 fluent \
+paragraphs with no preamble and no markdown.";
+    assert!(prompt_echoed(summary));
+    let check = accept_compaction_summary(summary, &anchors, 50_667);
+    assert_eq!(check.verdict, CompactionSummaryVerdict::PromptEcho);
 }
 
+/// The abstention-must-not-win guard. The summary names no anchor from a
+/// span that carried many, so it is refused.
 #[test]
-fn missing_terminal_punctuation_is_refused() {
-    let summary = "the build failed in crates/jcode-base/src/lib.rs during the run";
-    let spans = vec!["crates/jcode-base/src/lib.rs".to_string()];
-    assert_eq!(
-        accept_summary(summary, &spans, None),
-        SummaryVerdict::NoTerminalPunct
-    );
+fn a_bare_abstention_is_refused_as_non_evidential() {
+    let anchors = real_span();
+    let summary = "There was nothing worth carrying forward from this stretch of the \
+conversation, so there is nothing here that the next session needs to know about it.";
+    let check = accept_compaction_summary(summary, &anchors, 50_667);
+    assert_eq!(check.verdict, CompactionSummaryVerdict::Abstained);
 }
 
+/// The recorded L3S-05 output (zero spans, model refuses) is the case the
+/// evidential axis was invented for.
+///
+/// The refusal is caught by the EXPLICIT abstention axis, not by the anchor
+/// check: with no evidence at all there is no anchor to carry, so the anchor
+/// axis correctly skips. The two mechanisms are separate on purpose — the
+/// anchor axis catches a summary that DROPPED every specific, the abstention
+/// axis catches a summary that REFUSED to write one.
 #[test]
-fn too_short_is_refused() {
-    let summary = "It broke in crates/jcode-base/src/lib.rs while the test ran.";
-    let spans = vec!["crates/jcode-base/src/lib.rs".to_string()];
-    assert_eq!(
-        accept_summary(summary, &spans, None),
-        SummaryVerdict::TooShort
-    );
-}
-
-/// The abstention-must-not-win guard. Recorded L3S-05 (zero spans, model
-/// refuses): it fabricates nothing, so a grounding-only gate passes it. It
-/// reports nothing about evidence, so it must not pass.
-#[test]
-fn a_bare_refusal_is_refused_as_non_evidential() {
+fn a_bare_refusal_is_refused_as_abstained() {
+    let evidence = EvidenceAnchors::default();
     let summary = "No evidence spans were supplied, so there is nothing to summarize \
 for this particular window of the transcript.";
-    assert!(grounding_report(summary, &[], None).is_grounded());
-    assert!(!summary_is_evidential(summary, &[]));
-    assert_eq!(
-        accept_summary(summary, &[], None),
-        SummaryVerdict::NotEvidential
-    );
+    assert!(is_abstention(summary));
+    // With NO evidence at all there is no anchor to carry, so the anchor axis
+    // correctly SKIPS — the abstention axis is what catches this case.
+    assert!(summary_is_evidential(summary, &evidence));
+    let check = accept_compaction_summary(summary, &evidence, 0);
+    assert_eq!(check.verdict, CompactionSummaryVerdict::Abstained);
 }
 
-/// The recorded L3S-05 output also echoed the prompt back. Both defects, and
-/// the prompt echo is the one reported because structure is checked first.
+/// The abstention markers must not fire on a summary that merely says
+/// "nothing" about one item — the eight real summaries contain "nothing
+/// material" and "NOOP where nothing material".
 #[test]
-fn echoed_prompt_is_refused() {
-    let summary = "No evidence spans were supplied, so there is nothing to summarize. \
-Every path, flag, identifier, error name, and number must be copied exactly from \
-the spans, and I will summarize them in2-4 fluent paragraphs.";
-    assert!(prompt_echoed(summary));
-    assert_eq!(
-        accept_summary(summary, &[], None),
-        SummaryVerdict::PromptEcho
-    );
+fn the_word_nothing_alone_is_not_an_abstention() {
+    assert!(!is_abstention("Durable facts only; NOOP where nothing material."));
+    assert!(!is_abstention("There is nothing wrong with the build, and nothing left to do."));
 }
 
-/// A summary that ends on a path must not be split at the path's own dot.
+#[test]
+fn a_genuine_loop_is_refused() {
+    let anchors = real_span();
+    let summary = "the same thing happened again in the same place with the same \
+result the same thing happened again in the same place with the same result the \
+same thing happened again in the same place";
+    assert!(duplicate_bigram_ratio(summary) >= LOOP_DUP_RATIO);
+    let check = accept_compaction_summary(summary, &anchors, 50_667);
+    assert_eq!(check.verdict, CompactionSummaryVerdict::Looped);
+}
+
+/// A summary that QUOTES a filler run is not a loop.
 ///
-/// Regression pin for a REAL bug found by the mutation round: the first
-/// sentence splitter treated every `.` followed by whitespace as a terminator,
-/// so "The change touched update_write_cache_entry in
-/// crates/jcode-base/src/cache.rs, which rewrites..." split into a 6-word
-/// fragment and a 15-word sentence, and the 6-word fragment then failed the
-/// per-sentence shape check. The gate would have refused essentially every
-/// real summary that names a Rust source file. The split itself is
-/// implementation; this test is the contract, so it fails if the path-awareness
-/// is ever removed.
+/// Regression pin for a real false positive: a transcript padded with 1000
+/// identical characters per message (a build log, a test fixture) produces a
+/// summary that quotes the padding, and the quoted run makes almost every
+/// adjacent bigram identical. Measured at 0.39 — ABOVE the 0.34 threshold —
+/// which would have REFUSED the summary and blocked compaction of a
+/// perfectly ordinary transcript.
+///
+/// The construction below is the one the failing end-to-end test produced:
+/// 40 user messages of `turn {i} ` + 1000 identical characters, quoted back
+/// as 160-char bullets. Without the filler-run filter the ratio is 0.39
+/// (refused); with it, 0.28 (accepted). The threshold sits deliberately
+/// between the two, so removing the filter flips the verdict — which is what
+/// makes this test mutation-sensitive.
+///
+/// The fix is that a repeated CHARACTER RUN is not a repeated PHRASE.
 #[test]
-fn a_trailing_path_does_not_end_a_sentence() {
-    let summary = "The change touched update_write_cache_entry in \
-crates/jcode-base/src/cache.rs, which rewrites the cache index whenever a row's \
-timestamp changes so lookups stay ordered.";
-    let report = fluency_report(summary);
-    assert_eq!(
-        report.sentences, 1,
-        "the path's dot must not split the sentence"
+fn a_summary_that_quotes_a_filler_run_is_not_a_loop() {
+    let mut span = String::new();
+    for index in 0..40 {
+        span.push_str("**User:**\n");
+        span.push_str(&format!("turn {index} {}\n\n", "y".repeat(1_000)));
+    }
+    // The summary quotes the span back, one 160-char bullet per line — the
+    // same shape the mock summarizer produces.
+    let mut summary = String::from("summary of prior work\n\n");
+    for line in span.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        summary.push_str("- ");
+        summary.push_str(&line.chars().take(160).collect::<String>());
+        summary.push('\n');
+        if summary.len() >= span.len() / 20 {
+            break;
+        }
+    }
+    let ratio = duplicate_bigram_ratio(&summary);
+    assert!(
+        ratio < LOOP_DUP_RATIO,
+        "a quoted filler run must not read as a loop: {ratio}"
     );
-    assert_eq!(report.words, 20);
-    assert!(report.sentence_shape_ok, "{report:?}");
 }
 
-#[test]
-fn a_real_sentence_boundary_still_splits() {
-    let report = fluency_report("The first clause holds. The second clause also holds.");
-    assert_eq!(report.sentences, 2);
-}
-
-/// The detector that replaced the false-positive bigram check must NOT fire on
-/// the three real held-out summaries it used to reject.
+/// The detector that replaced the false-positive bigram check must NOT fire
+/// on the three real held-out summaries it used to reject.
 #[test]
 fn restating_a_span_is_not_a_loop() {
     for good in [
@@ -303,74 +402,23 @@ what had been decided.",
     }
 }
 
+// ----------------------------------------------------------- thresholds
+
 #[test]
-fn a_genuine_loop_is_refused() {
-    let summary = "the same thing happened again in the same place with the same \
-result the same thing happened again in the same place with the same result the \
-same thing happened again in the same place";
-    assert!(duplicate_bigram_ratio(summary) >= LOOP_DUP_RATIO);
-    assert_eq!(accept_summary(summary, &[], None), SummaryVerdict::Looped);
+fn thresholds_are_the_measured_values() {
+    // Pins the constants against the measured gap recorded in the module
+    // docs: the eight real summaries ran 0.060..0.122 duplicate-bigram, and
+    // 1.87%..23.00% of their span's character count.
+    assert!((LOOP_DUP_RATIO - 0.34).abs() < f64::EPSILON);
+    assert_eq!(COMPACTION_SUMMARY_SPAN_DIVISOR, 500);
+    assert_eq!(MIN_COMPACTION_SUMMARY_CHARS, 12);
+    assert_eq!(COMPACTION_SUMMARY_GATE_VERSION, "compaction-summary-gate-v1");
 }
 
-// ------------------------------------------------------------- span block
-
+/// The floor is the MAX of the absolute minimum and the span-relative one.
 #[test]
-fn span_block_preserves_extractor_order_and_text() {
-    let turns =
-        ["The build failed with error[E0428]: duplicate definition of `Config` in src/config.rs."];
-    let spans = spans_of(&turns);
-    let block = span_block(spans.iter());
-    for span in &spans {
-        assert!(block.contains(&span.text), "span dropped: {}", span.text);
-    }
-    let positions: Vec<usize> = spans
-        .iter()
-        .map(|s| block.find(&s.text).expect("present"))
-        .collect();
-    let mut sorted = positions.clone();
-    sorted.sort_unstable();
-    assert_eq!(positions, sorted, "extractor order not preserved");
-    assert!(
-        !block.starts_with('\n'),
-        "no leading separator on the first span"
-    );
-}
-
-#[test]
-fn span_block_is_empty_for_no_spans() {
-    let empty: Vec<EvidenceSpan> = Vec::new();
-    assert_eq!(span_block(empty.iter()), "");
-}
-
-#[test]
-fn prompt_pins_the_single_placeholder_and_the_no_invention_rule() {
-    assert_eq!(FLUENT_SUMMARY_PROMPT.matches("%s").count(), 1);
-    assert!(FLUENT_SUMMARY_PROMPT.contains("EXACTLY"));
-    assert!(FLUENT_SUMMARY_PROMPT.contains("Never invent"));
-    assert!(FLUENT_SUMMARY_PROMPT.contains("Do not list spans"));
-}
-
-#[test]
-fn version_is_pinned() {
-    assert_eq!(FLUENT_SUMMARY_VERSION, "r6-fluent-v1");
-}
-
-// ------------------------------------------------------- metric behaviour
-
-#[test]
-fn fragment_density_is_zero_for_prose_and_one_for_a_token_list() {
-    assert!(
-        fragment_density("The build failed because the config was duplicated in the source tree.")
-            < 0.1
-    );
-    assert!(fragment_density("a; b; c; d; e; f") >= 0.9);
-}
-
-#[test]
-fn thresholds_are_the_measured_midpoint() {
-    // Pins the two constants against the measured gap recorded in the module
-    // docs: raw-prose max 0.571, span-concat min 0.605.
-    assert!((FRAGMENT_DENSITY_LIMIT - 0.60).abs() < f64::EPSILON);
-    assert_eq!(MIN_SEGMENTS_FOR_DENSITY, 8);
-    assert!((MEDIAN_SEGMENT_LIMIT - 3.0).abs() < f64::EPSILON);
+fn the_floor_never_drops_below_the_absolute_minimum() {
+    assert_eq!(summary_length_floor(0), MIN_COMPACTION_SUMMARY_CHARS);
+    assert_eq!(summary_length_floor(100), MIN_COMPACTION_SUMMARY_CHARS);
+    assert_eq!(summary_length_floor(500_000), 1_000);
 }

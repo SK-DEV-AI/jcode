@@ -79,6 +79,16 @@ struct CompactionResult {
     summarized_messages: usize,
     /// Which summarizer produced the text: custom, native, or builtin.
     summarizer: &'static str,
+    /// The concrete-token anchors of the span the summarizer was shown.
+    ///
+    /// Carried with the artifact so the gate at the apply site judges the
+    /// summary against the evidence it was ACTUALLY given, rather than
+    /// against a span reconstructed later from a message list that may have
+    /// moved on.
+    evidence_anchors: crate::evidence_fluent::EvidenceAnchors,
+    /// The character count of that same span — the denominator for the
+    /// summary's length floor.
+    span_chars: usize,
 }
 
 struct CompactionOutcomeLog<'a> {
@@ -225,6 +235,26 @@ pub struct CompactionManager {
     /// Trigger label of the compaction that produced the active summary.
     applied_trigger: Option<String>,
 
+    /// How many compaction summaries the gate has refused.
+    ///
+    /// A refusal is not a failure of the session — it is the gate refusing to
+    /// store a summary it cannot trust, with the messages kept intact. This
+    /// counter makes the refusals COUNTABLE, so "the gate fired" is a fact
+    /// rather than a suspicion.
+    summary_refusals: usize,
+
+    /// The effective token count at the moment of the last refusal.
+    ///
+    /// While the context has not grown past this mark, no new compaction is
+    /// started. Without it, a refused summary in the reactive path would
+    /// re-fire on every following turn — the context is unchanged (the
+    /// messages were kept), so the threshold is still crossed, and the model
+    /// would be asked to summarize the same span again and again.
+    ///
+    /// The retry is deferred, not cancelled: as soon as the context grows
+    /// past the mark (i.e. new messages arrived), compaction may start again.
+    summary_refusal_marker: Option<u64>,
+
     // ── Mode & strategy ────────────────────────────────────────────────────
     /// Active compaction mode (set from config at construction)
     mode: crate::config::CompactionMode,
@@ -276,6 +306,8 @@ impl CompactionManager {
             last_compaction: None,
             applied_summarizer: None,
             applied_trigger: None,
+            summary_refusals: 0,
+            summary_refusal_marker: None,
             mode,
             compaction_config: cfg,
             token_history: VecDeque::with_capacity(TOKEN_HISTORY_WINDOW + 1),
@@ -929,6 +961,67 @@ impl CompactionManager {
         self.effective_token_count() as f32 / self.token_budget as f32
     }
 
+    /// Handle a summary the gate refused.
+    ///
+    /// The refusal is LOUD — a `warn` line, a runtime-memory-log event, and a
+    /// counter — because the whole point of the gate is that a bad summary
+    /// used to pass through SILENTLY. A quiet refusal would be a different
+    /// bug.
+    ///
+    /// It also does NOT lose anything: the summary is not stored and
+    /// `compacted_count` is not advanced, so the messages the summary would
+    /// have covered remain in the model's context. The context simply does
+    /// not shrink, and the emergency path still handles a genuine overflow.
+    fn refuse_compaction_summary(
+        &mut self,
+        check: &crate::evidence_fluent::CompactionSummaryCheck,
+        result: &CompactionResult,
+        trigger: &str,
+    ) {
+        self.summary_refusals = self.summary_refusals.saturating_add(1);
+        // Mark the current context size so the next compaction is deferred
+        // until the context has actually grown. Without this, the reactive
+        // path would re-ask for the same summary on every following turn,
+        // because the context did not shrink.
+        self.summary_refusal_marker = Some(self.effective_token_count_with(&[]) as u64);
+
+        let kept = self.pending_cutoff;
+        crate::logging::warn(&format!(
+            "[compaction] Refused a summary from the {} summarizer (trigger={}, {}) — the summary was NOT stored and the {} message(s) it would have covered are KEPT in the context. summary_chars={}, span_chars={}, floor={}, refusals={}",
+            result.summarizer,
+            trigger,
+            check.verdict,
+            kept,
+            result.summary_text.chars().count(),
+            result.span_chars,
+            check.floor,
+            self.summary_refusals,
+        ));
+        crate::runtime_memory_log::emit_event(
+            crate::runtime_memory_log::RuntimeMemoryLogEvent::new(
+                "compaction_summary_refused",
+                "compaction_summary_gate_refusal",
+            )
+            .with_detail(format!(
+                "verdict={}, summarizer={}, trigger={}, summary_chars={}, span_chars={}, floor={}, messages_kept={}, refusals={}",
+                check.verdict,
+                result.summarizer,
+                trigger,
+                result.summary_text.chars().count(),
+                result.span_chars,
+                check.floor,
+                kept,
+                self.summary_refusals,
+            ))
+            .force_attribution(),
+        );
+    }
+
+    /// How many compaction summaries the gate has refused.
+    pub fn summary_refusal_count(&self) -> usize {
+        self.summary_refusals
+    }
+
     /// Check if we should start compaction
     pub fn should_compact_with(&self, all_messages: &[Message]) -> bool {
         use crate::config::CompactionMode;
@@ -958,6 +1051,17 @@ impl CompactionManager {
         provider: Arc<dyn Provider>,
     ) {
         if !self.should_compact_with(all_messages) {
+            return;
+        }
+
+        // A refused summary left the context UNCHANGED (the messages were
+        // kept), so the threshold is still crossed. Asking for the same
+        // summary again on every following turn would burn a model call per
+        // turn and refuse again — so the retry is deferred until the context
+        // has actually grown.
+        if let Some(marker) = self.summary_refusal_marker
+            && self.effective_token_count_with(all_messages) as u64 <= marker
+        {
             return;
         }
 
@@ -1560,6 +1664,43 @@ impl CompactionManager {
                 }
 
                 let pre_tokens = self.effective_token_count_with(all_messages) as u64;
+
+                // ── THE GATE ──────────────────────────────────────────────
+                //
+                // The summarizer's output is the resuming model's ONLY record
+                // of the compacted span. Before this gate existed, whatever
+                // came back was stored verbatim: no length check, no echo
+                // check, no loop check, no log. A truncated, empty, or
+                // degenerate summary silently became the entire memory of the
+                // session (the compaction-loss audit's M2).
+                //
+                // A REFUSAL DOES NOT LOSE ANYTHING. `compacted_count` is NOT
+                // advanced and the summary is NOT stored, so the messages the
+                // summary would have covered stay visible to the model. The
+                // context does not shrink — but nothing is lost, and the
+                // emergency path (which is already loud) still handles a
+                // genuine overflow.
+                let check = crate::evidence_fluent::accept_compaction_summary(
+                    &result.summary_text,
+                    &result.evidence_anchors,
+                    result.span_chars,
+                );
+                if !check.is_accepted() {
+                    self.refuse_compaction_summary(&check, &result, &trigger);
+                    self.pending_cutoff = 0;
+                    self.pending_trigger = None;
+                    return;
+                }
+                // The grounding report is ADVISORY — it never refuses. It is
+                // logged so a human can see invented tokens when they happen.
+                if !check.grounding.fabricated.is_empty() {
+                    crate::logging::warn(&format!(
+                        "[compaction] Summary carries {} concrete token(s) absent from the span it summarizes (advisory, not refused): {}",
+                        check.grounding.fabricated.len(),
+                        crate::logging::truncate_for_log(&check.grounding.fabricated.join(", "), 400),
+                    ));
+                }
+
                 let summary = Summary {
                     text: result.summary_text,
                     openai_encrypted_content: result.openai_encrypted_content,
@@ -1673,8 +1814,15 @@ impl CompactionManager {
         trigger: &str,
         summary_text: &str,
         summarizer: &'static str,
+        span_messages: &[Message],
     ) {
         let summary_text = summary_text.to_string();
+        // The evidence is computed from the SAME span the real summarizer
+        // would have seen, so the gate at the apply site judges the injected
+        // summary against a realistic evidence set rather than an empty one.
+        // The injected result stands for the CUSTOM path, which receives the
+        // raw messages.
+        let (evidence_anchors, span_chars) = raw_message_evidence(span_messages);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1690,6 +1838,8 @@ impl CompactionManager {
                     duration_ms: 1,
                     summarized_messages: cutoff,
                     summarizer,
+                    evidence_anchors,
+                    span_chars,
                 })
             }));
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -2111,7 +2261,91 @@ impl Default for CompactionManager {
     }
 }
 
-/// Generate summary using the provider
+/// The evidence the CUSTOM and NATIVE summarizers were shown.
+///
+/// Those two paths receive the raw `Message` list — the custom command gets
+/// it as JSON, the native path gets it directly — so the honest evidence is
+/// the FULL content of those messages, with no 500-char tool-result
+/// truncation (that truncation belongs to the built-in renderer only).
+///
+/// Returns the concrete-token anchors and the character count.
+fn raw_message_evidence(
+    messages: &[Message],
+) -> (crate::evidence_fluent::EvidenceAnchors, usize) {
+    let mut text = String::new();
+    for message in messages {
+        for block in &message.content {
+            match block {
+                ContentBlock::Text { text: body, .. } => {
+                    text.push_str(body);
+                    text.push('\n');
+                }
+                ContentBlock::ToolUse { name, input, .. } => {
+                    text.push_str(name);
+                    text.push(' ');
+                    text.push_str(&input.to_string());
+                    text.push('\n');
+                }
+                ContentBlock::ToolResult { content, .. } => {
+                    text.push_str(content);
+                    text.push('\n');
+                }
+                ContentBlock::Reasoning { text: body }
+                | ContentBlock::ReasoningTrace { text: body }
+                | ContentBlock::AnthropicThinking {
+                    thinking: body, ..
+                } => {
+                    text.push_str(body);
+                    text.push('\n');
+                }
+                ContentBlock::OpenAIReasoning { summary, .. } => {
+                    for part in summary {
+                        text.push_str(part);
+                        text.push('\n');
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (
+        crate::evidence_fluent::EvidenceAnchors::from_text(&text),
+        text.chars().count(),
+    )
+}
+
+/// The evidence the BUILT-IN summarizer was shown.
+///
+/// The built-in path renders the span into a prompt and the prompt is
+/// TRUNCATED to the provider's budget — a head cut, keeping the deepest
+/// history (see `build_compaction_prompt`'s doc comment). So the honest
+/// denominator is the TRUNCATED span, not the whole one.
+///
+/// This matters concretely: the span can be tens of megabytes while the
+/// prompt budget is `(context_window - 4000) * 4` chars — at the default
+/// 200k window, 784,000 chars. Measuring the floor against the full span
+/// instead of the truncated one would raise the floor by more than an order
+/// of magnitude on a big session and refuse a perfectly good summary.
+fn builtin_evidence(
+    messages: &[Message],
+    existing_summary: Option<&Summary>,
+    max_prompt_chars: usize,
+) -> (crate::evidence_fluent::EvidenceAnchors, usize) {
+    let (prompt, _dropped) =
+        build_compaction_prompt_with_drop(messages, existing_summary, max_prompt_chars);
+    // The prompt is `conversation_text + "\n\n---\n\n" + SUMMARY_PROMPT`. The
+    // tail is known exactly (both the divider's format and `SUMMARY_PROMPT`
+    // are fixed), so the conversation text is recovered by stripping it. If
+    // the format ever changes, the fallback keeps the whole prompt — which
+    // is safe, because `SUMMARY_PROMPT` carries no concrete tokens.
+    let tail = format!("\n\n---\n\n{SUMMARY_PROMPT}");
+    let conversation_text = prompt.strip_suffix(&tail).unwrap_or(&prompt);
+    (
+        crate::evidence_fluent::EvidenceAnchors::from_text(conversation_text),
+        conversation_text.chars().count(),
+    )
+}
+
 async fn generate_compaction_artifact(
     provider: Arc<dyn Provider>,
     messages: Vec<Message>,
@@ -2119,6 +2353,10 @@ async fn generate_compaction_artifact(
     mode_label: &str,
 ) -> Result<CompactionResult> {
     let start = Instant::now();
+    // The custom and native paths receive the RAW messages; the built-in path
+    // receives a rendered, budget-truncated prompt. The evidence must match
+    // what each summarizer actually saw, so it is computed per path.
+    let (raw_anchors, raw_chars) = raw_message_evidence(&messages);
     if let Some(summary) = existing_summary.as_mut()
         && let Some(encrypted_content) = summary.openai_encrypted_content.as_ref()
         && !openai_encrypted_content_is_sendable(encrypted_content)
@@ -2158,6 +2396,9 @@ async fn generate_compaction_artifact(
             duration_ms: start.elapsed().as_millis() as u64,
             summarized_messages: messages.len(),
             summarizer: "custom",
+            // The custom command received the RAW messages as JSON.
+            evidence_anchors: raw_anchors,
+            span_chars: raw_chars,
         });
     }
 
@@ -2197,6 +2438,9 @@ async fn generate_compaction_artifact(
                 duration_ms: start.elapsed().as_millis() as u64,
                 summarized_messages: messages.len(),
                 summarizer: "native",
+                // The native path received the RAW messages.
+                evidence_anchors: raw_anchors,
+                span_chars: raw_chars,
             });
         }
     }
@@ -2204,6 +2448,10 @@ async fn generate_compaction_artifact(
     // (Custom summarizer already attempted first, above; reaching here means
     // it is unconfigured or failed open.)
     let max_prompt_chars = provider.context_window().saturating_sub(4000) * CHARS_PER_TOKEN;
+    // The built-in path saw the RENDERED, budget-truncated prompt — so the
+    // evidence is that truncated span, not the whole one.
+    let (builtin_anchors, builtin_chars) =
+        builtin_evidence(&messages, existing_summary.as_ref(), max_prompt_chars);
     let (prompt, dropped_chars) =
         build_compaction_prompt_with_drop(&messages, existing_summary.as_ref(), max_prompt_chars);
     if dropped_chars > 0 {
@@ -2255,6 +2503,8 @@ messages; the full transcript remains on disk)"
         duration_ms: start.elapsed().as_millis() as u64,
         summarized_messages: messages.len(),
         summarizer: "builtin",
+        evidence_anchors: builtin_anchors,
+        span_chars: builtin_chars,
     })
 }
 
@@ -2458,6 +2708,44 @@ pub async fn build_transfer_compaction_state(
         generate_compaction_artifact(provider, messages.clone(), existing_summary, "transfer")
             .await?;
     let total_turns = prior_turns + messages.len();
+
+    // The transferred session is created with its messages CLEARED and
+    // `compacted_count: 0`, so the summary is the ONLY record of what was
+    // transferred. A bad summary here does not merely fail to compact — it
+    // loses the transferred content outright. So the gate runs here too, and
+    // a refusal FAILS THE TRANSFER LOUDLY rather than creating a session
+    // whose entire content is a truncated summary.
+    let check = crate::evidence_fluent::accept_compaction_summary(
+        &result.summary_text,
+        &result.evidence_anchors,
+        result.span_chars,
+    );
+    if !check.is_accepted() {
+        crate::logging::warn(&format!(
+            "[compaction] Transfer aborted: the {} summarizer's output was refused ({}). The transfer would have created a session whose only content is that summary, so it was not created.",
+            result.summarizer,
+            check.verdict,
+        ));
+        crate::runtime_memory_log::emit_event(
+            crate::runtime_memory_log::RuntimeMemoryLogEvent::new(
+                "compaction_summary_refused",
+                "transfer_summary_gate_refusal",
+            )
+            .with_detail(format!(
+                "verdict={}, summarizer={}, summary_chars={}, span_chars={}, floor={}",
+                check.verdict,
+                result.summarizer,
+                result.summary_text.chars().count(),
+                result.span_chars,
+                check.floor,
+            ))
+            .force_attribution(),
+        );
+        return Err(anyhow::anyhow!(
+            "transfer aborted: the summarizer's output failed the summary gate ({})",
+            check.verdict
+        ));
+    }
 
     Ok(Some(crate::session::StoredCompactionState {
         summary_text: result.summary_text,
