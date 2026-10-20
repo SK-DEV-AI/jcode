@@ -20,6 +20,8 @@ fn rich_data() -> InfoWidgetData {
         queue_mode: Some(true),
         todos: vec![
             crate::todo::TodoItem {
+                stage: None,
+                details: None,
                 group: None,
                 content: "first task".to_string(),
                 status: "in_progress".to_string(),
@@ -32,6 +34,8 @@ fn rich_data() -> InfoWidgetData {
                 confidence_history: Vec::new(),
             },
             crate::todo::TodoItem {
+                stage: None,
+                details: None,
                 group: None,
                 content: "second task".to_string(),
                 status: "pending".to_string(),

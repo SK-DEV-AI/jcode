@@ -88,6 +88,8 @@ fn refresh_todo_card_updates_content_when_todos_change() {
         confidence_history: Vec::new(),
         blocked_by: Vec::new(),
         assigned_to: None,
+        stage: None,
+        details: None,
     };
 
     crate::todo::save_todos(&session_id, &[todo("write the card", "pending")]).unwrap();
@@ -132,6 +134,8 @@ fn refresh_todo_card_updates_content_when_goal_scores_change() {
         confidence_history: Vec::new(),
         blocked_by: Vec::new(),
         assigned_to: None,
+        stage: None,
+        details: None,
     }];
     let goal = |score| crate::todo::TodoGoal {
         group: None,
@@ -189,6 +193,8 @@ fn pinned_band_todo(id: &str, content: &str, status: &str) -> crate::todo::TodoI
         confidence_history: Vec::new(),
         blocked_by: Vec::new(),
         assigned_to: None,
+        stage: None,
+        details: None,
     }
 }
 
@@ -625,4 +631,73 @@ fn pinned_todo_card_shows_tasks_without_expanding() {
             "{width}x40: all 3 todo states visible on first render, no expansion required or summary toggle"
         );
     }
+}
+
+#[test]
+fn pinned_band_shows_stage_grid_and_live_swarm_agents_end_to_end() {
+    let _env_lock = crate::storage::lock_test_env();
+    let _render_lock = crate::tui::ui::render_state_test_lock();
+    let _pin = PinTodosEnvGuard::enable();
+    let mut app = create_test_app();
+    let session_id = app.session.id.clone();
+    let mut a = pinned_band_todo("a", "stage one alpha", "in_progress");
+    a.stage = Some(1);
+    a.group = Some("alpha lane".into());
+    a.assigned_to = Some("session_skunk_1792409785894_1068c05fb6cec63b".into());
+    let mut b = pinned_band_todo("b", "stage one beta", "completed");
+    b.stage = Some(1);
+    b.group = Some("beta lane".into());
+    b.assigned_to = Some("session_raccoon_1792409785942_de9eb8af240e42b7".into());
+    let mut c = pinned_band_todo("c", "stage two gamma", "pending");
+    c.stage = Some(2);
+    crate::todo::save_todos(&session_id, &[a, b, c]).unwrap();
+
+    // Live member status exactly as the server sends it.
+    app.remote_swarm_members = vec![
+        serde_json::from_value(serde_json::json!({
+            "session_id": "session_skunk_1792409785894_1068c05fb6cec63b",
+            "friendly_name": "skunk", "status": "running", "status_age_secs": 7,
+            "todo_items": [{"content": "count", "status": "in_progress",
+                "tool_intents": [{"tool_name": "bash", "intent": "counting to 40", "status": "running"}]}]
+        }))
+        .unwrap(),
+        serde_json::from_value(serde_json::json!({
+            "session_id": "session_raccoon_1792409785942_de9eb8af240e42b7",
+            "friendly_name": "raccoon", "status": "completed"
+        }))
+        .unwrap(),
+    ];
+    app.refresh_pinned_todos_now();
+    app.display_messages = vec![DisplayMessage {
+        role: "user".to_string(),
+        content: "run the plan".to_string(),
+        tool_calls: vec![],
+        duration_secs: None,
+        title: None,
+        tool_data: None,
+    }];
+    app.bump_display_messages_version();
+    app.status = ProcessingStatus::Idle;
+
+    for width in [100u16, 60] {
+        let backend = ratatui::backend::TestBackend::new(width, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let text = render_and_snap(&app, &mut terminal);
+        let band: Vec<&str> = text.lines().take(8).collect();
+        let joined = band.join("\n");
+        assert!(joined.contains("1 ●●") && joined.contains("2 ○"), "phase pips at {width}:\n{text}");
+                let alpha = band.iter().find(|row| row.contains("stage one alpha")).unwrap();
+        assert!(alpha.contains("alpha lane 🦨"), "lane row at {width}:\n{text}");
+        let beta = band.iter().find(|row| row.contains("stage one beta")).unwrap();
+        assert!(beta.contains("beta lane 🦝"), "lane row at {width}:\n{text}");
+        if width == 100 {
+            assert!(alpha.contains("counting to 40"), "live activity:\n{text}");
+        }
+    }
+
+    // Activity changes trigger a redraw of the band.
+    app.remote_swarm_members[0].status = "failed".into();
+    app.refresh_pinned_todos_now();
+    assert!(app.pinned_todos_payload_ref().unwrap().contains("\"failed\""));
+    let _ = crate::todo::save_todos(&session_id, &[]);
 }
