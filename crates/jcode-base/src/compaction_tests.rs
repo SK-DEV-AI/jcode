@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 ///
 /// A real summarizer writes a bulleted STATE document whose length is a small
 /// fraction of the span it read — measured over the eight real summaries in
-/// `~/.jcode/sessions`, 1.87%..23.00% of the span's character count.
+/// `~/.jcode/sessions`, 1.74%..18.26% of the span's character count.
 ///
 /// The gate's length floor is calibrated against exactly that ratio, so a
 /// mock that returns a FIXED 20-character string would be REFUSED — and
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 fn mock_summary(prompt: &str, marker: &str) -> String {
     // The prompt is `span_text + "\n\n---\n\n" + SUMMARY_PROMPT`.
     let span = prompt.split("\n\n---\n\n").next().unwrap_or(prompt);
-    // 5% of the span, so the mock sits inside the measured 1.87%..23.00% band.
+    // 5% of the span, so the mock sits inside the measured 1.74%..18.26% band.
     let target = (span.len() / 20).clamp(64, 400_000);
     let mut out = String::from(marker);
     out.push_str("\n\n");

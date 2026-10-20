@@ -119,14 +119,14 @@ fn a_real_bulleted_compaction_summary_is_accepted() {
 #[test]
 fn the_length_floor_sits_below_every_real_summary() {
     let anchors = real_span();
-    // The real span for this session rendered 50,667 chars.
-    let floor = summary_length_floor(50_667);
+    // The real span for this session rendered 59,188 chars.
+    let floor = summary_length_floor(59_188);
     assert!(
         REAL_BULLETED_SUMMARY.chars().count() > floor * 10,
         "the floor must sit well below a real summary: {floor}"
     );
     assert_eq!(
-        accept_compaction_summary(REAL_BULLETED_SUMMARY, &anchors, 50_667).verdict,
+        accept_compaction_summary(REAL_BULLETED_SUMMARY, &anchors, 59_188).verdict,
         CompactionSummaryVerdict::Accept
     );
 }
@@ -138,16 +138,17 @@ fn the_length_floor_sits_below_every_real_summary() {
 /// gate refuses a real summary.
 #[test]
 fn the_floor_clears_all_eight_measured_real_summaries() {
-    // (summary_chars, span_chars) for the eight real bulleted summaries.
+    // (summary_chars, span_chars) for the eight real bulleted summaries, as
+    // measured by the shipped gate over the real session files.
     let real: [(usize, usize); 8] = [
-        (4_983, 50_667),
-        (12_485, 572_800),
-        (12_636, 395_132),
-        (13_309, 312_637),
-        (15_242, 313_728),
-        (20_705, 1_109_710),
-        (16_714, 118_740),
-        (3_907, 16_985),
+        (4_983, 59_188),
+        (12_486, 571_309),
+        (12_637, 399_139),
+        (13_310, 311_110),
+        (15_243, 312_559),
+        (20_705, 1_193_252),
+        (16_714, 202_746),
+        (3_907, 21_397),
     ];
     for (summary_chars, span_chars) in real {
         let floor = summary_length_floor(span_chars);
@@ -406,7 +407,7 @@ what had been decided.",
 
 /// The constants are pinned against the measured gap recorded in the module
 /// docs: the eight real summaries ran 0.060..0.122 duplicate-bigram, and
-/// 1.87%..23.00% of their span's character count.
+/// 1.74%..18.26% of their span's character count.
 #[test]
 fn thresholds_are_the_measured_values() {
     assert!((LOOP_DUP_RATIO - 0.34).abs() < f64::EPSILON);

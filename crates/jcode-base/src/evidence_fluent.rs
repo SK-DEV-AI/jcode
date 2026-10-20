@@ -92,8 +92,8 @@ pub const MIN_COMPACTION_SUMMARY_CHARS: usize = 12;
 /// The span must be at least this many times larger than the summary floor.
 ///
 /// Calibrated against the eight real summaries in `~/.jcode/sessions`: against
-/// the span each one actually summarized they ran **1.87% .. 23.00%** of the
-/// span's character count. A floor at 1/500 = 0.20% therefore sits ~9x below
+/// the span each one actually summarized they ran **1.74% .. 18.26%** of the
+/// span's character count. A floor at 1/500 = 0.20% therefore sits ~8.7x below
 /// the worst observed real summary, while still refusing a 12-character
 /// summary of a 100k-character span.
 pub const COMPACTION_SUMMARY_SPAN_DIVISOR: usize = 500;
