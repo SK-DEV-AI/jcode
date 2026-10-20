@@ -251,7 +251,23 @@ fn recover_loaded_crashed_sessions(mut crashed: Vec<Session>) -> Result<Vec<Stri
                     } => {
                         let mut content = content;
                         if content.len() > RECOVERY_BLOCK_MAX_CHARS {
-                            content.truncate(RECOVERY_BLOCK_MAX_CHARS);
+                            // Char-boundary-safe: `String::truncate` PANICS when
+                            // byte 2048 is not a UTF-8 char boundary (a 3-byte
+                            // CJK payload hits this exactly), so a session with a
+                            // multi-byte tool result could panic the whole
+                            // crash-recovery path — the one path that runs when
+                            // things have already gone wrong.
+                            //
+                            // `crate::util::truncate_str` is the SAME helper the
+                            // Ctrl+R (`/fix`) recovery copy in the TUI uses
+                            // (`crates/jcode-tui/src/tui/app/conversation_state.rs`,
+                            // commit `ab13e595f`), so both recovery copies of the
+                            // same session agree. For ASCII the result is
+                            // byte-identical to the old `String::truncate`; for
+                            // multi-byte payloads it lands on the last valid
+                            // boundary at or before 2048 instead of panicking.
+                            content = crate::util::truncate_str(&content, RECOVERY_BLOCK_MAX_CHARS)
+                                .to_string();
                             content.push_str("... [truncated in the recovery copy]");
                         }
                         kept_blocks.push(ContentBlock::ToolResult {
@@ -274,18 +290,7 @@ fn recover_loaded_crashed_sessions(mut crashed: Vec<Session>) -> Result<Vec<Stri
             // Say how much was left out, so the copy is never silently degraded.
             crate::logging::event_warn(
                 "SESSION_PERSISTENCE",
-                vec![
-                    ("phase", "recovery_copy_blocks_dropped".to_string()),
-                    ("session_id", new_id.clone()),
-                    ("source_session_id", old.id.clone()),
-                    ("dropped_blocks", dropped_blocks.to_string()),
-                    (
-                        "note",
-                        "provider-signed/encrypted blocks and inline images are not \
-carried into a recovery copy; the original session still has them"
-                            .to_string(),
-                    ),
-                ],
+                recovery_copy_dropped_log_fields(&new_id, &old.id, dropped_blocks),
             );
         }
 
@@ -295,6 +300,42 @@ carried into a recovery copy; the original session still has them"
 
     Ok(new_ids)
 }
+
+/// The log fields the recovery copy emits when it dropped blocks.
+///
+/// Same event name, same `phase=` marker and the same field names as the
+/// Ctrl+R (`/fix`) recovery copy in the TUI
+/// (`crates/jcode-tui/src/tui/app/conversation_state.rs`), so the two recovery
+/// paths can be grepped with ONE query. Extracted into a function so the shape
+/// is testable without scraping the log file.
+fn recovery_copy_dropped_log_fields(
+    session_id: &str,
+    source_session_id: &str,
+    dropped_blocks: usize,
+) -> Vec<(String, String)> {
+    vec![
+        (
+            "phase".to_string(),
+            "recovery_copy_blocks_dropped".to_string(),
+        ),
+        ("session_id".to_string(), session_id.to_string()),
+        (
+            "source_session_id".to_string(),
+            source_session_id.to_string(),
+        ),
+        ("dropped_blocks".to_string(), dropped_blocks.to_string()),
+        (
+            "note".to_string(),
+            "provider-signed/encrypted blocks and inline images are not \
+carried into a recovery copy; the original session still has them"
+                .to_string(),
+        ),
+    ]
+}
+
+#[cfg(test)]
+#[path = "crash_tests.rs"]
+mod crash_tests;
 
 fn crash_timestamp(session: &Session) -> DateTime<Utc> {
     session.last_active_at.unwrap_or(session.updated_at)
