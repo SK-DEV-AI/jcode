@@ -404,15 +404,169 @@ what had been decided.",
 
 // ----------------------------------------------------------- thresholds
 
+/// The constants are pinned against the measured gap recorded in the module
+/// docs: the eight real summaries ran 0.060..0.122 duplicate-bigram, and
+/// 1.87%..23.00% of their span's character count.
 #[test]
 fn thresholds_are_the_measured_values() {
-    // Pins the constants against the measured gap recorded in the module
-    // docs: the eight real summaries ran 0.060..0.122 duplicate-bigram, and
-    // 1.87%..23.00% of their span's character count.
     assert!((LOOP_DUP_RATIO - 0.34).abs() < f64::EPSILON);
     assert_eq!(COMPACTION_SUMMARY_SPAN_DIVISOR, 500);
     assert_eq!(MIN_COMPACTION_SUMMARY_CHARS, 12);
     assert_eq!(COMPACTION_SUMMARY_GATE_VERSION, "compaction-summary-gate-v1");
+}
+
+// ------------------------------------------------------- LIVE PROOF
+
+/// **The live proof: the SHIPPED gate over the REAL summaries.**
+///
+/// The eight sessions below are the real bulleted compaction summaries in
+/// `~/.jcode/sessions`. For each one this test reads the session file, takes
+/// the span the summary actually covered, renders it the way the built-in
+/// summarizer would, and runs the SHIPPED gate over the result.
+///
+/// This is the test that decides whether the mechanism is usable at all: the
+/// compaction prompt asks for *"Terse bullets, not prose"*, so a REAL summary
+/// is a bulleted, short-segment document. A gate that demands prose rejects
+/// it by construction — which is exactly what the gate this module replaced
+/// did (0 of 8 real summaries accepted).
+///
+/// It is skipped when the sessions are not present (a fresh machine, a CI
+/// box), because the gate's calibration is a property of THIS corpus, not a
+/// property of the code.
+#[test]
+fn every_real_session_summary_is_accepted_by_the_shipped_gate() {
+    let sessions_dir = match std::env::var_os("HOME") {
+        Some(home) => std::path::Path::new(&home).join(".jcode").join("sessions"),
+        None => return,
+    };
+    if !sessions_dir.is_dir() {
+        return;
+    }
+
+    // The eight real bulleted summaries, with the span each one covered.
+    // (file, compacted_count, original_turn_count)
+    let cases: [(&str, usize, usize); 8] = [
+        (
+            "session_spider_1791739793579_d7651536fd24fdcd.json",
+            36,
+            36,
+        ),
+        (
+            "session_swan_1791894101101_870f1417aff67c19.json",
+            759,
+            759,
+        ),
+        (
+            "session_chicken_1791694734441_876d0a7fd2d4b90b.json",
+            631,
+            631,
+        ),
+        (
+            "session_elephant_1791122242995_8e4b769ae5277de6.json",
+            2447,
+            644,
+        ),
+        (
+            "session_palmtree_1791711150267_9a8db36d3489c210.json",
+            392,
+            392,
+        ),
+        (
+            "session_ant_1789317667267_c17939a1a5960233.json",
+            30249,
+            1191,
+        ),
+        (
+            "session_wyvern_1791608672353_86202575b6a8c667.json",
+            1181,
+            207,
+        ),
+        (
+            "session_ox_1790328164086_3b39227bec67b598.json",
+            155,
+            27,
+        ),
+    ];
+
+    let mut checked = 0usize;
+    for (file, compacted_count, original_turn_count) in cases {
+        let path = sessions_dir.join(file);
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(_) => continue,
+        };
+        let session: serde_json::Value = match serde_json::from_str(&raw) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let summary = session["compaction"]["summary_text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if summary.trim().is_empty() {
+            continue;
+        }
+        let messages = session["messages"].as_array().cloned().unwrap_or_default();
+        let start = compacted_count.saturating_sub(original_turn_count);
+        let span = &messages[start.min(messages.len())..compacted_count.min(messages.len())];
+
+        // Render the span the way the built-in summarizer saw it: the tool
+        // results are truncated to 500 chars, and the reasoning blocks are
+        // rendered as bounded excerpts.
+        let mut rendered = String::new();
+        for message in span {
+            let Some(blocks) = message["content"].as_array() else {
+                continue;
+            };
+            for block in blocks {
+                match block["type"].as_str() {
+                    Some("text") => {
+                        if let Some(text) = block["text"].as_str() {
+                            rendered.push_str(text);
+                            rendered.push('\n');
+                        }
+                    }
+                    Some("tool_use") => {
+                        let name = block["name"].as_str().unwrap_or_default();
+                        rendered.push_str("[Tool: ");
+                        rendered.push_str(name);
+                        rendered.push_str("]\n");
+                    }
+                    Some("tool_result") => {
+                        let content = block["content"].as_str().unwrap_or_default();
+                        let clipped: String = content.chars().take(500).collect();
+                        rendered.push_str("[Result: ");
+                        rendered.push_str(&clipped);
+                        rendered.push_str("]\n");
+                    }
+                    Some("reasoning") | Some("reasoning_trace") => {
+                        if let Some(text) = block["text"].as_str() {
+                            let clipped: String = text.chars().take(2000).collect();
+                            rendered.push_str("[Model reasoning] ");
+                            rendered.push_str(&clipped);
+                            rendered.push('\n');
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let anchors = EvidenceAnchors::from_text(&rendered);
+        let span_chars = rendered.chars().count();
+        let check = accept_compaction_summary(&summary, &anchors, span_chars);
+        assert_eq!(
+            check.verdict,
+            CompactionSummaryVerdict::Accept,
+            "a REAL compaction summary was refused for {file}: {:?} (summary_chars={}, span_chars={}, floor={})",
+            check.verdict,
+            summary.chars().count(),
+            span_chars,
+            check.floor,
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "no real session summaries were found to check");
 }
 
 /// The floor is the MAX of the absolute minimum and the span-relative one.
