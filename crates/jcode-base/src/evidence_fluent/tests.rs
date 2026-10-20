@@ -527,9 +527,11 @@ fn every_real_session_summary_is_accepted_by_the_shipped_gate() {
                         }
                     }
                     Some("tool_use") => {
-                        let name = block["name"].as_str().unwrap_or_default();
+                        // The real renderer emits `[Tool: {name} - {input}]`.
                         rendered.push_str("[Tool: ");
-                        rendered.push_str(name);
+                        rendered.push_str(block["name"].as_str().unwrap_or_default());
+                        rendered.push_str(" - ");
+                        rendered.push_str(&block["input"].to_string());
                         rendered.push_str("]\n");
                     }
                     Some("tool_result") => {
