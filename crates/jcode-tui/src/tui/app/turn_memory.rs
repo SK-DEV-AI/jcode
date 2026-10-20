@@ -15,10 +15,9 @@ impl App {
         }
 
         let skills = self.current_skills_snapshot();
-        let skill_prompt = self
-            .active_skill
-            .as_ref()
-            .and_then(|name| skills.get(name).map(|s| s.get_prompt().to_string()));
+        // Announced once in the transcript on activation; never in the
+        // system prompt, so skill changes cannot invalidate the cache.
+        let skill_prompt: Option<String> = None;
         let available_skills: Vec<crate::prompt::SkillInfo> = skills
             .list()
             .iter()
@@ -37,14 +36,17 @@ impl App {
             .working_dir
             .as_ref()
             .map(std::path::PathBuf::from);
-        let (mut split, context_info) = crate::prompt::build_system_prompt_split(
+        // No `mut`: upstream moved the per-turn reminder out of the system
+        // prompt entirely (it rides the transcript tail via
+        // `append_turn_system_reminder`), so this builder no longer mutates
+        // the split. The fork's session-working-dir fix above is kept.
+        let (split, context_info) = crate::prompt::build_system_prompt_split(
             skill_prompt.as_deref(),
             &available_skills,
             self.session.is_canary,
             memory_prompt,
             working_dir.as_deref(),
         );
-        self.append_current_turn_system_reminder(&mut split);
         self.context_info = context_info;
         split
     }

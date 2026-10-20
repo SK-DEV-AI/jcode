@@ -669,7 +669,7 @@ fn spawn_assigned_task_run(
             let agent = agent_arc.lock().await;
             agent.message_count()
         };
-        let result = super::client_lifecycle::process_message_streaming_mpsc(
+        let result = super::turn_failover::process_server_initiated_message(
             Arc::clone(&agent_arc),
             &assignment_text,
             vec![],
@@ -2254,7 +2254,7 @@ async fn require_plan_driver_swarm(
     permission_error: &str,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
     swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
-    swarm_plans: &Arc<RwLock<HashMap<String, VersionedPlan>>>,
+    _swarm_plans: &Arc<RwLock<HashMap<String, VersionedPlan>>>,
     swarm_coordinators: &Arc<RwLock<HashMap<String, String>>>,
 ) -> Option<String> {
     let swarm_id = {
