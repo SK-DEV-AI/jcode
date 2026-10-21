@@ -126,6 +126,46 @@ mv -f "${CUSTOM_BIN}.new" "$CUSTOM_BIN"
 date -u +"%Y-%m-%dT%H:%M:%SZ" > "$SWAPPED_AT"
 log "swapped ${CUSTOM_BIN} (swap recorded in ${SWAPPED_AT})"
 
+# (5b) ADVANCE THE CHANNELS onto this build. THE RECURRENCE FIX.
+#
+# On 2026-10-21 the live daemon was found running UPSTREAM's v0.99.0 release
+# instead of this fork: a release install had repointed all three channels
+# (~/.jcode/builds/{current,stable,shared-server}/jcode) at versions/0.99.0, and a
+# forced reload then exec'd it. The fork's binary was on NO channel, so the
+# reload path could not pick it.
+#
+# The reload path's candidate selection is
+# `shared_server_update_candidate` (jcode-build-support/src/paths.rs:471-488):
+# for a non-selfdev session it uses `shared-server` ONLY IF the shared-server
+# marker EQUALS the stable or current marker
+# (`shared_server_channel_is_current_enough`, paths.rs:490-515) -- otherwise it
+# SILENTLY FALLS THROUGH to `stable`. And the downgrade guard
+# (jcode-app-core/src/server/util.rs:254-263) compares MTIMES ONLY.
+#
+# So THREE things must hold together, or the channel advance does nothing:
+#   (a) the channel SYMLINK must point at this build;
+#   (b) the channel MARKER must be the versions/<dir> NAME (`sync-<short>`),
+#       because `version_binary_path` (storage_helpers.rs:44-49) resolves
+#       `versions/<marker>/jcode` -- NOT a version string;
+#   (c) the build must be NEWER by mtime than whatever payload is running, or
+#       the guard calls it a downgrade and blocks the reload.
+#
+# We therefore write the marker as `sync-${HEAD_SHORT}` into ALL THREE channels
+# and keep them consistent (shared == stable == current), which satisfies (a),
+# (b) and the currency check. (c) holds because this archive was written just
+# now, i.e. it is newer than any payload installed before this deploy.
+#
+# This is ADVISORY but it is the difference between "the reload path can find
+# the fork" and "the reload path can only find a release". It never restarts
+# anything.
+for ch in current stable shared-server; do
+  ch_dir="${BUILDS_DIR}/${ch}"
+  mkdir -p "$ch_dir"
+  ln -sfn "${ARCHIVE_DIR}/jcode" "${ch_dir}/jcode"
+  printf 'sync-%s\n' "$HEAD_SHORT" > "${BUILDS_DIR}/${ch}-version"
+done
+log "channels advanced to sync-${HEAD_SHORT} (current, stable, shared-server) -- the reload path can now find this build"
+
 # Advisory-only wrapper check (never gating, never boots anything): only
 # when a listener is already live on the custom socket. A mismatch here
 # means the RUNNING daemon predates the file — covered by the restart
