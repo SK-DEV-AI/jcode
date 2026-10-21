@@ -60,8 +60,56 @@ if [ -x "$BIN" ]; then
             echo "      tip:    $LIVE"
             FAIL=1 ;;
     esac
+    # --- 2b. the binary VERSION STRING NAMED IN POSITION.md must be the real
+    # one. The tip-SHA check above passes when POSITION names the right SHA but
+    # the wrong version string beside it — which is exactly what happened on
+    # 2026-10-21 (POSITION said "v0.99.281-dev (627a2290b)" while the file on
+    # disk was v0.99.282-dev (79f115ffd)). Compare the version part EXACTLY and
+    # the SHA as a PREFIX, because the binary embeds the full 40-char SHA while
+    # POSITION conventionally names the short 7-char one.
+    POS_BIN_VER="$(grep -oP 'BINARY ON DISK `jcode \K[^`]+' "$POS" | head -1)"
+    ACTUAL_VER="${BIN_VER#jcode }"
+    if [ -n "$POS_BIN_VER" ]; then
+        POS_V="${POS_BIN_VER%% (*}"
+        POS_S="${POS_BIN_VER##*(}"
+        POS_S="${POS_S%)}"
+        ACT_V="${ACTUAL_VER%% (*}"
+        ACT_S="${ACTUAL_VER##*(}"
+        ACT_S="${ACT_S%)}"
+        if [ "$POS_V" = "$ACT_V" ] && case "$ACT_S" in "$POS_S"*) true ;; *) false ;; esac; then
+            echo "OK: POSITION.md's binary version string matches the file on disk."
+        else
+            echo "STALE: POSITION.md names a binary version that is not on disk."
+            echo "      POSITION says: $POS_BIN_VER"
+            echo "      on disk:       $ACTUAL_VER"
+            FAIL=1
+        fi
+    else
+        echo "NOTE: POSITION.md has no 'BINARY ON DISK `jcode ...`' line to compare."
+    fi
 else
-    echo "NOTE: no custom binary at $BIN — skipped the binary check."
+    echo "NOTE: no custom binary at $BIN — skipped the binary checks."
+fi
+
+# --- 2c. LIVE-STATE's freshness stamp must not be OLDER than its content ---
+# LIVE-STATE.md is hand-written prose with a "LAST UPDATED" line. That line is
+# the ONLY freshness signal, and a stale one is a lie: a reader believes the file
+# is current when it is not. Compare the stamp against the newest mtime among the
+# docs it describes.
+STATE_FILE="$DOCS/LIVE-STATE.md"
+if [ -f "$STATE_FILE" ]; then
+    STAMP="$(grep -oP 'LAST UPDATED BY THE COORDINATOR: \K[0-9]{4}-[0-9]{2}-[0-9]{2}[^I*]*' "$STATE_FILE" | head -1 | cut -c1-10)"
+    NEWEST_DOC="$(ls -t "$DOCS"/*.md 2>/dev/null | head -1)"
+    if [ -n "$STAMP" ] && [ -n "$NEWEST_DOC" ]; then
+        NEWEST_DATE="$(date -r "$NEWEST_DOC" +%Y-%m-%d)"
+        if [[ "$STAMP" < "$NEWEST_DATE" ]]; then
+            echo "STALE: LIVE-STATE.md's LAST UPDATED ($STAMP) is older than the newest doc ($NEWEST_DATE)."
+            echo "      Update the stamp when you update the content."
+            FAIL=1
+        else
+            echo "OK: LIVE-STATE.md's LAST UPDATED ($STAMP) is not older than the newest doc."
+        fi
+    fi
 fi
 
 # --- 3. the drift -----------------------------------------------------------
