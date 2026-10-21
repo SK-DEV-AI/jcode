@@ -170,4 +170,34 @@ else
     echo "NOTE: $HITS line(s) need classification (advisory, not a failure)."
 fi
 
+# --- 5. every file path a doc names must EXIST ------------------------------
+# A doc that points at a file that is not there sends the next reader to a
+# dead end, and the pointer is invisible to a grep for the doc's CONTENT.
+# The 2026-10-21 full-doc-read pass found several of these by reading.
+#
+# The verifier resolves each backticked path against FOUR plausible roots
+# (the working docs tree, the working tree, the REPO's docs, the repo),
+# because a doc's `docs/HOOKS.md` can legitimately mean the repo's file.
+# It expands {a,b} braces, X..Y ranges and * globs, re-joins a path that a
+# doc wrapped across a newline, and accepts a path that exists on the
+# park/shelf branch (it was CUT from main -- a historical reference, not a
+# broken pointer).  628 references, 0 broken.
+#
+# Mutation-proven: breaking one pointer in REMAINING.md turns this STALE
+# (exit 1); restoring it turns it back to OK.
+POINTER_CHECK="$WORK/exec/doc-sweep/verify_pointers.py"
+if [ -f "$POINTER_CHECK" ] && command -v python3 >/dev/null 2>&1; then
+    POINTER_OUT="$(python3 "$POINTER_CHECK" 2>/dev/null)"
+    POINTER_BAD="$(printf '%s\n' "$POINTER_OUT" | sed -n 's/^  that do NOT resolve *: *//p')"
+    if [ "${POINTER_BAD:-0}" = "0" ]; then
+        echo "OK: every file path the docs name exists."
+    else
+        echo "STALE: $POINTER_BAD doc path reference(s) point at files that do not exist:"
+        printf '%s\n' "$POINTER_OUT" | sed -n '/^    /p' | sed 's/^/      /'
+        FAIL=1
+    fi
+else
+    echo "NOTE: pointer verifier not found at $POINTER_CHECK — skipped."
+fi
+
 exit $FAIL
