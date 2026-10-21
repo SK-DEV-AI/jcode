@@ -40,6 +40,7 @@ echo "POSITION tip: $POS_TIP"
 # --- 1. the tip -------------------------------------------------------------
 if [ "$LIVE" != "$POS_TIP" ]; then
     echo "STALE: docs/POSITION.md does not match live tip — update it first."
+    echo "      FIX: python3 $WORK/exec/doc-sweep/roll_tip.py   (rolls every doc's tip line)"
     FAIL=1
 else
     echo "OK: POSITION.md matches live tip."
