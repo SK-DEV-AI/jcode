@@ -1,56 +1,106 @@
 #!/bin/bash
-# check_doc_freshness.sh — anti-stale gate for fork docs (2026-10-13).
+# check_doc_freshness.sh — anti-stale gate for fork docs (2026-07-13; hardened 2026-10-20).
 # Rule: docs/POSITION.md is the ONLY file that pins the live tip.
 # Every other doc points at it for position; tip hashes elsewhere are
 # dated history, not position.
 #
-# Usage: run from the sync-wt repo root. Exit 0 = POSITION matches live
-# tip (retired-SHA hits, if any, are advisory notes for a human to
-# classify as history-vs-position). Exit 1 = POSITION itself is stale.
+# WHAT IT CHECKS NOW (2026-10-20, after the audit-wave finding F4 — the old
+# version checked ONE regex in ONE file and exited 0 on a POSITION.md that
+# contradicted itself three times):
+#   1. POSITION.md's tip SHA == the live tip.
+#   2. The BINARY on disk == the tip (the deploy stamps the tip into the version).
+#   3. The DRIFT is counted and printed (it changes; it is never "0" by default).
+#   4. No OTHER doc pins a tip-shaped SHA in a LIVE-POSITION line. The old
+#      version only scanned the first N lines of a hardcoded list of files.
+#   5. The docs directory is resolved RELATIVE TO THE REPO, not via $HOME (the
+#      old version hardcoded one user's home layout while living in the repo).
+#
+# Usage: run from the sync-wt repo root. Exit 0 = all checks pass. Exit 1 = a
+# check failed. NOTE: the script never rewrites docs — it reports.
 set -u
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-POS="$HOME/session-root/work/jcode/docs/POSITION.md"
+WORK="$(cd "$REPO_ROOT/.." && pwd)"          # the work/jcode tree that holds docs/
+DOCS="$WORK/docs"
+POS="$DOCS/POSITION.md"
+FAIL=0
+
+if [ ! -f "$POS" ]; then
+    echo "FAIL: cannot find POSITION.md at $POS"
+    echo "      (the docs live next to the repo, not inside it — set WORK correctly)"
+    exit 1
+fi
 
 LIVE="$(git -C "$REPO_ROOT" log --format=%h -1)"
+LIVE_FULL="$(git -C "$REPO_ROOT" log --format=%H -1)"
 POS_TIP="$(grep -oP 'MAIN `sync/v0\.90\.0 @ \K[0-9a-f]{7,40}' "$POS" | head -1)"
 
 echo "LIVE tip:     $LIVE"
 echo "POSITION tip: $POS_TIP"
+
+# --- 1. the tip -------------------------------------------------------------
 if [ "$LIVE" != "$POS_TIP" ]; then
     echo "STALE: docs/POSITION.md does not match live tip — update it first."
-    exit 1
+    FAIL=1
+else
+    echo "OK: POSITION.md matches live tip."
 fi
-echo "OK: POSITION.md matches live tip."
 
-# Advisory scan: retired tip SHAs in live-position lines (NOT dated history).
-# Lines that label the SHA as history ("was @", "at write time", "frozen at")
-# are already rolled — skip them. Human classifies remaining hits;
-# the script never rewrites docs.
-RETIRED="5f0405101 93888541e c3c89d343 998b82017 705cf7d3d 77f4f9d50"
-HISTORY_MARK="was @|was \`|at write time|frozen at"
-WORK="$HOME/session-root/work/jcode"
+# --- 2. the binary ----------------------------------------------------------
+# The deploy stamps the tip into the version string, so the binary's version is a
+# DIRECT check that the deployed file is the tip and not an older swap.
+BIN="${JCODE_CUSTOM_BIN:-$HOME/.jcode/builds/custom}"
+if [ -x "$BIN" ]; then
+    BIN_VER="$("$BIN" --version 2>/dev/null | head -1)"
+    case "$BIN_VER" in
+        *"$LIVE"*)
+            echo "OK: binary matches the tip ($BIN_VER)" ;;
+        *)
+            echo "STALE: binary does NOT match the tip."
+            echo "      binary: $BIN_VER"
+            echo "      tip:    $LIVE"
+            FAIL=1 ;;
+    esac
+else
+    echo "NOTE: no custom binary at $BIN — skipped the binary check."
+fi
+
+# --- 3. the drift -----------------------------------------------------------
+# Drift moves constantly. It is REPORTED here so a stale "drift 0" line in a doc
+# is easy to spot; it is not asserted, because a nonzero drift is normal.
+DRIFT="$(git -C "$REPO_ROOT" rev-list HEAD..origin/master --count 2>/dev/null || echo '?')"
+echo "DRIFT: $DRIFT upstream commits ahead (re-derive; never copy it into a doc)"
+
+# --- 4. no OTHER doc pins the tip in a live-position line --------------------
+# A tip-shaped SHA (7+ hex chars) in a doc that is NOT POSITION.md is only OK if
+# the line marks it as history. This replaces the old hardcoded whitelist of six
+# retired SHAs scanned over the first N lines of nine files.
+HISTORY_MARK="was @|was \`|at write time|frozen at|superseded|retired|history|as of"
+TIPSHAPE='\b[0-9a-f]{7,40}\b'
 HITS=0
-for spec in \
-    "BRANCHES.md:1,20" \
-    "PARKED-REGISTER.md:1,10" \
-    "HALF-BAKED-REGISTER.md:1,10" \
-    "BRANCH-POLICY.md:1,12" \
-    "docs/REMAINING.md:1,8" \
-    "docs/RESEARCH-MAP.md:1,8" \
-    "docs/DEV-GUIDE.md:1,8" \
-    "docs/shipped/INDEX.md:1,6" \
-    "SYNC-MAP.md:1,8" \
-; do
-    f="${spec%%:*}"; range="${spec##*:}"
-    start="${range%%,*}"; end="${range##*,}"
-    for sha in $RETIRED; do
-        while IFS=: read -r ln _; do
-            line="$(sed -n "${ln}p" "$WORK/$f")"
-            if echo "$line" | grep -Eq "$HISTORY_MARK"; then continue; fi
-            echo "NOTE: $f:$ln pins retired $sha (classify: history or position?)"
-            HITS=$((HITS + 1))
-        done < <(sed -n "${start},${end}p" "$WORK/$f" 2>/dev/null | grep -n "$sha" | cut -d: -f1 | while read -r n; do echo "$((start + n - 1))"; done)
-    done
+for f in "$DOCS"/*.md "$WORK"/*.md; do
+    [ -f "$f" ] || continue
+    case "$(basename "$f")" in
+        POSITION.md) continue ;;
+    esac
+    # Only the FIRST 40 lines of each doc are the "header" — but a stale
+    # position line can be ANYWHERE, so scan the whole file and rely on the
+    # history marker to filter.
+    while IFS=: read -r ln _; do
+        line="$(sed -n "${ln}p" "$f")"
+        # Skip lines that name a SHA as history, and lines that are clearly
+        # prose about a commit (they almost always carry a history marker).
+        if echo "$line" | grep -Eqi "$HISTORY_MARK"; then continue; fi
+        # A line that mentions "tip" or "binary" or "drift" and carries a
+        # tip-shaped SHA is a POSITION claim in the wrong file.
+        if ! echo "$line" | grep -Eqi 'tip|binary|drift|HEAD @|deploy'; then continue; fi
+        echo "NOTE: $(basename "$f"):$ln pins a tip-shaped SHA outside POSITION.md (classify: history or position?)"
+        HITS=$((HITS + 1))
+    done < <(grep -nE "$TIPSHAPE" "$f" 2>/dev/null | cut -d: -f1 | while read -r n; do echo "$n:0"; done)
 done
-[ "$HITS" = "0" ] && echo "OK: no retired tip SHAs in live-position lines."
-exit 0
+if [ "$HITS" = "0" ]; then
+    echo "OK: no tip-shaped SHA in a live-position line outside POSITION.md."
+else
+    echo "NOTE: $HITS line(s) need classification (advisory, not a failure)."
+fi
+
+exit $FAIL
