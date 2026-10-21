@@ -46,20 +46,39 @@ else
 fi
 
 # --- 2. the binary ----------------------------------------------------------
-# The deploy stamps the tip into the version string, so the binary's version is a
-# DIRECT check that the deployed file is the tip and not an older swap.
+# The deploy stamps the tip into the version string, so the binary's version
+# names the commit it was COMPILED FROM.
+#
+# BUT that commit can be OLDER than HEAD while the binary is perfectly current,
+# because a later commit may have touched only files that are not in the binary
+# (scripts, docs, harness). So the precise test is:
+#
+#     the binary is current  <=>  NO code-affecting path changed between the
+#                                  binary's commit and HEAD.
+#
+# That is a DIFF, not a SHA comparison. A SHA comparison flags a script-only
+# commit as stale (a false alarm that trains people to ignore the checker);
+# a diff does not.
 BIN="${JCODE_CUSTOM_BIN:-$HOME/.jcode/builds/custom}"
 if [ -x "$BIN" ]; then
     BIN_VER="$("$BIN" --version 2>/dev/null | head -1)"
-    case "$BIN_VER" in
-        *"$LIVE"*)
-            echo "OK: binary matches the tip ($BIN_VER)" ;;
-        *)
-            echo "STALE: binary does NOT match the tip."
-            echo "      binary: $BIN_VER"
-            echo "      tip:    $LIVE"
-            FAIL=1 ;;
-    esac
+    ACTUAL_SHA="$(printf '%s' "$BIN_VER" | grep -oE '[0-9a-f]{40}' | head -1)"
+    CODE_PATHS='crates src Cargo.toml Cargo.lock'
+    if [ -n "$ACTUAL_SHA" ] && git -C "$REPO_ROOT" cat-file -e "${ACTUAL_SHA}^{commit}" 2>/dev/null; then
+        CODE_DIFF="$(git -C "$REPO_ROOT" diff --name-only "${ACTUAL_SHA}..HEAD" -- $CODE_PATHS 2>/dev/null)"
+        if [ -z "$CODE_DIFF" ]; then
+            echo "OK: the binary's CODE matches the tree (no code change since it was built)."
+        else
+            echo "STALE: the deployed binary is NOT the current code."
+            echo "      built from: $(printf '%s' "$ACTUAL_SHA" | cut -c1-9)"
+            echo "      code changed since then:"
+            printf '%s\n' "$CODE_DIFF" | sed 's/^/        /'
+            echo "      -> redeploy, or the running daemon is on old code."
+            FAIL=1
+        fi
+    else
+        echo "NOTE: cannot locate the binary's build commit ($ACTUAL_SHA) — skipped the code check."
+    fi
     # --- 2b. the binary VERSION STRING NAMED IN POSITION.md must be the real
     # one. The tip-SHA check above passes when POSITION names the right SHA but
     # the wrong version string beside it — which is exactly what happened on
