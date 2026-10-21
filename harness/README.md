@@ -4,8 +4,11 @@
 (§1 layout, §4 scoring, §5.3 console contract) for the full contract.
 
 Status (2026-09-26): GREEN as dev-gated regression tripwire.
-PIN PASS / C1 0.935 vs floor 0.85 / C2 0.935 vs floor 0.909 invalid-reuse 0 /
+PIN PASS / C1 0.935 vs floor 0.80 / C2 0.935 vs floor 0.909 invalid-reuse 0 /
 C3 PASS / exit 0. Ledger: `ledger/2026-09-26-184635.jsonl`.
+(The C1 floor is **0.80**, the value the shipped gate actually compares against
+(`run.sh:399,402`). This line used to say 0.85 — the DOC was wrong, not the gate;
+the authoritative spec is `phase1/02-harness-spec.md` §4.1. Corrected 2026-10-21.)
 
 Margin caveat (strategy-review 2026-09-26): the 47 fixtures are DEV-GATED —
 6 questions were paraphrased until F0 < memory, so margins are upper bounds,
