@@ -32,6 +32,7 @@ pub mod autoresume;
 pub mod build;
 pub mod catchup;
 pub mod channel;
+pub(crate) mod git_lineage;
 pub use jcode_base::external_auth;
 pub mod mission;
 pub mod network_retry;

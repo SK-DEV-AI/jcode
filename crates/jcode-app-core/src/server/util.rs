@@ -1,5 +1,6 @@
 use crate::build;
-use std::collections::HashSet;
+use crate::git_lineage::{self, Lineage};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
@@ -71,6 +72,136 @@ pub(crate) fn server_update_candidate(is_selfdev_session: bool) -> Option<(PathB
     build::shared_server_update_candidate(is_selfdev_session)
 }
 
+/// Whether a candidate binary may replace the running binary.
+///
+/// This is the LINEAGE question, and it is the one mtime cannot answer. A
+/// release install writes a brand-new payload, so the release's mtime is newer
+/// than our build's and the old mtime-only guard waved it through — the daemon
+/// then exec'd into upstream's release and ran code containing none of our
+/// fixes. mtime says "the file was written later"; only commit history says
+/// "the file's code contains ours".
+///
+/// The verdict is deliberately narrow:
+/// - `Forward` (the candidate's commit contains ours) → allow.
+/// - `Older` / `Divergent` (the candidate provably LOST our commits) → block.
+/// - `Unknown` (no repository, or the candidate cannot report its identity) →
+///   allow, EXCEPT for the one transition that can be recognised without a
+///   repository: a **development build being replaced by a clean release
+///   build**. That is the fault's exact shape, and it is upstream's own policy
+///   for the install path (`update_dev_guard::should_install_release` installs a
+///   release only when the release contains the development build's commit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateVerdict {
+    Allow,
+    Block,
+}
+
+/// Cache of lineage verdicts, keyed by the candidate's canonical path and mtime.
+///
+/// The verdict requires running the candidate binary (a subprocess, ~30 ms) and
+/// a couple of git calls. `server_has_newer_binary` runs on every client
+/// connect, so an install that leaves a blocked candidate on the channel would
+/// otherwise pay that cost on every connect. The mtime is part of the key, so
+/// replacing the candidate invalidates the entry.
+type VerdictCache =
+    std::sync::Mutex<HashMap<(PathBuf, Option<std::time::SystemTime>), CandidateVerdict>>;
+
+fn verdict_cache() -> &'static VerdictCache {
+    static CACHE: std::sync::OnceLock<VerdictCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Decide whether `candidate_canonical` may replace the running binary.
+fn candidate_verdict(candidate_canonical: &Path) -> CandidateVerdict {
+    let mtime = binary_mtime(candidate_canonical);
+    let key = (candidate_canonical.to_path_buf(), mtime);
+    if let Ok(cache) = verdict_cache().lock()
+        && let Some(verdict) = cache.get(&key)
+    {
+        return *verdict;
+    }
+
+    let verdict = compute_candidate_verdict(candidate_canonical);
+
+    if let Ok(mut cache) = verdict_cache().lock() {
+        // Keep the cache small: it only ever holds the handful of channel
+        // candidates, but a replaced binary changes its mtime and would
+        // otherwise accumulate keys forever.
+        if cache.len() > 16 {
+            cache.clear();
+        }
+        cache.insert(key, verdict);
+    }
+    verdict
+}
+
+fn compute_candidate_verdict(candidate_canonical: &Path) -> CandidateVerdict {
+    let identity = git_lineage::probe_binary_identity(candidate_canonical);
+    let (verdict, reason) = verdict_from_identity(
+        jcode_build_meta::git_hash(),
+        jcode_build_meta::is_release_build(),
+        build::get_repo_dir().as_deref(),
+        identity.as_ref(),
+    );
+    if verdict == CandidateVerdict::Block {
+        crate::logging::warn(&format!(
+            "reload lineage guard: refusing candidate {:?}: {reason}",
+            candidate_canonical,
+        ));
+    }
+    verdict
+}
+
+/// The decision itself, separated from probing so it can be tested against a
+/// throwaway repository and a fabricated candidate identity. This is the
+/// function that must refuse the release-install fault.
+fn verdict_from_identity(
+    running_commit: &str,
+    running_is_release: bool,
+    repo: Option<&Path>,
+    identity: Option<&git_lineage::BinaryIdentity>,
+) -> (CandidateVerdict, &'static str) {
+    let Some(identity) = identity else {
+        return (
+            CandidateVerdict::Allow,
+            "candidate could not report its own commit; falling back to the mtime guard",
+        );
+    };
+
+    match git_lineage::compare_commits(repo, running_commit, &identity.git_hash) {
+        Lineage::Forward => (
+            CandidateVerdict::Allow,
+            "candidate's commit contains the running binary's commit",
+        ),
+        Lineage::Older => (
+            CandidateVerdict::Block,
+            "candidate was built from an ANCESTOR of the running binary's commit, so it would drop every fix made since",
+        ),
+        Lineage::Divergent => (
+            CandidateVerdict::Block,
+            "candidate's history does not contain the running binary's commit, so it would drop our commits",
+        ),
+        Lineage::Unknown => {
+            // Without ancestry we can still refuse the one transition that
+            // cannot be legitimate: our development build being replaced by a
+            // clean release build. Upstream's own install path applies the
+            // same rule (a release may replace a dev build only when the
+            // release contains that dev build's commit).
+            if !running_is_release && identity.release_build == Some(true) {
+                (
+                    CandidateVerdict::Block,
+                    "candidate is a clean RELEASE build and the running binary is a development build; a release cannot be assumed to contain development commits",
+                )
+            } else {
+                (
+                    CandidateVerdict::Allow,
+                    "candidate's ancestry is unknown and nothing marks it as a release replacing a development build",
+                )
+            }
+        }
+    }
+}
+
 /// Resolve the binary the reload should actually exec into, with a hard
 /// no-downgrade guard.
 ///
@@ -127,6 +258,15 @@ pub(crate) fn reload_exec_target(is_selfdev_session: bool) -> Option<(PathBuf, &
     let current_mtime = current_canonical.as_deref().and_then(binary_mtime);
     let candidate_mtime = binary_mtime(candidate_canonical.as_path());
 
+    // The lineage verdict costs a subprocess probe plus a few git calls, so skip
+    // it in the one case where the answer cannot matter: reloading into the
+    // very binary we are running.
+    let verdict = if current_canonical.as_deref() == Some(candidate_canonical.as_path()) {
+        CandidateVerdict::Allow
+    } else {
+        candidate_verdict(candidate_canonical.as_path())
+    };
+
     match guarded_reload_target(
         candidate.clone(),
         candidate_canonical.as_path(),
@@ -134,6 +274,7 @@ pub(crate) fn reload_exec_target(is_selfdev_session: bool) -> Option<(PathBuf, &
         current_canonical.as_deref(),
         current_mtime,
         candidate_mtime,
+        verdict,
     ) {
         ReloadTargetDecision::UseCandidate(target) => Some(target),
         ReloadTargetDecision::DowngradeBlockedUseCurrent(target) => {
@@ -152,6 +293,23 @@ pub(crate) fn reload_exec_target(is_selfdev_session: bool) -> Option<(PathBuf, &
             crate::logging::warn(&format!(
                 "reload downgrade guard: refusing to exec into older candidate; re-execing current binary {:?} instead",
                 target.0,
+            ));
+            Some(target)
+        }
+        ReloadTargetDecision::LineageBlockedUseCurrent(target) => {
+            // Same live-server-beats-dead-server rule as a mtime downgrade: if
+            // the running binary is gone we cannot re-exec it, so we accept a
+            // lineage regression rather than strand every connected client.
+            if !target.0.exists() && candidate_canonical.exists() {
+                crate::logging::warn(&format!(
+                    "reload lineage guard: current binary {:?} is missing on disk; falling back to candidate {:?} to avoid stranding clients (candidate does NOT contain the running binary's commits)",
+                    target.0, candidate.0,
+                ));
+                return Some(candidate);
+            }
+            crate::logging::warn(&format!(
+                "reload lineage guard: refusing to exec into candidate {:?} whose commit does not contain the running binary's commits; re-execing current binary {:?} instead",
+                candidate.0, target.0,
             ));
             Some(target)
         }
@@ -232,12 +390,17 @@ fn pick_newest_candidate(
 enum ReloadTargetDecision {
     UseCandidate((PathBuf, &'static str)),
     DowngradeBlockedUseCurrent((PathBuf, &'static str)),
+    /// The candidate provably lost the running binary's commits (see
+    /// [`CandidateVerdict`]). Distinct from a mtime downgrade so the log tells
+    /// the truth about why the reload was refused.
+    LineageBlockedUseCurrent((PathBuf, &'static str)),
     DowngradeUnverifiable((PathBuf, &'static str)),
 }
 
 /// Pure no-downgrade decision used by [`reload_exec_target`]. A candidate is
-/// accepted unless it is strictly older than (or not provably as new as) the
-/// running executable, in which case we prefer re-execing the current binary.
+/// accepted unless its code provably lost the running binary's commits, or it
+/// is strictly older than (or not provably as new as) the running executable,
+/// in which case we prefer re-execing the current binary.
 fn guarded_reload_target(
     candidate: (PathBuf, &'static str),
     candidate_canonical: &Path,
@@ -245,10 +408,25 @@ fn guarded_reload_target(
     current_canonical: Option<&Path>,
     current_mtime: Option<std::time::SystemTime>,
     candidate_mtime: Option<std::time::SystemTime>,
+    verdict: CandidateVerdict,
 ) -> ReloadTargetDecision {
     // Reloading into the same binary is always fine; no version question.
     if current_canonical == Some(candidate_canonical) {
         return ReloadTargetDecision::UseCandidate(candidate);
+    }
+
+    // Lineage is the authority: a candidate whose commit does not contain ours
+    // has LOST code, no matter how new its file is. This is the check the
+    // mtime-only guard lacked when a release install repointed every channel
+    // and the daemon exec'd into upstream's release.
+    if verdict == CandidateVerdict::Block {
+        return match current_exe {
+            Some(current_exe) => ReloadTargetDecision::LineageBlockedUseCurrent((
+                current_exe.to_path_buf(),
+                "current-exe (lineage-guard)",
+            )),
+            None => ReloadTargetDecision::DowngradeUnverifiable(candidate),
+        };
     }
 
     let candidate_is_strictly_older = match (current_mtime, candidate_mtime) {
@@ -464,6 +642,7 @@ fn newer_binary_available(
     current_mtime: Option<std::time::SystemTime>,
     current_canonical: Option<&Path>,
     candidates: impl IntoIterator<Item = (PathBuf, Option<std::time::SystemTime>)>,
+    verdict_for: impl Fn(&Path) -> CandidateVerdict,
 ) -> bool {
     let Some(current_time) = current_mtime else {
         crate::logging::warn(
@@ -478,16 +657,33 @@ fn newer_binary_available(
             return false;
         }
 
-        match candidate_mtime {
-            Some(candidate_time) => candidate_time > current_time,
+        let candidate_time = match candidate_mtime {
+            Some(candidate_time) => candidate_time,
             None => {
                 crate::logging::warn(&format!(
                     "server_has_newer_binary: candidate mtime unavailable for {}; suppressing auto-reload update signal",
                     candidate.display()
                 ));
-                false
+                return false;
             }
+        };
+        if candidate_time <= current_time {
+            return false;
         }
+
+        // A newer FILE is still not an update if its CODE lost our history.
+        // Advertising one makes the client reload into a server the reload
+        // guard then refuses to exec, which is the reload-loop family (#277).
+        // The verdict is computed only for candidates that already passed the
+        // mtime test, so the steady state does no subprocess work.
+        if verdict_for(&candidate) == CandidateVerdict::Block {
+            crate::logging::warn(&format!(
+                "server_has_newer_binary: candidate {} is newer by mtime but its commit does not contain the running binary's commits; suppressing auto-reload update signal",
+                candidate.display()
+            ));
+            return false;
+        }
+        true
     })
 }
 
@@ -548,6 +744,7 @@ pub(crate) fn server_has_newer_binary() -> bool {
         current_mtime,
         current_canonical.as_deref(),
         candidates_with_mtimes,
+        candidate_verdict,
     )
 }
 
@@ -581,7 +778,7 @@ pub(crate) fn startup_headless_recovery_test_delay() -> Option<std::time::Durati
 
 #[cfg(test)]
 mod newer_binary_tests {
-    use super::newer_binary_available;
+    use super::{CandidateVerdict, newer_binary_available};
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
 
@@ -589,10 +786,23 @@ mod newer_binary_tests {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
     }
 
+    /// Call the mtime-only decision with a permissive lineage verdict, so these
+    /// tests keep pinning the mtime/loop behaviour they were written for. The
+    /// lineage veto has its own tests below.
+    fn has_update(
+        current_mtime: Option<SystemTime>,
+        current_canonical: Option<&std::path::Path>,
+        candidates: Vec<(PathBuf, Option<SystemTime>)>,
+    ) -> bool {
+        newer_binary_available(current_mtime, current_canonical, candidates, |_| {
+            CandidateVerdict::Allow
+        })
+    }
+
     #[test]
     fn reports_update_when_candidate_is_strictly_newer() {
         let candidates = vec![(PathBuf::from("/x/stable/jcode"), Some(t(200)))];
-        assert!(newer_binary_available(
+        assert!(has_update(
             Some(t(100)),
             Some(std::path::Path::new("/x/current/jcode")),
             candidates,
@@ -602,7 +812,7 @@ mod newer_binary_tests {
     #[test]
     fn ignores_candidate_that_is_not_newer() {
         let candidates = vec![(PathBuf::from("/x/stable/jcode"), Some(t(100)))];
-        assert!(!newer_binary_available(
+        assert!(!has_update(
             Some(t(100)),
             Some(std::path::Path::new("/x/current/jcode")),
             candidates,
@@ -613,7 +823,7 @@ mod newer_binary_tests {
     fn never_reloads_into_self_even_if_paths_were_equal() {
         // Same canonical path must never count as an update, regardless of mtime.
         let candidates = vec![(PathBuf::from("/x/current/jcode"), Some(t(999)))];
-        assert!(!newer_binary_available(
+        assert!(!has_update(
             Some(t(100)),
             Some(std::path::Path::new("/x/current/jcode")),
             candidates,
@@ -625,7 +835,7 @@ mod newer_binary_tests {
         // Regression for issue #277: an unreadable current mtime previously fell
         // through to a path-difference heuristic that could loop forever.
         let candidates = vec![(PathBuf::from("/x/stable/jcode"), Some(t(200)))];
-        assert!(!newer_binary_available(
+        assert!(!has_update(
             None,
             Some(std::path::Path::new("/x/current/jcode")),
             candidates,
@@ -637,7 +847,7 @@ mod newer_binary_tests {
         // The dangerous case from issue #277: candidate path differs but its
         // mtime cannot be read. Must NOT report an update.
         let candidates = vec![(PathBuf::from("/x/stable/jcode"), None)];
-        assert!(!newer_binary_available(
+        assert!(!has_update(
             Some(t(100)),
             Some(std::path::Path::new("/x/current/jcode")),
             candidates,
@@ -650,7 +860,7 @@ mod newer_binary_tests {
             (PathBuf::from("/x/stable/jcode"), None),
             (PathBuf::from("/x/shared/jcode"), Some(t(300))),
         ];
-        assert!(newer_binary_available(
+        assert!(has_update(
             Some(t(100)),
             Some(std::path::Path::new("/x/current/jcode")),
             candidates,
@@ -665,7 +875,7 @@ mod newer_binary_tests {
         // there is no update. Previously a channel-version *mismatch* short-circuit
         // reported `true` here and told the newer server to downgrade itself.
         let candidates = vec![(PathBuf::from("/x/stable/jcode"), Some(t(100)))];
-        assert!(!newer_binary_available(
+        assert!(!has_update(
             Some(t(300)),
             Some(std::path::Path::new("/x/builds/versions/dev/jcode")),
             candidates,
@@ -677,17 +887,59 @@ mod newer_binary_tests {
         // A candidate with the same mtime is not strictly newer, so it must not
         // trigger a reload (avoids the differ-but-not-newer reload loop, #277).
         let candidates = vec![(PathBuf::from("/x/stable/jcode"), Some(t(100)))];
-        assert!(!newer_binary_available(
+        assert!(!has_update(
             Some(t(100)),
             Some(std::path::Path::new("/x/builds/versions/dev/jcode")),
             candidates,
+        ));
+    }
+
+    #[test]
+    fn lineage_regression_suppresses_a_newer_candidate() {
+        // THE RELEASE-INSTALL FAULT: the release payload is strictly newer by
+        // mtime, but its commit does not contain ours. Advertising it makes the
+        // client ask for a reload that the guard refuses, which is exactly the
+        // reload-loop family (#277) with the server staying on the old build.
+        let candidates = vec![(PathBuf::from("/x/stable/jcode"), Some(t(200)))];
+        assert!(!newer_binary_available(
+            Some(t(100)),
+            Some(std::path::Path::new(
+                "/x/builds/versions/sync-79f115ffd/jcode"
+            )),
+            candidates,
+            |_| CandidateVerdict::Block,
+        ));
+    }
+
+    #[test]
+    fn forward_lineage_still_reports_a_newer_candidate() {
+        let candidates = vec![(PathBuf::from("/x/stable/jcode"), Some(t(200)))];
+        assert!(newer_binary_available(
+            Some(t(100)),
+            Some(std::path::Path::new("/x/builds/versions/old/jcode")),
+            candidates,
+            |_| CandidateVerdict::Allow,
+        ));
+    }
+
+    #[test]
+    fn verdict_is_not_computed_for_a_candidate_that_is_not_newer() {
+        // Hot-path guard: `server_has_newer_binary` runs on every client
+        // connect, and the verdict costs a subprocess plus git calls. A
+        // candidate that already failed the mtime test must never be probed.
+        let candidates = vec![(PathBuf::from("/x/stable/jcode"), Some(t(100)))];
+        assert!(!newer_binary_available(
+            Some(t(100)),
+            Some(std::path::Path::new("/x/current/jcode")),
+            candidates,
+            |_| panic!("the lineage verdict must not run for a non-newer candidate"),
         ));
     }
 }
 
 #[cfg(test)]
 mod reload_target_tests {
-    use super::{ReloadTargetDecision, guarded_reload_target};
+    use super::{CandidateVerdict, ReloadTargetDecision, guarded_reload_target};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
@@ -699,11 +951,32 @@ mod reload_target_tests {
         (PathBuf::from(path), "shared-server")
     }
 
+    /// Call the guard with a permissive lineage verdict, so these tests keep
+    /// pinning the mtime behaviour they were written for.
+    fn decide(
+        candidate: (PathBuf, &'static str),
+        candidate_canonical: &Path,
+        current_exe: Option<&Path>,
+        current_canonical: Option<&Path>,
+        current_mtime: Option<SystemTime>,
+        candidate_mtime: Option<SystemTime>,
+    ) -> ReloadTargetDecision {
+        guarded_reload_target(
+            candidate,
+            candidate_canonical,
+            current_exe,
+            current_canonical,
+            current_mtime,
+            candidate_mtime,
+            CandidateVerdict::Allow,
+        )
+    }
+
     #[test]
     fn same_binary_is_always_used() {
         // Reloading into ourselves never raises a version question, even with an
         // older mtime reading.
-        let decision = guarded_reload_target(
+        let decision = decide(
             candidate("/x/current/jcode"),
             Path::new("/x/current/jcode"),
             Some(Path::new("/x/current/jcode")),
@@ -717,7 +990,7 @@ mod reload_target_tests {
     #[test]
     fn newer_candidate_is_used() {
         // The self-dev case: a freshly written candidate is newer, so apply it.
-        let decision = guarded_reload_target(
+        let decision = decide(
             candidate("/x/shared-server/jcode"),
             Path::new("/x/builds/versions/new/jcode"),
             Some(Path::new("/x/builds/versions/old/jcode")),
@@ -736,7 +1009,7 @@ mod reload_target_tests {
     #[test]
     fn equal_mtime_candidate_is_used() {
         // Same mtime is not a downgrade.
-        let decision = guarded_reload_target(
+        let decision = decide(
             candidate("/x/shared-server/jcode"),
             Path::new("/x/builds/versions/same/jcode"),
             Some(Path::new("/x/builds/versions/current/jcode")),
@@ -752,7 +1025,7 @@ mod reload_target_tests {
         // The reported bug: shared-server channel points at an older build than
         // the running client. Force reload must NOT downgrade; it re-execs the
         // current binary instead.
-        let decision = guarded_reload_target(
+        let decision = decide(
             candidate("/x/shared-server/jcode"),
             Path::new("/x/builds/versions/old-0.14.3/jcode"),
             Some(Path::new("/x/builds/versions/new/jcode")),
@@ -770,7 +1043,7 @@ mod reload_target_tests {
 
     #[test]
     fn unreadable_candidate_mtime_is_treated_as_downgrade() {
-        let decision = guarded_reload_target(
+        let decision = decide(
             candidate("/x/shared-server/jcode"),
             Path::new("/x/builds/versions/unknown/jcode"),
             Some(Path::new("/x/builds/versions/new/jcode")),
@@ -788,7 +1061,7 @@ mod reload_target_tests {
     fn downgrade_without_current_exe_falls_back_to_candidate() {
         // If we cannot identify the running exe we cannot re-exec it, so we have
         // to proceed with the candidate rather than refuse to reload entirely.
-        let decision = guarded_reload_target(
+        let decision = decide(
             candidate("/x/shared-server/jcode"),
             Path::new("/x/builds/versions/old/jcode"),
             None,
@@ -800,6 +1073,251 @@ mod reload_target_tests {
             decision,
             ReloadTargetDecision::DowngradeUnverifiable(_)
         ));
+    }
+
+    #[test]
+    fn lineage_regression_is_blocked_even_when_the_candidate_is_newer() {
+        // THE RELEASE-INSTALL FAULT, at the guard itself: the release payload is
+        // newer by mtime (a fresh install always is), so the old mtime-only
+        // guard exec'd into it and the daemon ran code containing none of our
+        // fixes. Lineage must veto a newer file.
+        let decision = guarded_reload_target(
+            candidate("/x/stable/jcode"),
+            Path::new("/x/builds/versions/0.99.0/jcode"),
+            Some(Path::new("/x/builds/versions/sync-79f115ffd/jcode")),
+            Some(Path::new("/x/builds/versions/sync-79f115ffd/jcode")),
+            Some(t(100)),
+            Some(t(200)),
+            CandidateVerdict::Block,
+        );
+        match decision {
+            ReloadTargetDecision::LineageBlockedUseCurrent((path, _)) => {
+                assert_eq!(
+                    path,
+                    PathBuf::from("/x/builds/versions/sync-79f115ffd/jcode")
+                );
+            }
+            other => panic!("expected the lineage guard to block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lineage_regression_without_current_exe_falls_back_to_candidate() {
+        // A lineage regression is still not a reason to strand every client when
+        // the running binary cannot be re-exec'd.
+        let decision = guarded_reload_target(
+            candidate("/x/stable/jcode"),
+            Path::new("/x/builds/versions/0.99.0/jcode"),
+            None,
+            None,
+            None,
+            Some(t(200)),
+            CandidateVerdict::Block,
+        );
+        assert!(matches!(
+            decision,
+            ReloadTargetDecision::DowngradeUnverifiable(_)
+        ));
+    }
+
+    #[test]
+    fn a_forward_verdict_still_respects_the_mtime_downgrade_guard() {
+        // Lineage is a veto, not an override: a candidate that contains our
+        // commits but is strictly older on disk is still refused, because a
+        // stale file may carry a different build configuration.
+        let decision = guarded_reload_target(
+            candidate("/x/stable/jcode"),
+            Path::new("/x/builds/versions/older/jcode"),
+            Some(Path::new("/x/builds/versions/current/jcode")),
+            Some(Path::new("/x/builds/versions/current/jcode")),
+            Some(t(300)),
+            Some(t(100)),
+            CandidateVerdict::Allow,
+        );
+        assert!(matches!(
+            decision,
+            ReloadTargetDecision::DowngradeBlockedUseCurrent(_)
+        ));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod lineage_verdict_tests {
+    use super::{CandidateVerdict, verdict_from_identity};
+    use crate::git_lineage::BinaryIdentity;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// A throwaway repository whose history we control.
+    struct Repo {
+        dir: tempfile::TempDir,
+    }
+
+    impl Repo {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let repo = Repo { dir };
+            repo.git(&["init", "-q", "-b", "main"]);
+            repo.git(&["config", "user.email", "test@example.com"]);
+            repo.git(&["config", "user.name", "test"]);
+            repo.git(&["config", "commit.gpgsign", "false"]);
+            repo
+        }
+
+        fn path(&self) -> &Path {
+            self.dir.path()
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let output = Command::new("git")
+                .current_dir(self.dir.path())
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .expect("git runs");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+
+        fn commit(&self, message: &str) -> String {
+            let file = self.dir.path().join("file.txt");
+            let mut body = std::fs::read_to_string(&file).unwrap_or_default();
+            body.push_str(message);
+            body.push('\n');
+            std::fs::write(&file, body).expect("write file");
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "-q", "-m", message]);
+            self.git(&["rev-parse", "HEAD"])
+        }
+    }
+
+    fn identity(hash: &str, release_build: Option<bool>) -> BinaryIdentity {
+        BinaryIdentity {
+            git_hash: hash.to_string(),
+            release_build,
+        }
+    }
+
+    #[test]
+    fn release_install_cannot_replace_a_fork_dev_build() {
+        // THE FAULT, exactly: the daemon runs our fork (a DEV build at a
+        // descendant commit) and a release install points every channel at a
+        // payload built from an upstream commit. The release is NEWER by mtime,
+        // which is why the mtime-only guard let it through; its commit is an
+        // ancestor of ours, so it would drop every fork fix.
+        let repo = Repo::new();
+        let upstream_release = repo.commit("upstream v0.99.0");
+        let fork_tip = repo.commit("our fork fix");
+
+        let candidate = identity(&upstream_release, Some(true));
+        let (verdict, reason) =
+            verdict_from_identity(&fork_tip, false, Some(repo.path()), Some(&candidate));
+
+        assert_eq!(verdict, CandidateVerdict::Block, "{reason}");
+        assert!(
+            reason.contains("ANCESTOR"),
+            "reason should name the ancestry: {reason}"
+        );
+    }
+
+    #[test]
+    fn a_descendant_candidate_is_allowed() {
+        let repo = Repo::new();
+        let old = repo.commit("old build");
+        let new = repo.commit("new build");
+
+        let candidate = identity(&new, Some(false));
+        let (verdict, reason) =
+            verdict_from_identity(&old, false, Some(repo.path()), Some(&candidate));
+        assert_eq!(verdict, CandidateVerdict::Allow, "{reason}");
+    }
+
+    #[test]
+    fn a_release_that_contains_the_dev_commit_is_allowed() {
+        // The legitimate direction: upstream merged our work and released from a
+        // commit that contains our dev build's commit.
+        let repo = Repo::new();
+        let fork_commit = repo.commit("our fix");
+        let release = repo.commit("release containing our fix");
+
+        let candidate = identity(&release, Some(true));
+        let (verdict, reason) =
+            verdict_from_identity(&fork_commit, false, Some(repo.path()), Some(&candidate));
+        assert_eq!(verdict, CandidateVerdict::Allow, "{reason}");
+    }
+
+    #[test]
+    fn a_divergent_candidate_is_blocked() {
+        let repo = Repo::new();
+        let base = repo.commit("base");
+        repo.git(&["checkout", "-q", "-b", "other"]);
+        let other = repo.commit("other branch");
+        repo.git(&["checkout", "-q", "main"]);
+        let ours = repo.commit("our branch");
+        assert_ne!(base, other);
+
+        let candidate = identity(&other, Some(false));
+        let (verdict, reason) =
+            verdict_from_identity(&ours, false, Some(repo.path()), Some(&candidate));
+        assert_eq!(verdict, CandidateVerdict::Block, "{reason}");
+    }
+
+    #[test]
+    fn unknown_ancestry_still_refuses_a_release_over_a_dev_build() {
+        // No repository (a release user without a checkout): we cannot prove
+        // ancestry, but this one transition can never be legitimate.
+        let candidate = identity("774613c90", Some(true));
+        let (verdict, reason) = verdict_from_identity("79f115ffd", false, None, Some(&candidate));
+        assert_eq!(verdict, CandidateVerdict::Block, "{reason}");
+        assert!(
+            reason.contains("RELEASE"),
+            "reason should name the release: {reason}"
+        );
+    }
+
+    #[test]
+    fn unknown_ancestry_allows_a_release_to_replace_a_release() {
+        // The normal upstream user: release -> newer release, no repo available.
+        // Blocking here would break every release install, which is the whole
+        // reason the unknown case defers to the mtime guard.
+        let candidate = identity("774613c90", Some(true));
+        let (verdict, reason) = verdict_from_identity("111111111", true, None, Some(&candidate));
+        assert_eq!(verdict, CandidateVerdict::Allow, "{reason}");
+    }
+
+    #[test]
+    fn a_dev_candidate_replacing_a_release_is_allowed_when_ancestry_is_unknown() {
+        // Moving from a release onto our fork is the upgrade direction.
+        let candidate = identity("79f115ffd", Some(false));
+        let (verdict, reason) = verdict_from_identity("774613c90", true, None, Some(&candidate));
+        assert_eq!(verdict, CandidateVerdict::Allow, "{reason}");
+    }
+
+    #[test]
+    fn an_unprobeable_candidate_falls_back_to_the_mtime_guard() {
+        // A wrapper script we cannot run, a corrupt binary, a timeout: the mtime
+        // guard still applies, so this must not become a hard block.
+        let (verdict, _) = verdict_from_identity("79f115ffd", false, None, None);
+        assert_eq!(verdict, CandidateVerdict::Allow);
+    }
+
+    #[test]
+    fn the_repo_dir_helper_finds_a_usable_repository() {
+        // The guard is only as good as the repository it can see. `build::get_repo_dir`
+        // resolves through the compile-time manifest path, which is what lets a
+        // DEPLOYED binary (outside the repo) still judge ancestry.
+        if let Some(repo) = crate::build::get_repo_dir() {
+            assert!(
+                repo.join("Cargo.toml").exists(),
+                "resolved repo dir {:?} has no Cargo.toml",
+                repo
+            );
+            assert!(PathBuf::from(&repo).exists());
+        }
     }
 }
 
@@ -1030,6 +1548,7 @@ mod newest_reload_candidate_integration_tests {
             Some(running_mtime),
             Some(running_canonical.as_path()),
             with_mtimes,
+            |_| super::CandidateVerdict::Allow,
         )
     }
 
