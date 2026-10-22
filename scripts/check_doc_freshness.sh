@@ -1,5 +1,6 @@
 #!/bin/bash
-# check_doc_freshness.sh — anti-stale gate for fork docs (2026-07-13; hardened 2026-10-20).
+# check_doc_freshness.sh — anti-stale gate for fork docs (2026-07-13; hardened 2026-10-20;
+# re-entry budget + ORIENT gates added 2026-10-22).
 # Rule: docs/POSITION.md is the ONLY file that pins the live tip.
 # Every other doc points at it for position; tip hashes elsewhere are
 # dated history, not position.
@@ -14,6 +15,13 @@
 #      version only scanned the first N lines of a hardcoded list of files.
 #   5. The docs directory is resolved RELATIVE TO THE REPO, not via $HOME (the
 #      old version hardcoded one user's home layout while living in the repo).
+#   7. The RE-ENTRY BUDGET is measured (chars/4 over ORIENT + STATE + COMPACT +
+#      POSITION + INDEX + REMAINING §0b) and must stay under 8,000 tokens, with
+#      no single file over 5,000. Measured, not estimated — a budget nobody
+#      measures decays back to the 32k re-entry in a month.
+#   8. docs/ORIENT.md is CURRENT — it is generated, so a hand-edit or a moved
+#      tip makes it a lie. `scripts/gen_orient.sh --check` decides. This script
+#      never regenerates it.
 #
 # Usage: run from the sync-wt repo root. Exit 0 = all checks pass. Exit 1 = a
 # check failed. NOTE: the script never rewrites docs — it reports.
@@ -148,7 +156,11 @@ HITS=0
 for f in "$DOCS"/*.md "$WORK"/*.md; do
     [ -f "$f" ] || continue
     case "$(basename "$f")" in
-        POSITION.md) continue ;;
+        # POSITION.md is the human-authored position file. ORIENT.md is the
+        # GENERATED position carrier (tip/drift/binary for the re-entry path),
+        # and STATE.md cites commits as evidence for decisions. All three are
+        # supposed to name the tip; every other doc must mark a SHA as history.
+        POSITION.md|ORIENT.md|STATE.md) continue ;;
     esac
     # Only the FIRST 40 lines of each doc are the "header" — but a stale
     # position line can be ANYWHERE, so scan the whole file and rely on the
@@ -199,6 +211,114 @@ if [ -f "$POINTER_CHECK" ] && command -v python3 >/dev/null 2>&1; then
     fi
 else
     echo "NOTE: pointer verifier not found at $POINTER_CHECK — skipped."
+fi
+
+# --- 7. the re-entry budget -------------------------------------------------
+# The re-entry is the set of files a cold agent must read before it can act.
+# It is MEASURED here, never estimated: tokens = chars/4 from `wc -c`, the
+# convention BUDGET.md used, so the numbers stay comparable across the redesign.
+# Without this gate the set decays back to the 32k re-entry within a month, and
+# it decays silently (nothing in the tree gets "wrong", it just gets expensive).
+#
+# The set: ORIENT.md + STATE.md + COMPACT.md + POSITION.md + INDEX.md whole,
+# plus ONLY §0b of REMAINING.md (the live backlog; §0c and the done tables are
+# history and belong in docs/history/). Per-file caps exist because one fat
+# file is the usual failure shape: POSITION.md carried 10,257 tokens of
+# completed-work ledger before this gate existed.
+BUDGET_MAX=8000
+SINGLE_MAX=5000
+RE_ORIENT="$DOCS/ORIENT.md"
+RE_STATE="$DOCS/STATE.md"
+RE_COMPACT="$DOCS/COMPACT.md"
+RE_INDEX="$DOCS/INDEX.md"
+RE_REMAINING="$DOCS/REMAINING.md"
+
+# chars/4 of a file; a missing file is 0 tokens, NOT a failure (ORIENT.md and
+# STATE.md are new — the first run after the migration must not look broken).
+tok_of() {
+    local c=0
+    [ -f "$1" ] && c="$(wc -c < "$1" | tr -d '[:space:]')"
+    echo $(( ${c:-0} / 4 ))
+}
+
+MISSING=""
+for f in "$RE_ORIENT" "$RE_STATE" "$RE_COMPACT" "$POS" "$RE_INDEX" "$RE_REMAINING"; do
+    [ -f "$f" ] || MISSING="$MISSING $(basename "$f")"
+done
+[ -n "$MISSING" ] && echo "NOTE: re-entry file(s) not present yet:$MISSING — counted as 0 tokens."
+
+T_ORIENT="$(tok_of "$RE_ORIENT")"
+T_STATE="$(tok_of "$RE_STATE")"
+T_COMPACT="$(tok_of "$RE_COMPACT")"
+T_POSITION="$(tok_of "$POS")"
+T_INDEX="$(tok_of "$RE_INDEX")"
+
+# §0b only: from the `^## 0b` heading to the next `^## ` heading. When the
+# anchor is absent the WHOLE file is counted, with a NOTE: counting 0 would let
+# any lane dodge the budget by deleting a heading, and the silent under-count is
+# worse than a strict reading.
+T_REMAINING=0
+if [ -f "$RE_REMAINING" ]; then
+    if grep -q '^## 0b' "$RE_REMAINING"; then
+        REMAINING_CHARS="$(awk '/^## 0b/{f=1} f && /^## / && !/^## 0b/{exit} f' "$RE_REMAINING" | wc -c | tr -d '[:space:]')"
+        T_REMAINING=$(( ${REMAINING_CHARS:-0} / 4 ))
+    else
+        T_REMAINING="$(tok_of "$RE_REMAINING")"
+        echo "NOTE: docs/REMAINING.md has no '## 0b' anchor — counted the WHOLE file ($T_REMAINING tokens)."
+    fi
+else
+    echo "NOTE: docs/REMAINING.md not found — §0b counted as 0 tokens."
+fi
+
+TOTAL=$(( T_ORIENT + T_STATE + T_COMPACT + T_POSITION + T_INDEX + T_REMAINING ))
+BREAKDOWN="ORIENT $T_ORIENT + STATE $T_STATE + COMPACT $T_COMPACT + POSITION $T_POSITION + INDEX $T_INDEX + REMAINING-0b $T_REMAINING"
+RE_FAIL=0
+
+if [ "$TOTAL" -gt "$BUDGET_MAX" ]; then
+    echo "FAIL: re-entry cost $TOTAL tokens exceeds the $BUDGET_MAX budget by $((TOTAL - BUDGET_MAX)):"
+    echo "      $BREAKDOWN"
+    echo "      -> move history out of the live section (docs/history/), do not delete it."
+    RE_FAIL=1
+fi
+
+for pair in "ORIENT.md:$T_ORIENT" "STATE.md:$T_STATE" "COMPACT.md:$T_COMPACT" \
+            "POSITION.md:$T_POSITION" "INDEX.md:$T_INDEX"; do
+    name="${pair%%:*}"
+    cost="${pair##*:}"
+    if [ "$cost" -gt "$SINGLE_MAX" ]; then
+        echo "FAIL: $name alone is $cost tokens, over the $SINGLE_MAX single-file cap by $((cost - SINGLE_MAX))."
+        echo "      -> split the live head (kept) from the ledger (moved to docs/history/)."
+        RE_FAIL=1
+    fi
+done
+
+if [ "$RE_FAIL" = "0" ]; then
+    echo "OK: re-entry cost $TOTAL tokens of $BUDGET_MAX ($BREAKDOWN)"
+else
+    FAIL=1
+fi
+
+# --- 8. ORIENT is current ---------------------------------------------------
+# ORIENT.md is generated, never hand-written: every stale claim found in the
+# 2026-10-22 audit was a fact a human restated by hand. `--check` exits 1 when
+# the file on disk differs from what the generator would produce. This script
+# NEVER runs the generator without --check — a checker must not rewrite docs.
+GEN="$REPO_ROOT/scripts/gen_orient.sh"
+if [ ! -f "$GEN" ]; then
+    echo "NOTE: scripts/gen_orient.sh not found — cannot verify docs/ORIENT.md (gate 8 skipped)."
+elif [ ! -f "$RE_ORIENT" ]; then
+    echo "NOTE: docs/ORIENT.md not found — run scripts/gen_orient.sh to generate it (gate 8 skipped)."
+else
+    GEN_OUT="$(bash "$GEN" --check 2>&1)"
+    GEN_RC=$?
+    if [ "$GEN_RC" -eq 0 ]; then
+        echo "OK: docs/ORIENT.md is current (scripts/gen_orient.sh --check)."
+    else
+        echo "FAIL: docs/ORIENT.md is out of date (scripts/gen_orient.sh --check exited $GEN_RC):"
+        printf '%s\n' "$GEN_OUT" | sed '/^[[:space:]]*$/d' | head -5 | sed 's/^/      /'
+        echo "      FIX: run scripts/gen_orient.sh to regenerate."
+        FAIL=1
+    fi
 fi
 
 exit $FAIL
