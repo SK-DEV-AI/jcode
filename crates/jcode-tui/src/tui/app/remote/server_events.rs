@@ -60,6 +60,185 @@ fn server_release_is_older_than_client(server_version: Option<&str>, client_vers
     server < client
 }
 
+/// The base semver of any jcode version string, including dev/dirty builds.
+///
+/// Unlike [`parse_release_semver`] this is not an ordering predicate: it only
+/// answers "which release line is this build from", so a `-dev` suffix is
+/// stripped rather than rejected. Used for identity comparison only; ordering
+/// still goes through [`parse_release_semver`], which keeps refusing dev builds
+/// (issue #277/#291: a self-dev daemon must never be force-downgraded).
+fn parse_base_semver(version: &str) -> Option<(u32, u32, u32)> {
+    let token = version
+        .trim()
+        .split([' ', '(', ')', ','])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let token = token
+        .strip_prefix('v')
+        .or_else(|| token.strip_prefix('V'))
+        .unwrap_or(token);
+    // "0.99.282-dev" / "0.99.282+dirty" -> "0.99.282".
+    let core = token.split(['-', '+']).next().unwrap_or(token);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    !needle.is_empty()
+        && haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Same acceptance window as `jcode_app_core::git_lineage::is_valid_commit_id`
+/// (7..=64 hex chars). That helper is `pub(crate)` to `jcode-app-core` and so
+/// is unreachable from this crate; this predicate mirrors it. Keep the window
+/// in sync if the lineage helper ever changes.
+fn is_plausible_commit_id(value: &str) -> bool {
+    (7..=64).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Commit token from the parenthesised part of a version string, when it looks
+/// like a commit id:
+/// `v0.99.282-dev (79f115ffd6a2)` -> `79f115ffd6a2`,
+/// `v0.99.282-dev (79f115ffd6a2, dirty)` -> `79f115ffd6a2`.
+fn version_commit_id(version: &str) -> Option<&str> {
+    let open = version.find('(')?;
+    let rest = &version[open + 1..];
+    let close = rest.find(')').unwrap_or(rest.len());
+    let inner = rest[..close].trim();
+    let token = inner.split(',').next().unwrap_or(inner).trim();
+    is_plausible_commit_id(token).then_some(token)
+}
+
+/// Build identity parsed from a version string: release line plus build
+/// commit. Borrowed from the input, so parsing allocates nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RuntimeBuildIdentity<'a> {
+    base: (u32, u32, u32),
+    commit: Option<&'a str>,
+    dirty: bool,
+    /// True only when the existing clean-release ordering path would classify
+    /// this string, i.e. [`parse_release_semver`] accepts it.
+    orderable: bool,
+}
+
+fn parse_runtime_build_identity(version: &str) -> Option<RuntimeBuildIdentity<'_>> {
+    let base = parse_base_semver(version)?;
+    Some(RuntimeBuildIdentity {
+        base,
+        commit: version_commit_id(version),
+        dirty: contains_ignore_ascii_case(version, "dirty"),
+        orderable: parse_release_semver(version).is_some(),
+    })
+}
+
+/// Commit ids compare by prefix: the build script stamps a short hash
+/// (`rev-parse --short`) while some builds carry the full 40-char id, and the
+/// same commit must not look like two different builds.
+fn commit_ids_match(a: &str, b: &str) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    long.get(..short.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(short))
+}
+
+/// The kind of runtime skew between a client and the server it attached to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeSkewKind {
+    /// Same release line, different build commit (or dirty state).
+    DifferentBuild,
+    /// Different release line, with at least one side unorderable.
+    DifferentBase,
+}
+
+/// Detect that the server and client are running different code, WITHOUT
+/// claiming which one is newer.
+///
+/// Two clean releases are deliberately excluded: ordering them is the existing
+/// release path's job (`server_release_is_older_than_client`), and this
+/// function must never imply a direction. Everything else - dev vs dev, dev vs
+/// release, dirty vs clean - is decided on identity:
+/// - different base semver means different code;
+/// - same base semver means different code when the commit ids disagree, or
+///   when one side is a dirty tree.
+/// Unknown identity (no commit id on either side) is never reported: absence of
+/// evidence is not evidence of skew.
+fn detect_runtime_skew(server_version: &str, client_version: &str) -> Option<RuntimeSkewKind> {
+    let server = parse_runtime_build_identity(server_version)?;
+    let client = parse_runtime_build_identity(client_version)?;
+    if server.orderable && client.orderable {
+        return None;
+    }
+    if server.base != client.base {
+        return Some(RuntimeSkewKind::DifferentBase);
+    }
+    let (Some(server_commit), Some(client_commit)) = (server.commit, client.commit) else {
+        return None;
+    };
+    if commit_ids_match(server_commit, client_commit) {
+        return (server.dirty != client.dirty).then_some(RuntimeSkewKind::DifferentBuild);
+    }
+    Some(RuntimeSkewKind::DifferentBuild)
+}
+
+/// The one-shot skew notice for a newly observed server build, or `None` when
+/// nothing should be said.
+///
+/// `previous_server_version` is the version already installed on the app, which
+/// makes this fire once per observed server identity rather than on every
+/// History redelivery. `allow_mismatch` folds in both the documented
+/// `JCODE_ALLOW_SERVER_VERSION_MISMATCH` escape hatch and the SSH-remote case
+/// (a daemon on another machine is legitimately allowed to lag).
+fn runtime_skew_notice(
+    previous_server_version: Option<&str>,
+    server_version: Option<&str>,
+    client_version: &str,
+    allow_mismatch: bool,
+) -> Option<String> {
+    if allow_mismatch {
+        return None;
+    }
+    let server_version = server_version?;
+    if previous_server_version == Some(server_version) {
+        return None;
+    }
+    let kind = detect_runtime_skew(server_version, client_version)?;
+    let reason = match kind {
+        RuntimeSkewKind::DifferentBuild => "is running a different build of this release line",
+        RuntimeSkewKind::DifferentBase => "is running a different release line",
+    };
+    Some(format!(
+        "ℹ Connected server {reason}: server {server_version}, client {client_version}. \
+         Nothing was reloaded and no server was downgraded. If the daemon should be on the \
+         current build, restart it (`jcode server stop`, then relaunch). Set \
+         JCODE_ALLOW_SERVER_VERSION_MISMATCH=1 to silence this notice."
+    ))
+}
+
+/// Emit the skew notice, if any, for the server version being adopted.
+///
+/// Purely informational: this never sets `pending_server_reload`, never calls
+/// the lineage guard, and never changes `remote_server_has_update`.
+fn notify_runtime_skew(app: &mut App, server_version: Option<&str>) {
+    let allow_mismatch = allow_runtime_identity_mismatch() || crate::tui::is_ssh_remote();
+    let Some(notice) = runtime_skew_notice(
+        app.remote_server_version.as_deref(),
+        server_version,
+        &client_release_version(),
+        allow_mismatch,
+    ) else {
+        return;
+    };
+    crate::logging::info(&format!("runtime skew detected: {notice}"));
+    app.push_display_message(DisplayMessage::system(notice));
+}
+
 /// Decide whether to defer applying remote session state because the server we
 /// attached to is not running the binary we expect.
 ///
@@ -222,6 +401,10 @@ fn handle_kv_cache_miss(
 #[cfg(test)]
 #[path = "runtime_identity_tests.rs"]
 mod runtime_identity_tests;
+
+#[cfg(test)]
+#[path = "server_events_tests.rs"]
+mod server_events_tests;
 
 /// Fingerprint of the last fully-applied History payload for one client
 /// instance, so byte-identical bootstrap redeliveries can be dropped without
@@ -2136,6 +2319,11 @@ pub(in crate::tui::app) fn handle_server_event(
                 app.invalidate_command_candidates_cache();
             }
             if authoritative {
+                // Informational only: surface a dev-vs-dev (or cross-line) skew
+                // before adopting the new identity, so the previous version
+                // still acts as the "already announced" marker. This never
+                // requests a reload.
+                notify_runtime_skew(app, server_version.as_deref());
                 app.remote_sessions = all_sessions;
                 app.remote_client_count = client_count;
                 app.remote_is_canary = is_canary;
