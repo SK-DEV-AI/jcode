@@ -171,13 +171,27 @@ if [ -d "$JCODE_HOME/active_pids" ]; then
     done
 fi
 
+# `~` for the reader; a full home path is noise in a 120-line file
+short_home() {
+    local p="$1"
+    [ -n "$p" ] || { printf '(missing)'; return; }
+    case "$p" in
+        "$HOME"/*) printf '~%s' "${p#"$HOME"}" ;;
+        *) printf '%s' "$p" ;;
+    esac
+}
+
 BINARY_LINES=()
 LIVE_EXES=()
+LIVE_EXE_BAD=()          # live pid whose /proc/<pid>/exe no longer exists
 VERIFY_PID=""
 if [ "${#EXE_SESSIONS[@]}" -eq 0 ]; then
     BINARY_LINES+=("binary: (no live jcode pid in $JCODE_HOME/active_pids — nothing running)")
 else
-    for exe in $(printf '%s\n' "${!EXE_SESSIONS[@]}" | sort); do
+    # mapfile, not `for x in $(...)`: a path with a space must not split
+    mapfile -t SORTED_EXES < <(printf '%s\n' "${!EXE_SESSIONS[@]}" | sort)
+    for exe in "${SORTED_EXES[@]}"; do
+        [ -n "$exe" ] || continue
         LIVE_EXES+=("$exe")
         pid="${EXE_FIRSTPID["$exe"]}"
         [ -n "$VERIFY_PID" ] || VERIFY_PID="$pid"
@@ -186,9 +200,10 @@ else
             # compress `jcode v0.99.282-dev (79f1...40hex)` -> `v0.99.282-dev (79f115ffd)`
             ver="$(printf '%s' "$ver" | sed -E 's/^jcode //; s/\(([0-9a-f]{9})[0-9a-f]+\)/(\1)/')"
             [ -n "$ver" ] || ver="(version unavailable)"
-            BINARY_LINES+=("binary: live pid $pid $ver <- $exe")
+            BINARY_LINES+=("binary: live pid $pid $ver <- $(short_home "$exe")")
         else
-            BINARY_LINES+=("binary: live pid $pid exe MISSING from disk <- $exe")
+            LIVE_EXE_BAD+=("$exe")
+            BINARY_LINES+=("binary: live pid $pid exe MISSING from disk <- $(short_home "$exe")")
         fi
     done
 fi
@@ -261,7 +276,7 @@ for c in "${CH_NAMES[@]}"; do
         continue
     fi
     if [ ! -e "$t" ]; then
-        FAULTS+=("$c -> $t does not exist on disk")
+        FAULTS+=("$c -> $(short_home "$t") does not exist on disk")
     fi
     # the marker must be the versions/<dir> NAME (version_binary_path resolves
     # versions/<marker>/jcode); a version string there silently falls through.
@@ -277,6 +292,12 @@ if [ "${#LIVE_EXES[@]}" -gt 0 ] && [ "$CH_AGREE" -eq 1 ]; then
     [ "$live_match" -eq 1 ] || FAULTS+=("live exe is not the channel target")
 fi
 FAULT_LINE="none"
+# a live process whose binary was deleted (rebuild-in-place) is an inconsistency
+if [ "${#LIVE_EXE_BAD[@]}" -gt 0 ]; then
+    for e in "${LIVE_EXE_BAD[@]}"; do
+        FAULTS+=("live exe $(short_home "$e") is missing from disk")
+    done
+fi
 if [ "${#FAULTS[@]}" -gt 0 ]; then
     FAULT_LINE="$(printf '%s; ' "${FAULTS[@]}" | sed 's/; $//')"
 fi
@@ -395,7 +416,7 @@ render() {
     printf 'docs: (read ONE, chosen by trigger; never the set, never HISTORY whole)\n'
     doc_line "docs/STATE.md"      'resuming after a compact or crash (goal, decisions, files, FAILED, next)'
     doc_line "docs/COMPACT.md"    'you need the entry order, the rules, the constraints block, the stop conditions'
-    doc_line "docs/POSITION.md"   'you must check a prose position claim or the recurrence-risk note'
+    doc_line "docs/POSITION.md"   'you must check the prose behind a generated fact, or the constraints that must survive a compact'
     doc_line "docs/REMAINING.md"  'you are picking the next piece of work (its top section is the live backlog)'
     doc_line "docs/INDEX.md"      'you need to find a doc by topic or path'
     doc_line "docs/FEATURES.md"   'you are gating a feature flag or asking "does this fork do X"'
