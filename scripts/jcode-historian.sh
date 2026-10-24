@@ -74,8 +74,24 @@ fi
 # detached subshell inherits it without re-statting.
 HIST_MODE="full"
 if [ "$SESS_BYTES" -ge 8388608 ]; then HIST_MODE="tail"; fi
-# Timeout-bounded; empty extraction writes nothing.
-# Provider auto-detect is the default; no --model flag needed.
+# MODEL CHAIN (2026-10-24, user order). Durable memory is the product, so the
+# failure that matters is a run that never happens or a fact that is wrong
+# forever. Three tiers: laguna-s-2.1 (does the work well, can be rate limited),
+# beam (much faster, ~1M context, weaker reasoner), then the ONLY paid route,
+# deepseek-v4.1-flash, reached solely after both free tiers are exhausted.
+# A 429 is a momentary rate limit, so each free tier retries HIST_ATTEMPTS
+# times with HIST_RETRY_DELAY between them; a 300s timeout (exit 124) is never
+# retried and never escalates, because a slower tier hits the same bound.
+# Each run costs ~27k input tokens (system prompt + tools) before it reads
+# anything, which is why the tier order and the retry count matter.
+HIST_MODEL="${JCODE_HISTORIAN_MODEL:-cmdcode2api:poolside/laguna-s-2.1-free}"
+HIST_FALLBACK_MODEL="${JCODE_HISTORIAN_FALLBACK_MODEL:-cmdcode2api:reflection/beam:free}"
+HIST_LAST_MODEL="${JCODE_HISTORIAN_LAST_MODEL:-cmdcode2api:deepseek/deepseek-v4.1-flash}"
+HIST_ATTEMPTS="${JCODE_HISTORIAN_ATTEMPTS:-3}"
+HIST_RETRY_DELAY="${JCODE_HISTORIAN_RETRY_DELAY:-20}"
+# TODO MANDATE: both prompts open with it (see CM below). A hook-spawned run can
+# stop without warning and jcode only auto-pokes a session that still has
+# pending todos, so the todo list is the resume point, not bookkeeping.
 # Recursion guard: JCODE_HOOKS_DISABLED=1 is EXPORTED (not just a comment)
 # because hooks.rs:246 only suppresses hooks when the var is PRESENT in the
 # nested process env -- a comment does nothing. Verified 2026-10-10:
@@ -106,9 +122,9 @@ START=$(date +%s)
 # worker transcript stays small and turns stay fast). FULL mode prompt:
 # the original whole-transcript shape (unchanged for normal sessions).
 if [ "$HIST_MODE" = "tail" ]; then
-  HIST_PROMPT="Consolidate session $JCODE_HOOK_SESSION_ID into memory. This is a GIANT session (whole-transcript reads time out) so work TAIL-ONLY: read the append log at ~/.jcode/sessions/$JCODE_HOOK_SESSION_ID.journal.jsonl with tail (last 50 lines first; older only if the tail references them) plus AT MOST 5 capped greps on the body file ~/.jcode/sessions/$JCODE_HOOK_SESSION_ID.json — every grep MUST pipe through head -c 20000 or --max-count=20 so dumps never enter your context (bare greps regress megabytes per turn and guarantee a timeout). Retraction sweep (bounded, then stop): run ONE grep over the head for retraction markers — grep -a -m 20 -i -E 'retract|ignore .*above|no longer true|wrong .*earlier|disregard .*earlier' FILE | head -c 20000 — and honor any hit that retracts a tail-window candidate. BLINDNESS, stated plainly: beyond that single sweep the head is unverified; if the tail references an earlier decision you cannot see, record it in the open-gaps shape rather than banking it as verified. Extract only facts from the tail window that are not already banked: for EACH candidate (1) search memory and show query + verdict, state what it ADDS, else write nothing; (2) verify against the tail text; (3) contradiction with a live row: tombstone old, remember new, or tag-link. Time-sensitive facts MUST carry 'As of YYYY-MM-DD'. Resume-critical shape (decisions+why, discoveries, failed attempts, open gaps). Memory tool, project scope. Nothing durable: write nothing."
+  HIST_PROMPT="Consolidate session $JCODE_HOOK_SESSION_ID into memory. FIRST ACTION, before any other tool call: write a `todo` list with one item per step of this consolidation (search a candidate, verify it, write or skip it, next candidate), then mark each item in_progress before you start it and completed the instant it is done, never batched at the end. You are a hook-spawned run that can stop without warning, and jcode only auto-pokes a session that still has pending todos, so the todo list IS your resume point. Do not begin the work before the todo list exists. This is a GIANT session (whole-transcript reads time out) so work TAIL-ONLY: read the append log at ~/.jcode/sessions/$JCODE_HOOK_SESSION_ID.journal.jsonl with tail (last 50 lines first; older only if the tail references them) plus AT MOST 5 capped greps on the body file ~/.jcode/sessions/$JCODE_HOOK_SESSION_ID.json — every grep MUST pipe through head -c 20000 or --max-count=20 so dumps never enter your context (bare greps regress megabytes per turn and guarantee a timeout). Retraction sweep (bounded, then stop): run ONE grep over the head for retraction markers — grep -a -m 20 -i -E 'retract|ignore .*above|no longer true|wrong .*earlier|disregard .*earlier' FILE | head -c 20000 — and honor any hit that retracts a tail-window candidate. BLINDNESS, stated plainly: beyond that single sweep the head is unverified; if the tail references an earlier decision you cannot see, record it in the open-gaps shape rather than banking it as verified. Extract only facts from the tail window that are not already banked: for EACH candidate (1) search memory and show query + verdict, state what it ADDS, else write nothing; (2) verify against the tail text; (3) contradiction with a live row: tombstone old, remember new, or tag-link. Time-sensitive facts MUST carry 'As of YYYY-MM-DD'. Resume-critical shape (decisions+why, discoveries, failed attempts, open gaps). Memory tool, project scope. Nothing durable: write nothing."
 else
-  HIST_PROMPT="Consolidate session $JCODE_HOOK_SESSION_ID into memory. You see its current (possibly compacted) transcript via this resume. The FULL raw history — every message before any compaction — lives on disk at ~/.jcode/sessions/$JCODE_HOOK_SESSION_ID.json (messages array; role/content blocks) plus the append log $JCODE_HOOK_SESSION_ID.journal.jsonl in the same dir. Compaction summaries can drop or distort early facts, so before concluding, pull what you need from the raw files yourself (grep/python via bash; user-role texts first, then tool results for open questions). For EACH candidate fact, in order: (1) search memory for the same predicate and show the query + verdict (skip if an existing row says the same thing — exact dupes are caught, paraphrase near-dupes are your job); state what the new fact ADDS over the closest existing row, and if nothing material, write nothing (NOOP); (2) verify survivors against the raw transcript AND any newer rows (timestamps on disk beat compaction summaries); (3) on contradiction with a live row, forget the old (tombstone, history kept) and remember the new, or tag-link them. Time-sensitive facts MUST carry 'As of YYYY-MM-DD' in content. Extract durable facts in the resume-critical shape (decisions+why, discoveries, failed attempts, open gaps). Write new facts via the memory tool, project scope. If nothing durable, write nothing."
+  HIST_PROMPT="Consolidate session $JCODE_HOOK_SESSION_ID into memory. FIRST ACTION, before any other tool call: write a `todo` list with one item per step of this consolidation (search a candidate, verify it, write or skip it, next candidate), then mark each item in_progress before you start it and completed the instant it is done, never batched at the end. You are a hook-spawned run that can stop without warning, and jcode only auto-pokes a session that still has pending todos, so the todo list IS your resume point. Do not begin the work before the todo list exists. You see its current (possibly compacted) transcript via this resume. The FULL raw history — every message before any compaction — lives on disk at ~/.jcode/sessions/$JCODE_HOOK_SESSION_ID.json (messages array; role/content blocks) plus the append log $JCODE_HOOK_SESSION_ID.journal.jsonl in the same dir. Compaction summaries can drop or distort early facts, so before concluding, pull what you need from the raw files yourself (grep/python via bash; user-role texts first, then tool results for open questions). For EACH candidate fact, in order: (1) search memory for the same predicate and show the query + verdict (skip if an existing row says the same thing — exact dupes are caught, paraphrase near-dupes are your job); state what the new fact ADDS over the closest existing row, and if nothing material, write nothing (NOOP); (2) verify survivors against the raw transcript AND any newer rows (timestamps on disk beat compaction summaries); (3) on contradiction with a live row, forget the old (tombstone, history kept) and remember the new, or tag-link them. Time-sensitive facts MUST carry 'As of YYYY-MM-DD' in content. Extract durable facts in the resume-critical shape (decisions+why, discoveries, failed attempts, open gaps). Write new facts via the memory tool, project scope. If nothing durable, write nothing."
 fi
 # Crash cut-off caveat (A6-2): a crashed transcript may end mid-thought —
 # the worker must mine completed turns, never bank the cut-off itself.
@@ -117,14 +133,55 @@ if [ "$HIST_SOURCE" = "crash" ]; then
   HIST_PROMPT="$HIST_PROMPT NOTE: this session ended in a crash (interrupted mid-turn — disconnect, reload, or killed process), so the transcript tail may cut off mid-thought. Still extract durable facts from completed turns; never bank the cut-off itself as a fact."
 fi
 ( CODE=0
-  JCODE_HOOKS_DISABLED=1 timeout 300 "$HOME/.jcode/builds/custom" \
-  run --parent "$JCODE_HOOK_SESSION_ID" "$HIST_PROMPT" \
-  >/dev/null 2>&1 || CODE=$?
+  run_hist() {
+    JCODE_HOOKS_DISABLED=1 timeout 300 "$HOME/.jcode/builds/custom" \
+      run --parent "$JCODE_HOOK_SESSION_ID" -m "$1" "$HIST_PROMPT" \
+      >/dev/null 2>&1
+  }
+  USED_MODEL="$HIST_MODEL"
+  ATTEMPT=0
+  # One tier = one model tried up to N times. Returns 0 on success, 2 when the
+  # failure was the 300s timeout (never escalate), 1 when the budget is spent.
+  run_tier() {
+    local model="$1" tries="$2" i=1
+    while :; do
+      ATTEMPT=$i
+      if run_hist "$model"; then
+        CODE=0
+        USED_MODEL="$model"
+        return 0
+      else
+        # $? INSIDE the else branch is run_hist's status. Capturing it after the
+        # whole `if` returns 0 and silently breaks the 124 test.
+        CODE=$?
+      fi
+      [ "$CODE" -eq 124 ] && return 2
+      [ "$i" -ge "$tries" ] && return 1
+      hlog "retry-attempt n=$i/$tries model=$model exit=$CODE wait=${HIST_RETRY_DELAY}s"
+      sleep "$HIST_RETRY_DELAY"
+      i=$((i + 1))
+    done
+  }
+  if run_tier "$HIST_MODEL" "$HIST_ATTEMPTS"; then
+    :
+  elif [ "$CODE" -eq 124 ]; then
+    :
+  else
+    hlog "tier-exhausted tier=1 model=$HIST_MODEL attempts=$ATTEMPT last_exit=$CODE -> $HIST_FALLBACK_MODEL"
+    if run_tier "$HIST_FALLBACK_MODEL" "$HIST_ATTEMPTS"; then
+      :
+    elif [ "$CODE" -eq 124 ]; then
+      :
+    else
+      hlog "tier-exhausted tier=2 model=$HIST_FALLBACK_MODEL attempts=$ATTEMPT last_exit=$CODE -> $HIST_LAST_MODEL (paid, last resort)"
+      run_tier "$HIST_LAST_MODEL" 1 || :
+    fi
+  fi
   END=$(date +%s)
   if [ "$CODE" -eq 124 ]; then
-    hlog "finished exit=124 dur=$((END - START))s timeout-bounded-incomplete mode=$HIST_MODE (not a crash: work exceeded the window, partial writes kept)"
+    hlog "finished exit=124 dur=$((END - START))s timeout-bounded-incomplete mode=$HIST_MODE source=$HIST_SOURCE model=$USED_MODEL (not a crash: work exceeded the window, partial writes kept)"
   else
-    hlog "finished exit=$CODE dur=$((END - START))s mode=$HIST_MODE"
+    hlog "finished exit=$CODE dur=$((END - START))s mode=$HIST_MODE source=$HIST_SOURCE model=$USED_MODEL attempts_at_that_tier=$ATTEMPT"
   fi
   rmdir "$LOCKDIR" 2>/dev/null || true
 ) &
