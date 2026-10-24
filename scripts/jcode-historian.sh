@@ -74,18 +74,25 @@ fi
 # detached subshell inherits it without re-statting.
 HIST_MODE="full"
 if [ "$SESS_BYTES" -ge 8388608 ]; then HIST_MODE="tail"; fi
-# MODEL CHAIN (2026-10-24, user order). Durable memory is the product, so the
+# MODEL CHAIN (2026-10-24, measured). Durable memory is the product, so the
 # failure that matters is a run that never happens or a fact that is wrong
-# forever. Three tiers: laguna-s-2.1 (does the work well, can be rate limited),
-# beam (much faster, ~1M context, weaker reasoner), then the ONLY paid route,
-# deepseek-v4.1-flash, reached solely after both free tiers are exhausted.
-# A 429 is a momentary rate limit, so each free tier retries HIST_ATTEMPTS
+# forever. Tier order is set by TODAY's numbers, not by preference:
+#   beam:free        271 completed calls, 0 rate limits  -> tier 1
+#   laguna-s-2.1      16 completed, 116 x 429 (88% fail, "at capacity",
+#                     and still 429 on a single probe at 10:33Z) -> retired
+#   glyph-cluster     70 completed, 38 x 429, and 100/day quota exhausted
+#                     by mid-day -> retired
+#   deepseek-v4.1     653 completed, 24 x 429 -> sole paid tier, last resort
+# The old order put the two dead tiers first, so every session_end spent its
+# 300s budget hammering 429s (jcode retries each attempt 8x internally) and
+# then escalated to paid anyway: the worst of both costs.
+# A 429 is a momentary rate limit, so the free tier retries HIST_ATTEMPTS
 # times with HIST_RETRY_DELAY between them; a 300s timeout (exit 124) is never
 # retried and never escalates, because a slower tier hits the same bound.
-# Each run costs ~27k input tokens (system prompt + tools) before it reads
-# anything, which is why the tier order and the retry count matter.
-HIST_MODEL="${JCODE_HISTORIAN_MODEL:-cmdcode2api:poolside/laguna-s-2.1-free}"
-HIST_FALLBACK_MODEL="${JCODE_HISTORIAN_FALLBACK_MODEL:-cmdcode2api:reflection/beam:free}"
+# The retired tiers stay reachable via JCODE_HISTORIAN_MODEL /
+# _FALLBACK_MODEL overrides for the day their capacity comes back.
+HIST_MODEL="${JCODE_HISTORIAN_MODEL:-cmdcode2api:reflection/beam:free}"
+HIST_FALLBACK_MODEL="${JCODE_HISTORIAN_FALLBACK_MODEL:-cmdcode2api:poolside/laguna-s-2.1-free}"
 HIST_LAST_MODEL="${JCODE_HISTORIAN_LAST_MODEL:-cmdcode2api:deepseek/deepseek-v4.1-flash}"
 HIST_ATTEMPTS="${JCODE_HISTORIAN_ATTEMPTS:-3}"
 HIST_RETRY_DELAY="${JCODE_HISTORIAN_RETRY_DELAY:-20}"
