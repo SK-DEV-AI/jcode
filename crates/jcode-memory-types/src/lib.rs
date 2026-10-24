@@ -2656,15 +2656,37 @@ fn fold_plural_token(tok: &str) -> Option<String> {
         ("vertices", "vertex"),
     ];
 
-    let mut s = tok.to_string();
+    // EVERYTHING below works on CHARS, not bytes. The first cut of this fix
+    // truncated with `String::truncate(len - 2)`, which panics on any token whose
+    // last two bytes land inside a multi-byte char (`cafes`, `naives`, any
+    // accented or non-Latin plural) with "end byte index N is not a char
+    // boundary". The 2026-10-24 Gate 2 re-run found it: 180 of 180 queries
+    // panicked. Byte safety is not a nicety here, it is the difference between a
+    // folded token and a crashed recall path.
+    fn ends_with_chars(s: &[char], suffix: &str) -> bool {
+        let n = suffix.chars().count();
+        s.len() >= n && s[s.len() - n..].iter().copied().eq(suffix.chars())
+    }
+    fn equals_str(s: &[char], word: &str) -> bool {
+        s.len() == word.chars().count() && s.iter().copied().eq(word.chars())
+    }
+    fn is_vowel(c: char) -> bool {
+        matches!(c.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u')
+    }
+
+    let mut s: Vec<char> = tok.chars().collect();
     // Possessive strip (inert on ASCII fixtures, real on live input).
-    if let Some(stripped) = s.strip_suffix("'s") {
-        s = stripped.to_string();
+    if s.len() >= 2 && s[s.len() - 2] == '\'' && s[s.len() - 1] == 's' {
+        s.truncate(s.len() - 2);
     }
     if s.len() < 5 {
-        return if s.is_empty() { None } else { Some(s) };
+        return if s.is_empty() {
+            None
+        } else {
+            Some(s.into_iter().collect())
+        };
     }
-    if let Some((_, singular)) = IRREGULAR.iter().find(|(plural, _)| *plural == s) {
+    if let Some((_, singular)) = IRREGULAR.iter().find(|entry| equals_str(&s, entry.0)) {
         return Some((*singular).to_string());
     }
     // `-uses` is a THREE-way ambiguity, and the only signal is the letter before
@@ -2673,20 +2695,17 @@ fn fold_plural_token(tok: &str) -> Option<String> {
     // vowel means the singular is a plain `-ouse`/`-ause` that only took an `s`
     // (houses->house, causes->cause) and stripping two would invent `hous`/`caus`.
     let strip_uses_es = {
-        let stem = s.len().checked_sub(2).map_or("", |n| &s[..n]);
-        s.ends_with("uses")
+        let stem = &s[..s.len() - 2];
+        ends_with_chars(&s, "uses")
             && stem.len() >= 3
-            && stem.ends_with("us")
-            && !matches!(
-                stem.as_bytes()[stem.len() - 3].to_ascii_lowercase(),
-                b'a' | b'e' | b'i' | b'o' | b'u'
-            )
+            && ends_with_chars(stem, "us")
+            && !is_vowel(stem[stem.len() - 3])
     };
     // ies -> y (stem guard: batteries->battery, ties untouched by len guard).
-    if s.ends_with("ies") && s.len() - 3 >= 4 {
+    if ends_with_chars(&s, "ies") && s.len() - 3 >= 4 {
         s.truncate(s.len() - 3);
         s.push('y');
-    } else if s.ends_with("sses") {
+    } else if ends_with_chars(&s, "sses") {
         // Sibilant plurals whose stem already ends in `ss`: classes->class,
         // processes->process, accesses->access, addresses->address. Before this
         // branch they took the trailing-`s` path and folded to NON-WORDS
@@ -2696,7 +2715,10 @@ fn fold_plural_token(tok: &str) -> Option<String> {
     } else if strip_uses_es {
         // statuses->status, viruses->virus, campuses->campus, buses->bus.
         s.truncate(s.len() - 2);
-    } else if s.ends_with("ches") || s.ends_with("shes") || s.ends_with("xes") || s.ends_with("zes")
+    } else if ends_with_chars(&s, "ches")
+        || ends_with_chars(&s, "shes")
+        || ends_with_chars(&s, "xes")
+        || ends_with_chars(&s, "zes")
     {
         // Unambiguous -es plurals: watches->watch, boxes->box.
         // NOTE: -ses/-ces/-ges take the strip-1 path below when their stem does
@@ -2705,15 +2727,19 @@ fn fold_plural_token(tok: &str) -> Option<String> {
         // accepted miss: `gas`+`es` and `case`+`s` have identical shape, so only
         // a dictionary could tell them apart and this leg deliberately is not one.
         s.truncate(s.len() - 2);
-    } else if s.ends_with('s')
-        && !s.ends_with("ss")
-        && !s.ends_with("us")
-        && !s.ends_with("is")
-        && !s.ends_with("ics")
+    } else if s.last() == Some(&'s')
+        && !ends_with_chars(&s, "ss")
+        && !ends_with_chars(&s, "us")
+        && !ends_with_chars(&s, "is")
+        && !ends_with_chars(&s, "ics")
     {
         s.pop();
     }
-    if s.is_empty() { None } else { Some(s) }
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.into_iter().collect())
+    }
 }
 
 pub fn is_skill_memory(entry: &MemoryEntry) -> bool {
@@ -3054,6 +3080,31 @@ pub mod ranking {
             let doc = bm25_token_stream("prefilterBenchEntries");
             let query = bm25_token_stream("prefilter bench entries");
             assert_eq!(doc, query, "a camelCase document must meet a spaced query");
+        }
+
+        /// Every truncation must be char-safe. The first version of the S-3 fix
+        /// sliced by BYTE index and panicked on any accented or non-Latin plural
+        /// ("end byte index N is not a char boundary"), which took down all 180
+        /// Gate-2 queries on 2026-10-24. These inputs are the regression net.
+        #[test]
+        fn bm25_token_stream_survives_non_ascii_plurals() {
+            for input in [
+                "cafés",
+                "naïves",
+                "crèmes",
+                "clichés",
+                "日本語",
+                "мира",
+                "größen",
+                "über",
+            ] {
+                // Must not panic, and must produce at least one token.
+                let folded = bm25_token_stream(input);
+                assert!(!folded.is_empty(), "fold {input} produced nothing");
+            }
+            // A multi-byte plural still folds to its multi-byte singular.
+            assert_eq!(bm25_token_stream("cafés"), vec!["café".to_string()]);
+            assert_eq!(bm25_token_stream("naïves"), vec!["naïve".to_string()]);
         }
 
         /// The cases the fold must NOT touch: strip-2 on these would invent
