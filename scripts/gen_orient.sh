@@ -159,6 +159,7 @@ fi
 # its own command line.
 declare -A EXE_SESSIONS=()   # exe -> live session count
 declare -A EXE_FIRSTPID=()   # exe -> first live pid seen
+declare -A EXE_DELETED=()    # exe -> 1 when the process's exe was replaced on disk
 if [ -d "$JCODE_HOME/active_pids" ]; then
     for f in "$JCODE_HOME"/active_pids/*; do
         [ -f "$f" ] || continue
@@ -167,7 +168,16 @@ if [ -d "$JCODE_HOME/active_pids" ]; then
         [ -d "/proc/$pid" ] || continue                 # dead -> skip silently
         exe="$(readlink "/proc/$pid/exe" 2>/dev/null)"
         [ -n "$exe" ] || continue
-        exe="${exe% (deleted)}"
+        # A deploy is a temp+mv swap, so a running daemon keeps the OLD inode and
+        # /proc/<pid>/exe reads "<path> (deleted)" while the path itself now holds
+        # the NEW file. Reading `--version` from the path would then describe a
+        # file the process is not running — the exact trap COMPACT.md §4 warns
+        # about. Keep the flag and read the version through /proc/<pid>/exe.
+        deleted=0
+        case "$exe" in
+            *' (deleted)') exe="${exe% (deleted)}"; deleted=1 ;;
+        esac
+        [ "$deleted" -eq 1 ] && EXE_DELETED["$exe"]=1
         EXE_SESSIONS["$exe"]=$(( ${EXE_SESSIONS["$exe"]:-0} + 1 ))
         [ -n "${EXE_FIRSTPID["$exe"]:-}" ] || EXE_FIRSTPID["$exe"]="$pid"
     done
@@ -186,6 +196,7 @@ short_home() {
 BINARY_LINES=()
 LIVE_EXES=()
 LIVE_EXE_BAD=()          # live pid whose /proc/<pid>/exe no longer exists
+LIVE_EXE_STALE=()        # live pid still running an inode that was swapped out
 VERIFY_PID=""
 if [ "${#EXE_SESSIONS[@]}" -eq 0 ]; then
     BINARY_LINES+=("binary: (no live jcode pid in $JCODE_HOME/active_pids — nothing running)")
@@ -197,7 +208,15 @@ else
         LIVE_EXES+=("$exe")
         pid="${EXE_FIRSTPID["$exe"]}"
         [ -n "$VERIFY_PID" ] || VERIFY_PID="$pid"
-        if [ -x "$exe" ]; then
+        if [ "${EXE_DELETED["$exe"]:-0}" -eq 1 ] && [ -e "/proc/$pid/exe" ]; then
+            # the swap replaced the file: the process still runs the old inode, and
+            # /proc/<pid>/exe is the only honest source for its version
+            ver="$(timeout 2 "/proc/$pid/exe" --version 2>/dev/null | head -1)"
+            ver="$(printf '%s' "$ver" | sed -E 's/^jcode //; s/\(([0-9a-f]{9})[0-9a-f]+\)/(\1)/')"
+            [ -n "$ver" ] || ver="(version unavailable)"
+            LIVE_EXE_STALE+=("$pid $ver")
+            BINARY_LINES+=("binary: live pid $pid $ver <- $(short_home "$exe") (STALE: that file was replaced on disk; only a restart loads the new build)")
+        elif [ -x "$exe" ]; then
             ver="$(timeout 2 "$exe" --version 2>/dev/null | head -1)"
             # compress `jcode v0.99.282-dev (79f1...40hex)` -> `v0.99.282-dev (79f115ffd)`
             ver="$(printf '%s' "$ver" | sed -E 's/^jcode //; s/\(([0-9a-f]{9})[0-9a-f]+\)/(\1)/')"
@@ -298,6 +317,11 @@ FAULT_LINE="none"
 if [ "${#LIVE_EXE_BAD[@]}" -gt 0 ]; then
     for e in "${LIVE_EXE_BAD[@]}"; do
         FAULTS+=("live exe $(short_home "$e") is missing from disk")
+    done
+fi
+if [ "${#LIVE_EXE_STALE[@]}" -gt 0 ]; then
+    for s in "${LIVE_EXE_STALE[@]}"; do
+        FAULTS+=("live pid ${s%% *} runs ${s#* } but its file was swapped on disk — restart loads the deployed build")
     done
 fi
 if [ "${#FAULTS[@]}" -gt 0 ]; then
