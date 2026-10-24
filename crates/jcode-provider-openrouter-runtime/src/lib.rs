@@ -69,10 +69,10 @@ const DEFAULT_API_KEY_NAME: &str = "OPENROUTER_API_KEY";
 const DEFAULT_ENV_FILE: &str = "openrouter.env";
 const OPENROUTER_TRANSPORT_STATE_ENV: &str = "JCODE_OPENROUTER_TRANSPORT_STATE";
 
-/// Default model (Claude Sonnet via OpenRouter). Placeholder only: once the
-/// live catalog loads, [`OpenRouterProvider::promote_placeholder_default_model`]
-/// replaces it with the newest flagship OpenRouter serves.
-const DEFAULT_MODEL: &str = "anthropic/claude-sonnet-4";
+/// Default model (Claude Opus via OpenRouter). Once the live catalog loads,
+/// [`OpenRouterProvider::promote_placeholder_default_model`] can replace it
+/// with a newer flagship OpenRouter serves.
+const DEFAULT_MODEL: &str = "anthropic/claude-opus-5.5";
 
 /// Which model should replace the placeholder default, if any. Pure so it can
 /// be tested without a network catalog.
@@ -1211,6 +1211,29 @@ impl OpenRouterProvider {
         }
     }
 
+    /// Provider-specific request fields that built-in profiles need by default.
+    /// User-supplied `JCODE_OPENAI_EXTRA_BODY` values win.
+    fn with_profile_default_extra_body(
+        profile_id: Option<&str>,
+        extra: Option<serde_json::Map<String, Value>>,
+    ) -> Option<serde_json::Map<String, Value>> {
+        if profile_id != Some("venice") {
+            return extra;
+        }
+        // Venice prepends its own system prompt unless told not to, which
+        // would compete with jcode's agent instructions.
+        let mut merged = extra.unwrap_or_default();
+        let params = merged
+            .entry("venice_parameters")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(params) = params.as_object_mut() {
+            params
+                .entry("include_venice_system_prompt")
+                .or_insert(Value::Bool(false));
+        }
+        Some(merged)
+    }
+
     pub fn supports_provider_routing_features(&self) -> bool {
         self.supports_provider_features
     }
@@ -1665,7 +1688,10 @@ impl OpenRouterProvider {
             ProviderRouting::default()
         };
         let max_tokens = Self::configured_max_tokens(profile_id.as_deref());
-        let extra_body = Self::resolve_extra_body(None, &configured_env_file_name());
+        let extra_body = Self::with_profile_default_extra_body(
+            profile_id.as_deref(),
+            Self::resolve_extra_body(None, &configured_env_file_name()),
+        );
         jcode_base::logging::info(&format!(
             "[TIMING] openrouter_new: pre_struct={}ms",
             new_start.elapsed().as_millis()
@@ -2515,7 +2541,7 @@ impl OpenRouterProvider {
     fn get_api_key() -> Option<String> {
         let key_name = configured_api_key_name();
         let env_file = configured_env_file_name();
-        load_api_key_from_env_or_config(&key_name, &env_file)
+        jcode_base::provider_catalog::load_runtime_api_key(&key_name, &env_file)
     }
 
     /// Replace the stale built-in placeholder (`DEFAULT_MODEL`) with the newest
@@ -2860,18 +2886,24 @@ mod placeholder_default_tests {
     use super::*;
 
     #[test]
+    fn placeholder_default_is_current_flagship() {
+        assert_eq!(DEFAULT_MODEL, "anthropic/claude-opus-5.5");
+    }
+
+    #[test]
     fn placeholder_default_promotes_to_newest_flagship() {
         let catalog = [
             "anthropic/claude-sonnet-4",
             "anthropic/claude-haiku-4.5",
             "anthropic/claude-opus-4.6",
             "anthropic/claude-opus-5.5",
+            "anthropic/claude-opus-5.6",
             "openai/gpt-5.5",
             "deepseek/deepseek-v4-pro",
         ];
         assert_eq!(
             select_promoted_default(DEFAULT_MODEL, &catalog).as_deref(),
-            Some("anthropic/claude-opus-5.5")
+            Some("anthropic/claude-opus-5.6")
         );
     }
 
@@ -2891,5 +2923,9 @@ mod placeholder_default_tests {
             None
         );
         assert_eq!(select_promoted_default(DEFAULT_MODEL, &[]), None);
+        assert_eq!(
+            select_promoted_default(DEFAULT_MODEL, &[DEFAULT_MODEL]),
+            None
+        );
     }
 }
