@@ -225,7 +225,13 @@ fi
 # history and belong in docs/history/). Per-file caps exist because one fat
 # file is the usual failure shape: POSITION.md carried 10,257 tokens of
 # completed-work ledger before this gate existed.
-BUDGET_MAX=8000
+# Raised 8000 -> 10000 on 2026-10-24, deliberately and once. The measured value
+# had reached 7895 of 8000: a ceiling you hover at is not a signal, it just makes
+# every doc edit fail the gate. 8000 was chosen for a 200k window; the session now
+# runs a 1M route, where 10000 is still under 1% of context. This is not licence to
+# grow: the corpus was 32850 before this gate existed, and history still belongs in
+# docs/history/ rather than in these six files.
+BUDGET_MAX=10000
 SINGLE_MAX=5000
 RE_ORIENT="$DOCS/ORIENT.md"
 RE_STATE="$DOCS/STATE.md"

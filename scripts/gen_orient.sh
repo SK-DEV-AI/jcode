@@ -43,8 +43,10 @@ TARGET="$DOCS/ORIENT.md"
 JCODE_HOME="${JCODE_HOME:-$HOME/.jcode}"
 BUILDS="$JCODE_HOME/builds"
 MAX_LINES=120
-MAX_BYTES=8000
-BUDGET_TOK=8000
+MAX_BYTES=10000
+# Raised 8000 -> 10000 on 2026-10-24 in step with check_doc_freshness.sh;
+# see the note there for why. The measured entry was 7895 of 8000.
+BUDGET_TOK=10000
 PER_FILE_TOK=5000
 
 MODE=write
