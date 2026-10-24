@@ -2592,10 +2592,43 @@ pub fn normalize_search_text(text: &str) -> String {
 /// (`search_scoped`, `get_relevant_keywords`, skill paths, stored
 /// `search_text`) - their behavior is unchanged.
 pub fn bm25_token_stream(text: &str) -> Vec<String> {
-    normalize_search_text(text)
+    // Split identifiers FIRST (boundaries are capital letters, which the
+    // lowercasing normalizer would erase), then normalize and fold as before.
+    let expanded = split_identifier_boundaries(text);
+    normalize_search_text(&expanded)
         .split_whitespace()
-        .filter_map(|tok| fold_plural_token(tok))
+        .filter_map(fold_plural_token)
         .collect()
+}
+
+/// Insert a space at camelCase / PascalCase boundaries so an identifier stops
+/// being one unmatchable token (audit S-5: `prefilterBenchEntries` indexed as a
+/// single 24-char token, and `MemoryEntry` as `memoryentry`, so no query could
+/// ever reach either).
+///
+/// Two boundaries only, deliberately:
+/// - lower/digit -> upper  (`prefilter`|`Bench`)
+/// - an UPPER RUN followed by lower keeps its last capital with the word
+///   (`HTTPServer` -> `HTTP` `Server`, not `H T T P Server`)
+///
+/// Digits are NOT split from letters: `sha256sum` stays one token, because this
+/// leg is not a stemmer and splitting digits broadly inflates the index with
+/// fragments that carry no meaning on their own.
+fn split_identifier_boundaries(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + 8);
+    for (i, ch) in chars.iter().copied().enumerate() {
+        if i > 0 && ch.is_uppercase() {
+            let prev = chars[i - 1];
+            let next_is_lower = chars.get(i + 1).is_some_and(|c| c.is_lowercase());
+            let boundary = prev.is_lowercase() || prev.is_numeric() || (prev.is_uppercase() && next_is_lower);
+            if boundary {
+                out.push(' ');
+            }
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Fold one normalized token. Returns `None` for empty-after-fold tokens.
@@ -2997,6 +3030,30 @@ pub mod ranking {
                     "idempotent {singular}"
                 );
             }
+        }
+
+        /// Audit S-5: identifiers used to index as one unmatchable token
+        /// (`prefilterBenchEntries` as a 20-char blob), so no query could reach
+        /// them. The BM25 leg now splits camel/Pascal boundaries; the split is
+        /// applied to queries too, which is what makes the two sides meet.
+        #[test]
+        fn bm25_token_stream_splits_identifier_boundaries() {
+            for (input, expected) in [
+                ("prefilterBenchEntries", vec!["prefilter", "bench", "entry"]),
+                ("MemoryEntry", vec!["memory", "entry"]),
+                ("getUserName", vec!["get", "user", "name"]),
+                ("HTTPServer", vec!["http", "server"]),
+                ("sha256sum", vec!["sha256sum"]),
+                ("snake_case_name", vec!["snake", "case", "name"]),
+                ("already split fine", vec!["already", "split", "fine"]),
+            ] {
+                assert_eq!(bm25_token_stream(input), expected, "split {input}");
+            }
+            // The query the audit said could never match must now match: the
+            // document's subtokens and the query's words are the same tokens.
+            let doc = bm25_token_stream("prefilterBenchEntries");
+            let query = bm25_token_stream("prefilter bench entries");
+            assert_eq!(doc, query, "a camelCase document must meet a spaced query");
         }
 
         /// The cases the fold must NOT touch: strip-2 on these would invent
