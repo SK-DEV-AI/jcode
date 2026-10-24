@@ -1397,17 +1397,22 @@ impl MemoryManager {
     /// Lexical half of the contradiction shape (no model): the pair shares
     /// the predicate (anchor coverage, same gate as `detect_update` gate
     /// (b)), each side has content the other lacks (gate (c): a value was
-    /// REPLACED, not restated or extended), AND the replaced side carries a
-    /// VALUE token — a token shaped like a value rather than prose (contains
-    /// a digit, or is a hyphenated/version-like compound). Marker verbs are
-    /// NOT required — their absence is exactly what routes here instead of
-    /// the update leg. The value-token gate is the precision half: without
-    /// it, same-predicate restatements (three probe rows about one topic:
-    /// high anchor + prose novelty like `user`/`distilled`/`tool` + `alpha`)
-    /// false-flag as contradictions and withhold live rows from recall.
-    /// The C5 leg-3 pairs clear it (vpn-east-04/vpn-west-09, 7/30 days,
-    /// two/one approvals); the R10/twoscope probe rows do not. The H-006
-    /// guard pair stays distinct via the same-predicate anchor gate.
+    /// REPLACED, not restated or extended), AND **both** sides carry a
+    /// replaced VALUE token — a numeric run. Marker verbs are NOT required —
+    /// their absence is exactly what routes here instead of the update leg.
+    /// The value-token gate is the precision half: without it, same-predicate
+    /// restatements (three probe rows about one topic: high anchor + prose
+    /// novelty like `user`/`distilled`/`tool` + `alpha`) false-flag as
+    /// contradictions and withhold live rows from recall.
+    ///
+    /// Both-sides is load-bearing (2026-10-24, audit P-2b): a number on ONE
+    /// side is a detail being added. In the live store all 17 `contradicts`
+    /// pairs were that shape or a pure paraphrase — one side naming a branch,
+    /// a port, a commit, or a date — and none was a contradiction, yet every
+    /// one of them barred BOTH rows from recall. A real replacement differs
+    /// numerically on both sides (`30s` vs `480s`). Pure-prose novelty alone
+    /// still never fires. The H-006 guard pair stays distinct via the
+    /// same-predicate anchor gate.
     pub(crate) fn contradiction_shape(old_content: &str, new_content: &str) -> bool {
         let old_tokens = Self::update_content_tokens(old_content);
         let new_tokens = Self::update_content_tokens(new_content);
@@ -1427,16 +1432,28 @@ impl MemoryManager {
         if old_minus_new.is_empty() || new_minus_old.is_empty() {
             return false;
         }
-        // Value-token precision gate: at least one REPLACED token (present
-        // on exactly one side) must be value-shaped — contains a digit
-        // (`04`/`09`, `7`/`30` days) or is a hyphenated/version-like
-        // compound (`vpn-east-04`). Pure-prose novelty (`user` vs `tool`,
-        // `alpha`) is a restatement, not a replaced value — no flag.
-        let is_value_token = |tok: &str| {
-            tok.chars().any(|c| c.is_ascii_digit()) || tok.contains('-') || tok.contains('.')
+        // Value-token precision gate: the replaced token on EACH side must be
+        // value-shaped. A value token is a numeric run — the tokenizer splits
+        // on every non-alphanumeric character, so `vpn-east-04` arrives as
+        // `vpn`/`east`/`04` and `30s` as `30s`; a token can never contain `-`
+        // or `.` here (the old `contains('-')`/`contains('.')` clauses were
+        // dead code that read as if compound nouns counted as values).
+        //
+        // Both sides are required (2026-10-24, audit P-2b): a number on ONE
+        // side only is a detail being added — the live evidence was 17/17
+        // flagged pairs where the extra side merely named a branch, a port, a
+        // commit, or a date — not a value being replaced. A real replacement
+        // differs numerically on both sides (`30s` vs `300s`).
+        // Residual, accepted: two-sided true statements about the same subject
+        // (`fails at the default 30s` vs `timeout raised to 300s`) still fire;
+        // that needs entity/attribute/value normalization (P-2c), not a token
+        // rule.
+        let has_value_token = |tokens: &[&&str]| {
+            tokens
+                .iter()
+                .any(|tok| tok.chars().any(|c| c.is_ascii_digit()))
         };
-        old_minus_new.iter().any(|tok| is_value_token(tok))
-            || new_minus_old.iter().any(|tok| is_value_token(tok))
+        has_value_token(&old_minus_new) && has_value_token(&new_minus_old)
     }
 
     /// Insert or update a memory with a stable ID in the project graph.

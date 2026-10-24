@@ -7753,3 +7753,62 @@ fn r8audit_vectorless_row_score_independent_of_other_vectors() {
         "index 1 is the vectorless row and must never be dense-eligible"
     );
 }
+
+// --- contradiction_shape value gate (audit P-2b, 2026-10-24) -----------------
+// The live store had 17 `contradicts` pairs and none was a contradiction: every
+// one was two phrasings of one fact, or one side naming an extra detail. The
+// gate now demands a NUMERIC replacement on both sides. These tests pin the
+// three shapes the live data produced, so the gate cannot drift back.
+
+#[test]
+fn contradiction_shape_fires_on_a_numeric_value_replaced_on_both_sides() {
+    // Same predicate (vpn ... approved gateway), same slot, different value.
+    assert!(MemoryManager::contradiction_shape(
+        "vpn east 04 is the approved corporate gateway",
+        "vpn west 09 is the approved corporate gateway",
+    ));
+    // Timeout replacement: the canonical shape the gate exists for.
+    assert!(MemoryManager::contradiction_shape(
+        "the stream fails at the default 30s timeout",
+        "the stream timeout was raised to 480s",
+    ));
+}
+
+#[test]
+fn contradiction_shape_ignores_a_hyphenated_noun_without_digits() {
+    // Live pairs 3 and 12: a compound noun is a NAME, not a value. The
+    // tokenizer splits on `-`, so `opencode2api` can never be value-shaped.
+    assert!(!MemoryManager::contradiction_shape(
+        "the user prefers opencode2api for routing",
+        "the user wants opencode2api handling routing",
+    ));
+    assert!(!MemoryManager::contradiction_shape(
+        "yt dlp needs aria2c enabled for fast fetches",
+        "aria2c stays enabled for yt dlp fetches",
+    ));
+}
+
+#[test]
+fn contradiction_shape_ignores_a_number_added_on_one_side_only() {
+    // Live pairs 1/2/7/8/9/11/15/17: one side merely NAMES a branch, port,
+    // commit, or date. Nothing was replaced, so nothing may be flagged.
+    assert!(!MemoryManager::contradiction_shape(
+        "deploy runs from the sync worktree tip",
+        "deploy runs from the sync worktree at 968dcda59",
+    ));
+    // Numeric on the old side only is also a detail, not a replacement.
+    assert!(!MemoryManager::contradiction_shape(
+        "the keyless api list names frankfurter plus the 301 quirk",
+        "the keyless api list covers frankfurter providers",
+    ));
+}
+
+#[test]
+fn contradiction_shape_still_requires_a_shared_predicate() {
+    // Precision floor unchanged: no shared subject, no flag, whatever the
+    // numbers say.
+    assert!(!MemoryManager::contradiction_shape(
+        "vpn east 04 is the approved gateway",
+        "printer queue 09 is offline since yesterday",
+    ));
+}
