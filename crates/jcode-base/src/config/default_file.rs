@@ -103,11 +103,11 @@ swarm_panel_focus = "alt+n"
 #   Cmd+Shift+'  new jcode self-dev session (last jcode repo)
 # Default: Cmd+Shift+; on macOS, Alt+Shift+; elsewhere. Set "" to disable.
 # Note: some macOS terminals intercept Cmd combos; if so, pick another binding.
-# new_terminal = "cmd+shift+;"
+# new_terminal = "@NEW_TERMINAL@"
 
 # Open the /resume session picker.
 # Default: Cmd+B on macOS, Alt+R on Windows/Linux. Set "" to disable.
-# open_resume = "cmd+b"
+# open_resume = "@OPEN_RESUME@"
 
 # Built-in voice input: press to record, press again to send the transcript.
 # Esc cancels. Needs a Nari API key (NARI_API_KEY or ~/.config/jcode/nari.env).
@@ -618,17 +618,20 @@ swarm_stall_after_secs = 600
 #
 # Slot-B hybrid prefilter for Jev automatic recall: narrows the exhaustive
 # active set via hybrid dense+BM25 RRF ranking before Jev judges the top-K.
-# Default OFF until the 21 §4 gate passes (shadow audit + recall@96 bars);
-# the ship commit flips the default separately. Fail-open: any stage error
-# flows the exhaustive set to Jev; downstream Jev fail-closed is untouched.
+# Default "hybrid-topk" since the 2026-10-13 flip (interim bar PASS: 206
+# rejudged, Wilson-upper 0.0183 <= 0.05). Fail-open: any stage error flows the
+# exhaustive set to Jev; downstream Jev fail-closed is untouched. Set "off" to
+# restore the exhaustive path (`jcode memory-prefilter-stats` shows the tail-hit
+# monitor whose ORGANIC upper bound > 0.05 is the revert trigger).
 # Env override: JCODE_MEMORY_PREFILTER_MODE (wins over file).
-# memory_prefilter_mode = "off"
-# Jev judges at most this many narrowed memories (96 = 4 batches of 24).
+# memory_prefilter_mode = "hybrid-topk"
+# Jev judges at most this many narrowed memories. Both knobs sit BELOW the
+# legacy 72-candidate cap, so the stage owns the 65+ band the cap cannot trim.
 # Clamped to [24, 480] at use. Env override: JCODE_MEMORY_PREFILTER_TOP_K.
-# memory_prefilter_top_k = 96
+# memory_prefilter_top_k = 64
 # Stage disengages (exhaustive flows) at or below this many memories.
 # Env override: JCODE_MEMORY_PREFILTER_MIN_CORPUS.
-# memory_prefilter_min_corpus = 96
+# memory_prefilter_min_corpus = 64
 # Local-stage wall-clock budget in ms; over-budget fails open to exhaustive.
 # Env override: JCODE_MEMORY_PREFILTER_BUDGET_MS.
 # memory_prefilter_budget_ms = 500
@@ -937,9 +940,19 @@ desktop_notifications = true
             jcode_config_types::default_binding("effort_increase", p).unwrap_or("alt+right");
         let effort_decrease =
             jcode_config_types::default_binding("effort_decrease", p).unwrap_or("alt+left");
+        // Bindings that differ per platform (macOS cmd+… vs alt+…) must come
+        // from the registry too: a hardcoded macOS example told Linux users to
+        // uncomment a binding that is not their default (found by
+        // `template_commented_values_match_real_defaults`, 2026-10-24).
+        let new_terminal =
+            jcode_config_types::default_binding("new_terminal", p).unwrap_or("alt+shift+;");
+        let open_resume =
+            jcode_config_types::default_binding("open_resume", p).unwrap_or("alt+r");
         default_content
             .replace("@EFFORT_INCREASE@", effort_increase)
             .replace("@EFFORT_DECREASE@", effort_decrease)
+            .replace("@NEW_TERMINAL@", new_terminal)
+            .replace("@OPEN_RESUME@", open_resume)
     }
 }
 
@@ -1033,5 +1046,139 @@ mod tests {
             );
             assert_eq!(value.len(), 7, "{role} example should be #rrggbb: {value}");
         }
+    }
+
+    /// Every commented `# key = value` in the template is the value a user gets
+    /// after uncommenting it, so it MUST equal the real default. Three of them
+    /// had gone stale by 2026-10-24 (`memory_prefilter_mode` still advertised
+    /// "off" and 96/96 after the 2026-10-13 flip made it "hybrid-topk"/64/64),
+    /// which means a user following the shipped template silently DOWNGRADED
+    /// their own recall path. Hand-maintained prose next to machine defaults
+    /// always rots; this derives the agreement instead of trusting it.
+    ///
+    /// Lines whose value is followed by prose (e.g. `90.0 (0 = per-category…)`)
+    /// do not parse as a bare TOML value and are skipped, so the floor below
+    /// keeps the gate from quietly checking nothing.
+    #[test]
+    fn template_commented_values_match_real_defaults() {
+        /// Commented lines that document an ALTERNATIVE setting on purpose, not
+        /// the default. Each one is shown in a block that offers a choice (a
+        /// custom dictation command, a domain allow-list, a tool allow-list, the
+        /// manual failover mode); uncommenting them is supposed to change
+        /// behaviour. Everything NOT listed here must equal the real default,
+        /// so a new stale line fails this test instead of shipping.
+        const DOCUMENTED_EXAMPLES: &[&str] = &[
+            "dictation.command",
+            "dictation.vocabulary",
+            "dictation.recorder",
+            "display.performance",
+            "display.theme",
+            "websearch.native_allowed_domains",
+            "websearch.native_blocked_domains",
+            "tools.enabled",
+            "tools.disabled",
+            "provider.cross_provider_failover",
+            "provider.same_provider_account_failover",
+            "provider.stream_idle_timeout_secs",
+        ];
+
+        /// f32 fields serialize to f64, so `0.8` becomes `0.800000011920929`.
+        /// The template is the rounded decimal a human wrote; compare that way.
+        fn values_agree(expected: &toml::Value, actual: &toml::Value) -> bool {
+            match (expected.as_float(), actual.as_float()) {
+                (Some(a), Some(b)) => (a - b).abs() <= 1e-5 * a.abs().max(1.0),
+                _ => expected == actual,
+            }
+        }
+
+        let template = Config::default_config_file_contents();
+        let defaults =
+            toml::Value::try_from(Config::default()).expect("Config must serialize to toml");
+        let mut section: Vec<String> = Vec::new();
+        let mut checked = 0usize;
+        let mut mismatches: Vec<String> = Vec::new();
+
+        for raw in template.lines() {
+            let line = raw.trim();
+            if let Some(rest) = line.strip_prefix('[') {
+                if let Some(name) = rest.strip_suffix(']') {
+                    section = name
+                        .split('.')
+                        .map(|part| part.trim().to_string())
+                        .filter(|part| !part.is_empty())
+                        .collect();
+                }
+                continue;
+            }
+            let Some(body) = line.strip_prefix('#') else {
+                continue;
+            };
+            let Some((key, value)) = body.trim().split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            let value = value.trim();
+            if key.is_empty() || key.contains(' ') || value.is_empty() {
+                continue;
+            }
+            let mut node = &defaults;
+            let mut known = true;
+            for part in &section {
+                match node.get(part.as_str()) {
+                    Some(child) => node = child,
+                    None => {
+                        known = false;
+                        break;
+                    }
+                }
+            }
+            if !known {
+                continue;
+            }
+            let Some(expected) = node.get(key) else {
+                continue;
+            };
+            let doc = if section.is_empty() {
+                format!("{key} = {value}")
+            } else {
+                format!("[{}]\n{key} = {value}", section.join("."))
+            };
+            let Ok(mut actual) = toml::from_str::<toml::Value>(&doc) else {
+                continue;
+            };
+            for part in &section {
+                actual = match actual.get(part.as_str()) {
+                    Some(child) => child.clone(),
+                    None => break,
+                };
+            }
+            let Some(actual) = actual.get(key) else {
+                continue;
+            };
+            checked += 1;
+            let path = if section.is_empty() {
+                key.to_string()
+            } else {
+                format!("{}.{}", section.join("."), key)
+            };
+            if DOCUMENTED_EXAMPLES.contains(&path.as_str()) {
+                continue;
+            }
+            if !values_agree(expected, actual) {
+                mismatches.push(format!(
+                    "{path} = {value} (template) vs {expected} (default)"
+                ));
+            }
+        }
+
+        assert!(
+            checked >= 25,
+            "the template must document at least 25 default values, only {checked} parsed"
+        );
+        assert!(
+            mismatches.is_empty(),
+            "template values disagree with the real defaults (a user who uncomments \
+             them gets different behaviour than the default): {mismatches:#?}"
+        );
     }
 }
