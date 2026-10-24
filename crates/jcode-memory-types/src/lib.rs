@@ -2600,6 +2600,29 @@ pub fn bm25_token_stream(text: &str) -> Vec<String> {
 
 /// Fold one normalized token. Returns `None` for empty-after-fold tokens.
 fn fold_plural_token(tok: &str) -> Option<String> {
+    /// Plurals whose singular is NOT the plural minus one or two characters.
+    /// A closed, small class: without the map `analyses` folds to `analys` (a
+    /// non-word) and the document never matches a query for `analysis`.
+    const IRREGULAR: &[(&str, &str)] = &[
+        ("analyses", "analysis"),
+        ("bases", "basis"),
+        ("crises", "crisis"),
+        ("diagnoses", "diagnosis"),
+        ("emphases", "emphasis"),
+        ("hypotheses", "hypothesis"),
+        ("neuroses", "neurosis"),
+        ("oases", "oasis"),
+        ("parentheses", "parenthesis"),
+        ("prognoses", "prognosis"),
+        ("psychoses", "psychosis"),
+        ("syntheses", "synthesis"),
+        ("theses", "thesis"),
+        ("appendices", "appendix"),
+        ("indices", "index"),
+        ("matrices", "matrix"),
+        ("vertices", "vertex"),
+    ];
+
     let mut s = tok.to_string();
     // Possessive strip (inert on ASCII fixtures, real on live input).
     if let Some(stripped) = s.strip_suffix("'s") {
@@ -2608,16 +2631,46 @@ fn fold_plural_token(tok: &str) -> Option<String> {
     if s.len() < 5 {
         return if s.is_empty() { None } else { Some(s) };
     }
+    if let Some((_, singular)) = IRREGULAR.iter().find(|(plural, _)| *plural == s) {
+        return Some((*singular).to_string());
+    }
+    // `-uses` is a THREE-way ambiguity, and the only signal is the letter before
+    // the `us`: a consonant means the singular ends in `-us` and took an `es`
+    // (buses->bus, statuses->status, viruses->virus, campuses->campus), while a
+    // vowel means the singular is a plain `-ouse`/`-ause` that only took an `s`
+    // (houses->house, causes->cause) and stripping two would invent `hous`/`caus`.
+    let strip_uses_es = {
+        let stem = s.len().checked_sub(2).map_or("", |n| &s[..n]);
+        s.ends_with("uses")
+            && stem.len() >= 3
+            && stem.ends_with("us")
+            && !matches!(
+                stem.as_bytes()[stem.len() - 3].to_ascii_lowercase(),
+                b'a' | b'e' | b'i' | b'o' | b'u'
+            )
+    };
     // ies -> y (stem guard: batteries->battery, ties untouched by len guard).
     if s.ends_with("ies") && s.len() - 3 >= 4 {
         s.truncate(s.len() - 3);
         s.push('y');
+    } else if s.ends_with("sses") {
+        // Sibilant plurals whose stem already ends in `ss`: classes->class,
+        // processes->process, accesses->access, addresses->address. Before this
+        // branch they took the trailing-`s` path and folded to NON-WORDS
+        // (classe, processe, accesse, addresse), so a singular query could never
+        // reach its plural document and vice versa (audit S-3).
+        s.truncate(s.len() - 2);
+    } else if strip_uses_es {
+        // statuses->status, viruses->virus, campuses->campus, buses->bus.
+        s.truncate(s.len() - 2);
     } else if s.ends_with("ches") || s.ends_with("shes") || s.ends_with("xes") || s.ends_with("zes")
     {
         // Unambiguous -es plurals: watches->watch, boxes->box.
-        // NOTE: -ses/-ces/-ges take the strip-1 path below (licenses->license,
-        // cases->case); strip-2 there would give licens/cas (buses->buse is
-        // the accepted miss - unattested in fixtures).
+        // NOTE: -ses/-ces/-ges take the strip-1 path below when their stem does
+        // not end in a sibilant (licenses->license, cases->case, pages->page);
+        // strip-2 there would give licens/cas/pag. `gases` -> `gase` stays an
+        // accepted miss: `gas`+`es` and `case`+`s` have identical shape, so only
+        // a dictionary could tell them apart and this leg deliberately is not one.
         s.truncate(s.len() - 2);
     } else if s.ends_with('s')
         && !s.ends_with("ss")
@@ -2909,6 +2962,64 @@ pub mod ranking {
             }
         }
 
+        /// Audit S-3: the plural fold used to turn `-sses` plurals into
+        /// non-words (classes -> `classe`, processes -> `processe`), so a
+        /// singular query could never match its plural document. These are the
+        /// classes that were measured broken; each must now fold to a word.
+        #[test]
+        fn bm25_token_stream_folds_sibilant_and_sis_plurals() {
+            for (plural, singular) in [
+                ("classes", "class"),
+                ("processes", "process"),
+                ("accesses", "access"),
+                ("addresses", "address"),
+                ("guesses", "guess"),
+                ("statuses", "status"),
+                ("viruses", "virus"),
+                ("campuses", "campus"),
+                ("buses", "bus"),
+                ("analyses", "analysis"),
+                ("diagnoses", "diagnosis"),
+                ("theses", "thesis"),
+                ("matrices", "matrix"),
+                ("indices", "index"),
+            ] {
+                assert_eq!(
+                    bm25_token_stream(plural),
+                    vec![singular.to_string()],
+                    "fold {plural} -> {singular}"
+                );
+                // Symmetric: the singular is idempotent, which is what makes a
+                // singular query meet a plural document in the shared index.
+                assert_eq!(
+                    bm25_token_stream(singular),
+                    vec![singular.to_string()],
+                    "idempotent {singular}"
+                );
+            }
+        }
+
+        /// The cases the fold must NOT touch: strip-2 on these would invent
+        /// non-words (`cas`, `pag`, `licens`), so the trailing-`s` path wins.
+        #[test]
+        fn bm25_token_stream_keeps_singular_s_forms() {
+            for tok in ["cases", "pages", "messages", "traces", "licenses", "courses"] {
+                let folded = bm25_token_stream(tok).pop().expect("one token");
+                assert_eq!(
+                    folded,
+                    tok.trim_end_matches('s'),
+                    "fold {tok} must strip one trailing s"
+                );
+                assert!(
+                    folded.ends_with('e'),
+                    "{tok} -> {folded} must stay a word ending in e"
+                );
+            }
+            // `gases` -> `gase` is the documented accepted miss (gas+es and
+            // case+s are shape-identical); assert it stays a miss, not a crash.
+            assert_eq!(bm25_token_stream("gases"), vec!["gase".to_string()]);
+        }
+
         #[test]
         fn bm25_token_stream_keeps_guarded_classes() {
             // min-length + -ss/-us/-is guards (fixture-attested no-mangle set).
@@ -2943,7 +3054,9 @@ pub mod ranking {
                 // -ses class (strip-1 path; buses->buse is the accepted miss).
                 ("licenses", "license"),
                 ("cases", "case"),
-                ("buses", "buse"),
+                // buses->bus was the documented accepted miss until the S-3
+                // fix taught the fold to read the letter before `us`.
+                ("buses", "bus"),
                 ("houses", "house"),
                 ("horses", "horse"),
                 ("courses", "course"),
