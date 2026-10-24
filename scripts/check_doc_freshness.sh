@@ -327,4 +327,53 @@ else
     fi
 fi
 
+# --- 9. a duplicated artifact must actually be the same artifact ------------
+# DEV-GUIDE §9 says edit the repo copy of the historian hook, then cp it live.
+# That was followed ONE WAY for nine days: the repo copy carried the A6-3
+# lifecycle work (crash caveat, runaway ceiling, thin-and-small skip) that the
+# LIVE hook never got, while the live copy alone carried the model pin. Both
+# files were plausible on their own, so no position gate could see it: a copy
+# step needs its own gate, because "should be identical" is a claim nobody
+# re-derived (WAVE-LESSONS 82).
+HIST_REPO="$REPO_ROOT/scripts/jcode-historian.sh"
+HIST_LIVE="$HOME/bin/jcode-historian"
+if [ -f "$HIST_REPO" ] && [ -f "$HIST_LIVE" ]; then
+    if diff -q "$HIST_REPO" "$HIST_LIVE" >/dev/null 2>&1; then
+        echo "OK: the historian hook's repo copy and live copy are identical."
+    else
+        echo "STALE: scripts/jcode-historian.sh and ~/bin/jcode-historian DIFFER."
+        echo "      One of them is running behaviour the other does not have. Reconcile, then cp."
+        diff "$HIST_REPO" "$HIST_LIVE" | head -8 | sed 's/^/      /'
+        FAIL=1
+    fi
+else
+    echo "NOTE: historian hook copy missing (repo or ~/bin) — parity gate skipped."
+fi
+
+# --- 10. LIVE-STATE's named pid and version must be the live ones ------------
+# LIVE-STATE is the only file that answers "what is running right now", and it
+# states a pid and a version by hand. On 2026-10-24 it still named pid 2073 /
+# v0.99.282 while the machine ran pid 2623 / v0.99.294: a hand-written runtime
+# fact with no gate behind it. Derive the truth from /proc and compare.
+if [ -f "$STATE_FILE" ]; then
+    LS_PID="$(grep -oP 'pid \*\*\K[0-9]+' "$STATE_FILE" | head -1)"
+    LS_VER="$(grep -oP 'v[0-9]+\.[0-9]+\.[0-9]+-dev' "$STATE_FILE" | head -1)"
+    if [ -n "$LS_PID" ]; then
+        if [ ! -d "/proc/$LS_PID" ]; then
+            echo "STALE: LIVE-STATE.md names pid $LS_PID, which is not running."
+            FAIL=1
+        else
+            LIVE_VER="$(timeout 5 "/proc/$LS_PID/exe" --version 2>/dev/null | head -1 | sed -E 's/^jcode //; s/ \(.*//')"
+            if [ -n "$LS_VER" ] && [ -n "$LIVE_VER" ] && [ "$LS_VER" != "$LIVE_VER" ]; then
+                echo "STALE: LIVE-STATE.md says the daemon runs $LS_VER; pid $LS_PID actually runs $LIVE_VER."
+                FAIL=1
+            else
+                echo "OK: LIVE-STATE.md's pid $LS_PID and version $LS_VER match the running process."
+            fi
+        fi
+    else
+        echo "NOTE: LIVE-STATE.md names no pid — runtime gate skipped."
+    fi
+fi
+
 exit $FAIL
