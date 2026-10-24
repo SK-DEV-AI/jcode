@@ -372,7 +372,43 @@ C1_RECALL="$(printf '%s' "$C1C2_SCORE" | python3 -c "import json,sys; print(json
 C1_JUDGED="$(printf '%s' "$C1C2_SCORE" | python3 -c "import json,sys; print(json.load(sys.stdin)['judged'])")"
 C2_INV_LIST="$(printf '%s' "$C1C2_SCORE" | python3 -c "import json,sys; print(' '.join(json.load(sys.stdin)['violations']))")"
 C2_INV="$(printf '%s' "$C1C2_SCORE" | python3 -c "import json,sys; print(len(json.load(sys.stdin)['violations']))")"
-# Ledger: one line per fixture with the shared recall numbers + metering.
+# Per-query grading (2026-10-24, audit item D). The ledger used to stamp
+# "correct": true on every row because only the run-wide average existed: 363
+# of 363 rows said true in 195 ledger files, which cannot be evidence. The
+# bench now writes results/<config>.queries.jsonl; build qid -> recall@k from
+# it and grade ONE fixture at a time. Missing sidecar (an older bench binary)
+# falls back to the aggregate and says so, rather than pretending.
+build_qmap() {  # sidecar out.json recall-key
+    python3 - "$1" "$2" "$3" <<'PYEOF'
+import json, os, sys
+side, out, key = sys.argv[1], sys.argv[2], sys.argv[3]
+m = {}
+if os.path.exists(side):
+    with open(side, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            m[row["qid"]] = row.get(key)
+json.dump(m, open(out, "w", encoding="utf-8"))
+PYEOF
+}
+q_ok() {  # qmap qid -> 1 when this fixture's gold was fully retrieved
+    python3 - "$1" "$2" <<'PYEOF'
+import json, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+v = m.get(sys.argv[2])
+print("1" if v is not None and v >= 1.0 else "0")
+PYEOF
+}
+C1C2_QMAP="$SCRATCH/c1c2-qmap.json"
+build_qmap "$BENCH_DIR/results/prod_hybrid.queries.jsonl" "$C1C2_QMAP" "recall@5"
+if [ ! -s "$BENCH_DIR/results/prod_hybrid.queries.jsonl" ]; then
+    echo "NOTE: no per-query sidecar from the bench; C1/C2 ledger rows fall back to the aggregate verdict"
+fi
+# Ledger: one line per fixture. `correct` is THIS fixture's own grade; the
+# aggregate floors below still decide PASS/FAIL for the category.
 while IFS= read -r line; do
     [ -z "$line" ] && continue
     IID="$(printf '%s' "$line" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")"
@@ -380,7 +416,8 @@ while IFS= read -r line; do
     TOK="$(tokens_for_text "$Q")"
     DOL="$(dollars_for_tokens "$TOK")"
     TOK_TOTAL=$((TOK_TOTAL + TOK))
-    ledger_answer "$IID" "C1" "" "prod_hybrid:recall@5=$C1_RECALL" "[\"harness-$IID\"]" "1" "0" "$TOK" "$DOL"
+    CORR="$(q_ok "$C1C2_QMAP" "harness-$IID")"
+    ledger_answer "$IID" "C1" "" "prod_hybrid:recall@5=$C1_RECALL" "[\"harness-$IID\"]" "$CORR" "0" "$TOK" "$DOL"
 done < "$FIX/recall.jsonl"
 while IFS= read -r line; do
     [ -z "$line" ] && continue
@@ -390,10 +427,11 @@ while IFS= read -r line; do
     TOK="$(tokens_for_text "$Q")"
     DOL="$(dollars_for_tokens "$TOK")"
     TOK_TOTAL=$((TOK_TOTAL + TOK))
+    CORR="$(q_ok "$C1C2_QMAP" "harness-$IID")"
     case " $C2_INV_LIST " in
-        *" $IID:"*) INV=1;; *) INV=0;;
+        *" $IID:"*) INV=1; CORR=0;; *) INV=0;;
     esac
-    ledger_answer "$IID" "C2" "$SUB" "prod_hybrid:recall@5=$C1_RECALL" "[\"harness-$IID\"]" "1" "$INV" "$TOK" "$DOL"
+    ledger_answer "$IID" "C2" "$SUB" "prod_hybrid:recall@5=$C1_RECALL" "[\"harness-$IID\"]" "$CORR" "$INV" "$TOK" "$DOL"
 done < "$FIX/temporal-ku.jsonl"
 if awk -v a="$C1_RECALL" -v b="$F0_C1" 'BEGIN { exit !(a > b) }' \
    && awk -v a="$C1_RECALL" 'BEGIN { exit !(a >= 0.80) }'; then C1_RES="PASS"; else C1_RES="FAIL"; fi
@@ -566,6 +604,11 @@ C4_R5="$(printf '%s' "$C4_SCORE" | python3 -c "import json,sys; print(json.load(
 C4_R10="$(printf '%s' "$C4_SCORE" | python3 -c "import json,sys; print(json.load(sys.stdin)['recall10'])")"
 C4_MRR="$(printf '%s' "$C4_SCORE" | python3 -c "import json,sys; print(json.load(sys.stdin)['mrr'])")"
 C4_JUDGED="$(printf '%s' "$C4_SCORE" | python3 -c "import json,sys; print(json.load(sys.stdin)['judged'])")"
+# Per-query grading for C4 too (audit item D): a multihop fixture is correct
+# only when its OWN gold set was fully retrieved at 10, not when the category
+# average cleared the floor.
+C4_QMAP="$SCRATCH/c4-qmap.json"
+build_qmap "$C4_BENCH_DIR/results/prod_hybrid.queries.jsonl" "$C4_QMAP" "recall@10"
 while IFS= read -r line; do
     [ -z "$line" ] && continue
     IID="$(printf '%s' "$line" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")"
@@ -574,8 +617,7 @@ while IFS= read -r line; do
     TOK="$(tokens_for_text "$Q")"
     DOL="$(dollars_for_tokens "$TOK")"
     TOK_TOTAL=$((TOK_TOTAL + TOK))
-    if awk -v a="$C4_R5" 'BEGIN { exit !(a >= 0.80) }' \
-       && awk -v a="$C4_R10" 'BEGIN { exit !(a >= 0.90) }'; then OK=1; else OK=0; fi
+    OK="$(q_ok "$C4_QMAP" "mh-$IID")"
     ledger_answer "$IID" "C4" "$KIND" "prod_hybrid:recall@5=$C4_R5,recall@10=$C4_R10" "[\"mh-$IID\"]" "$OK" "0" "$TOK" "$DOL"
 done < "$FIX/multihop.jsonl"
 if awk -v a="$C4_R5" 'BEGIN { exit !(a >= 0.80) }' \

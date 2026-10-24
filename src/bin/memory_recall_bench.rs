@@ -1948,6 +1948,11 @@ fn cmd_metrics(args: &[String]) -> Result<()> {
     let mut mrr = 0.0;
     let mut ndcg = 0.0;
     let mut judged = 0usize;
+    // Per-query scores, emitted next to the aggregate so a downstream consumer
+    // (harness/run.sh ledger) can grade ONE fixture instead of stamping the
+    // run-wide average onto every row. Audit finding: every ledger row carried
+    // `correct: true` because the aggregate was hardcoded into each line.
+    let mut per_query: Vec<serde_json::Value> = Vec::new();
     let mut total_injected = 0usize;
     // Full-set "bloat" accounting over EMPTY-gold queries (the ones that should
     // inject NOTHING, e.g. a UI task that needs no memory). These dominate real
@@ -2358,6 +2363,17 @@ fn cmd_metrics(args: &[String]) -> Result<()> {
         if config == "prefilter96" {
             recall96 += recall_at(&ranked, &rel_set, 96);
         }
+        let q_recall5 = recall_at(&ranked, &rel_set, 5);
+        let q_recall10 = recall_at(&ranked, &rel_set, 10);
+        per_query.push(serde_json::json!({
+            "qid": q.qid,
+            "recall@5": q_recall5,
+            "recall@10": q_recall10,
+            "mrr": reciprocal_rank(&ranked, &rel_set),
+            "gold": rel.len(),
+            "injected": ranked.len(),
+            "top10": ranked.iter().take(10).cloned().collect::<Vec<_>>(),
+        }));
         precision5 += precision_at(&ranked, &rel_set, 5);
         precision10 += precision_at(&ranked, &rel_set, 10);
         mrr += reciprocal_rank(&ranked, &rel_set);
@@ -2391,6 +2407,15 @@ fn cmd_metrics(args: &[String]) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&out_path, serde_json::to_string_pretty(&result)?)?;
+    // Per-query sidecar: `results/<config>.queries.jsonl`. Additive, so every
+    // existing consumer of the aggregate JSON is unaffected.
+    let side_path = bench_root().join(format!("results/{}.queries.jsonl", config));
+    let mut side = String::new();
+    for row in &per_query {
+        side.push_str(&serde_json::to_string(row)?);
+        side.push('\n');
+    }
+    std::fs::write(&side_path, side)?;
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
 }
