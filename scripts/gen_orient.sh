@@ -306,11 +306,23 @@ for c in "${CH_NAMES[@]}"; do
     fi
 done
 if [ "${#LIVE_EXES[@]}" -gt 0 ] && [ "$CH_AGREE" -eq 1 ]; then
+    # The live exe need not be the channel TARGET path: this fork deploys by
+    # copying the versioned artifact to ~/.jcode/builds/custom and the user runs
+    # that copy. A path mismatch alone is not a fault, so compare CONTENT —
+    # same build is same bytes. Size first (cheap) then sha256, so the common
+    # identical case still costs one stat per file when the sizes already differ.
+    same_build() {
+        local a="$1" b="$2"
+        [ "$a" = "$b" ] && return 0
+        [ -f "$a" ] && [ -f "$b" ] || return 1
+        [ "$(stat -c '%s' "$a" 2>/dev/null)" = "$(stat -c '%s' "$b" 2>/dev/null)" ] || return 1
+        [ "$(sha256sum "$a" 2>/dev/null | cut -d' ' -f1)" = "$(sha256sum "$b" 2>/dev/null | cut -d' ' -f1)" ]
+    }
     live_match=0
     for e in "${LIVE_EXES[@]}"; do
-        [ "$e" = "${CH_TARGETS[0]}" ] && live_match=1
+        same_build "$e" "${CH_TARGETS[0]}" && live_match=1
     done
-    [ "$live_match" -eq 1 ] || FAULTS+=("live exe is not the channel target")
+    [ "$live_match" -eq 1 ] || FAULTS+=("live exe is not the channel target (different bytes)")
 fi
 FAULT_LINE="none"
 # a live process whose binary was deleted (rebuild-in-place) is an inconsistency
