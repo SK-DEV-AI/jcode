@@ -7,11 +7,18 @@
 # Usage: ./harness/run.sh [--bin <path-to-jcode>]
 # Console contract (spec 5.3): PIN, F0, C1, C2, C3, C4, LEDGER, TOKENS lines.
 # Exit 0 iff C1-C4 all PASS. 1 = category FAIL. 2 = malformed. 3 = pin mismatch.
+# 4 = INCONCLUSIVE: every category cleared its floor on the point estimate but at
+#     least one cannot support that claim at 95% (Wilson lower bound below the
+#     floor). That is a corpus-size signal, not a regression -- see harness/wilson.py.
+# Each C-line prints `p=.. n=.. [..,..] conf=..` beside its verdict so the claim
+# and the evidence for it never travel apart.
 
 set -euo pipefail
 
 HARNESS_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$(dirname "$0")/.."
+# shellcheck source=harness/verdict.sh
+source "$HARNESS_DIR/verdict.sh"
 REPO_ROOT="$(pwd)"
 
 BIN=""
@@ -378,37 +385,17 @@ C2_INV="$(printf '%s' "$C1C2_SCORE" | python3 -c "import json,sys; print(len(jso
 # bench now writes results/<config>.queries.jsonl; build qid -> recall@k from
 # it and grade ONE fixture at a time. Missing sidecar (an older bench binary)
 # falls back to the aggregate and says so, rather than pretending.
-build_qmap() {  # sidecar out.json recall-key
-    python3 - "$1" "$2" "$3" <<'PYEOF'
-import json, os, sys
-side, out, key = sys.argv[1], sys.argv[2], sys.argv[3]
-m = {}
-if os.path.exists(side):
-    with open(side, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            row = json.loads(line)
-            m[row["qid"]] = row.get(key)
-json.dump(m, open(out, "w", encoding="utf-8"))
-PYEOF
-}
-q_ok() {  # qmap qid -> 1 when this fixture's gold was fully retrieved
-    python3 - "$1" "$2" <<'PYEOF'
-import json, sys
-m = json.load(open(sys.argv[1], encoding="utf-8"))
-v = m.get(sys.argv[2])
-print("1" if v is not None and v >= 1.0 else "0")
-PYEOF
-}
+# The helpers themselves live in harness/verdict.sh (sourced at the top) so
+# harness/verdict-selftest.sh can prove their behaviour without a real run.
 C1C2_QMAP="$SCRATCH/c1c2-qmap.json"
 build_qmap "$BENCH_DIR/results/prod_hybrid.queries.jsonl" "$C1C2_QMAP" "recall@5"
 if [ ! -s "$BENCH_DIR/results/prod_hybrid.queries.jsonl" ]; then
     echo "NOTE: no per-query sidecar from the bench; C1/C2 ledger rows fall back to the aggregate verdict"
 fi
 # Ledger: one line per fixture. `correct` is THIS fixture's own grade; the
-# aggregate floors below still decide PASS/FAIL for the category.
+# aggregate floors below still decide PASS/FAIL for the category, and the Wilson
+# interval decides whether that PASS is supportable at this n.
+C1_OK=0; C1_N=0; C2_OK=0; C2_N=0
 while IFS= read -r line; do
     [ -z "$line" ] && continue
     IID="$(printf '%s' "$line" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")"
@@ -416,7 +403,12 @@ while IFS= read -r line; do
     TOK="$(tokens_for_text "$Q")"
     DOL="$(dollars_for_tokens "$TOK")"
     TOK_TOTAL=$((TOK_TOTAL + TOK))
-    CORR="$(q_ok "$C1C2_QMAP" "harness-$IID")"
+    CORR="$(q_ok "$C1C2_QMAP" "$IID")"
+    G="$(q_state "$C1C2_QMAP" "$IID")"
+    if [ -n "$G" ]; then
+        C1_N=$((C1_N + 1))
+        if [ "$G" = "1" ]; then C1_OK=$((C1_OK + 1)); fi
+    fi
     ledger_answer "$IID" "C1" "" "prod_hybrid:recall@5=$C1_RECALL" "[\"harness-$IID\"]" "$CORR" "0" "$TOK" "$DOL"
 done < "$FIX/recall.jsonl"
 while IFS= read -r line; do
@@ -427,19 +419,32 @@ while IFS= read -r line; do
     TOK="$(tokens_for_text "$Q")"
     DOL="$(dollars_for_tokens "$TOK")"
     TOK_TOTAL=$((TOK_TOTAL + TOK))
-    CORR="$(q_ok "$C1C2_QMAP" "harness-$IID")"
+    CORR="$(q_ok "$C1C2_QMAP" "$IID")"
     case " $C2_INV_LIST " in
         *" $IID:"*) INV=1; CORR=0;; *) INV=0;;
     esac
+    G="$(q_state "$C1C2_QMAP" "$IID")"
+    if [ -n "$G" ] && [ "$INV" -eq 0 ]; then
+        C2_N=$((C2_N + 1))
+        if [ "$G" = "1" ]; then C2_OK=$((C2_OK + 1)); fi
+    fi
     ledger_answer "$IID" "C2" "$SUB" "prod_hybrid:recall@5=$C1_RECALL" "[\"harness-$IID\"]" "$CORR" "$INV" "$TOK" "$DOL"
 done < "$FIX/temporal-ku.jsonl"
 if awk -v a="$C1_RECALL" -v b="$F0_C1" 'BEGIN { exit !(a > b) }' \
    && awk -v a="$C1_RECALL" 'BEGIN { exit !(a >= 0.80) }'; then C1_RES="PASS"; else C1_RES="FAIL"; fi
-echo "C1: $C1_RES recall@5=$C1_RECALL judged=$C1_JUDGED (floor $F0_C1)"
+C1_J="$(wilson_json "$C1_OK" "$C1_N" 0.80)"
+C1_CONF="$([ -n "$C1_J" ] && wilson_field "$C1_J" confidence || echo NO-EVIDENCE)"
+# A PASS the sample cannot support is not a pass: gate_verdict turns it into
+# INCONCLUSIVE, which says "grow the corpus", not "the ranker regressed".
+C1_RES="$(gate_verdict "$C1_RES" "$C1_CONF")"
+echo "C1: $C1_RES recall@5=$C1_RECALL judged=$C1_JUDGED (floor $F0_C1) graded=$C1_OK/$C1_N $([ -n "$C1_J" ] && wilson_line "$C1_J" || echo 'p=n/a conf=NO-EVIDENCE')"
 if awk -v a="$C1_RECALL" -v b="$F0_C2" 'BEGIN { exit !(a > b) }' \
    && awk -v a="$C1_RECALL" 'BEGIN { exit !(a >= 0.80) }' \
    && [ "$C2_INV" -eq 0 ]; then C2_RES="PASS"; else C2_RES="FAIL"; fi
-echo "C2: $C2_RES current=$C1_RECALL invalid-reuse=$C2_INV"
+C2_J="$(wilson_json "$C2_OK" "$C2_N" 0.80)"
+C2_CONF="$([ -n "$C2_J" ] && wilson_field "$C2_J" confidence || echo NO-EVIDENCE)"
+C2_RES="$(gate_verdict "$C2_RES" "$C2_CONF")"
+echo "C2: $C2_RES current=$C1_RECALL invalid-reuse=$C2_INV graded=$C2_OK/$C2_N $([ -n "$C2_J" ] && wilson_line "$C2_J" || echo 'p=n/a conf=NO-EVIDENCE')"
 
 # ---------- C3: compaction survival via unit tests ----------
 # NOTE: the runner cd'd to the scratch project dir; cargo must run from the
@@ -472,8 +477,13 @@ C3_FILTER="harness_compaction"
 C3_EXPECTED_FIXTURE_ROWS="$(grep -c '' "$FIX/compaction.jsonl" || true)"
 C3_RUN_OUT="$SCRATCH/c3-run.txt"
 C3_LIST_OUT="$SCRATCH/c3-list.txt"
-(cd "$REPO_ROOT" && cargo test -p jcode-base --lib "$C3_FILTER" > "$C3_RUN_OUT" 2>&1) || true
-(cd "$REPO_ROOT" && cargo test -p jcode-base --lib "$C3_FILTER" -- --list > "$C3_LIST_OUT" 2>&1) || true
+# --features embeddings is MANDATORY, not an optimisation: jcode-base's lib test
+# build carries a compile_error! when the feature is off (memory_tests.rs:4632,
+# the D2 judge-router fixtures need the real embedding module), so the bare
+# invocation could only ever produce "no 'test result:' line" and this gate has
+# been UNDECIDABLE since that guard landed (2026-10-25).
+(cd "$REPO_ROOT" && cargo test -p jcode-base --lib --features embeddings "$C3_FILTER" > "$C3_RUN_OUT" 2>&1) || true
+(cd "$REPO_ROOT" && cargo test -p jcode-base --lib --features embeddings "$C3_FILTER" -- --list > "$C3_LIST_OUT" 2>&1) || true
 set +e
 C3_VERDICT_LINE="$(python3 "$HARNESS_DIR/c3-gate.py" \
     --run-output "$C3_RUN_OUT" --list-output "$C3_LIST_OUT" --filter "$C3_FILTER")"
@@ -577,12 +587,20 @@ C4_GRAPH="$(python3 -c "
 import os
 d = os.environ['JCODE_HOME'] + '/memory/projects'
 before = set(os.environ['C4_BEFORE'].split())
-files = os.listdir(d)
-new = sorted(f for f in files if f not in before)
+# Graph files ONLY: the projects dir also holds `.last-identity/` (a directory)
+# and `<graph>.lock` files. Sorting the raw listing picks `.last-identity` first
+# (dot sorts before letters) and the bench then fails with
+# \"reading .../.last-identity: Is a directory\" -- which is how C4 spent an
+# unknown number of runs as MALFORMED on a fresh JCODE_HOME.
+graphs = sorted(
+    f for f in os.listdir(d)
+    if f.endswith('.json') and os.path.isfile(os.path.join(d, f))
+)
+new = [f for f in graphs if f not in before]
 if new:
     print(os.path.join(d, new[0]))
 else:
-    newest = max(files, key=lambda f: os.path.getmtime(os.path.join(d, f)))
+    newest = max(graphs, key=lambda f: os.path.getmtime(os.path.join(d, f)))
     print(os.path.join(d, newest))
 ")"
 C4_BENCH_DIR="$SCRATCH/c4bench"
@@ -609,6 +627,7 @@ C4_JUDGED="$(printf '%s' "$C4_SCORE" | python3 -c "import json,sys; print(json.l
 # average cleared the floor.
 C4_QMAP="$SCRATCH/c4-qmap.json"
 build_qmap "$C4_BENCH_DIR/results/prod_hybrid.queries.jsonl" "$C4_QMAP" "recall@10"
+C4_OK=0; C4_N=0
 while IFS= read -r line; do
     [ -z "$line" ] && continue
     IID="$(printf '%s' "$line" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")"
@@ -617,12 +636,20 @@ while IFS= read -r line; do
     TOK="$(tokens_for_text "$Q")"
     DOL="$(dollars_for_tokens "$TOK")"
     TOK_TOTAL=$((TOK_TOTAL + TOK))
-    OK="$(q_ok "$C4_QMAP" "mh-$IID")"
+    OK="$(q_ok "$C4_QMAP" "$IID")"
+    G="$(q_state "$C4_QMAP" "$IID")"
+    if [ -n "$G" ]; then
+        C4_N=$((C4_N + 1))
+        if [ "$G" = "1" ]; then C4_OK=$((C4_OK + 1)); fi
+    fi
     ledger_answer "$IID" "C4" "$KIND" "prod_hybrid:recall@5=$C4_R5,recall@10=$C4_R10" "[\"mh-$IID\"]" "$OK" "0" "$TOK" "$DOL"
 done < "$FIX/multihop.jsonl"
 if awk -v a="$C4_R5" 'BEGIN { exit !(a >= 0.80) }' \
    && awk -v a="$C4_R10" 'BEGIN { exit !(a >= 0.90) }'; then C4_RES="PASS"; else C4_RES="FAIL"; fi
-echo "C4: $C4_RES recall@5=$C4_R5 recall@10=$C4_R10 mrr=$C4_MRR judged=$C4_JUDGED (floors r5 0.80 / r10 0.90)"
+C4_J="$(wilson_json "$C4_OK" "$C4_N" 0.80)"
+C4_CONF="$([ -n "$C4_J" ] && wilson_field "$C4_J" confidence || echo NO-EVIDENCE)"
+C4_RES="$(gate_verdict "$C4_RES" "$C4_CONF")"
+echo "C4: $C4_RES recall@5=$C4_R5 recall@10=$C4_R10 mrr=$C4_MRR judged=$C4_JUDGED (floors r5 0.80 / r10 0.90) graded=$C4_OK/$C4_N $([ -n "$C4_J" ] && wilson_line "$C4_J" || echo 'p=n/a conf=NO-EVIDENCE')"
 
 # ---------- Totals + verdict ----------
 DOL_TOTAL="$(dollars_for_tokens "$TOK_TOTAL")"
@@ -638,9 +665,12 @@ open(ledger, "w", encoding="utf-8").write("\n".join(lines) + "\n")
 PYEOF
 echo "LEDGER: harness/ledger/$TS.jsonl"
 echo "TOKENS: $TOK_TOTAL DOLLARS: $DOL_TOTAL"
+echo "VERDICT: C1=$C1_RES C2=$C2_RES C3=$C3_RES C4=$C4_RES"
 
 if [ "$C1_RES" = "PASS" ] && [ "$C2_RES" = "PASS" ] && [ "$C3_RES" = "PASS" ] && [ "$C4_RES" = "PASS" ]; then
     exit 0
-else
-    exit 1
 fi
+# exit_for: 1 on any FAIL, else 4 -- every category cleared its floor on the point
+# estimate but at least one cannot support that claim at this n. 4 exists so a
+# corpus too small to tell is neither green (a lie) nor red (a regression).
+exit "$(exit_for "$C1_RES" "$C2_RES" "$C3_RES" "$C4_RES")"
