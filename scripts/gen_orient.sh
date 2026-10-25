@@ -158,7 +158,8 @@ fi
 # pid is skipped silently (it is normal). Never `ps` with a pattern: it matches
 # its own command line.
 declare -A EXE_SESSIONS=()   # exe -> live session count
-declare -A EXE_FIRSTPID=()   # exe -> first live pid seen
+declare -A EXE_FIRSTPID=()   # exe -> NEWEST live pid (max: it is the build the user last started)
+ALL_LIVE_PIDS=()            # every live jcode pid, so two live builds can be reported
 declare -A EXE_DELETED=()    # exe -> 1 when the process's exe was replaced on disk
 if [ -d "$JCODE_HOME/active_pids" ]; then
     for f in "$JCODE_HOME"/active_pids/*; do
@@ -179,7 +180,14 @@ if [ -d "$JCODE_HOME/active_pids" ]; then
         esac
         [ "$deleted" -eq 1 ] && EXE_DELETED["$exe"]=1
         EXE_SESSIONS["$exe"]=$(( ${EXE_SESSIONS["$exe"]:-0} + 1 ))
-        [ -n "${EXE_FIRSTPID["$exe"]:-}" ] || EXE_FIRSTPID["$exe"]="$pid"
+        ALL_LIVE_PIDS+=("$pid")
+        # NEWEST, not first (2026-10-25): several sessions can share one exe path
+        # while a restart leaves an older process alive. Reporting the first pid
+        # described a build the user had already replaced, so `fault:` said
+        # "restart loads the deployed build" about a process nobody was using.
+        if [ -z "${EXE_FIRSTPID["$exe"]:-}" ] || [ "$pid" -gt "${EXE_FIRSTPID["$exe"]}" ]; then
+            EXE_FIRSTPID["$exe"]="$pid"
+        fi
     done
 fi
 
@@ -305,6 +313,24 @@ for c in "${CH_NAMES[@]}"; do
         FAULTS+=("$c marker '$m' != target dir '$(basename "$(dirname "$t")")'")
     fi
 done
+# Two builds alive at once: the newest process is the one the user just started,
+# but an older one is still serving sessions. Say so instead of quietly picking
+# one — a reader who sees a single version would not know the machine is mixed.
+if [ "${#ALL_LIVE_PIDS[@]}" -gt 1 ]; then
+    declare -A SEEN_VERSION=()
+    for vp in "${ALL_LIVE_PIDS[@]}"; do
+        v="$(timeout 2 "/proc/$vp/exe" --version 2>/dev/null | head -1 | sed -E 's/^jcode //; s/\(([0-9a-f]{9})[0-9a-f]+\)/(\1)/')"
+        [ -n "$v" ] || continue
+        SEEN_VERSION["$v"]="${SEEN_VERSION["$v"]:-}$vp "
+    done
+    if [ "${#SEEN_VERSION[@]}" -gt 1 ]; then
+        mixed=""
+        for v in "${!SEEN_VERSION[@]}"; do
+            mixed="$mixed$v (pid ${SEEN_VERSION["$v"]% }); "
+        done
+        FAULTS+=("two builds are live at once: ${mixed%; }")
+    fi
+fi
 if [ "${#LIVE_EXES[@]}" -gt 0 ] && [ "$CH_AGREE" -eq 1 ]; then
     # The live exe need not be the channel TARGET path: this fork deploys by
     # copying the versioned artifact to ~/.jcode/builds/custom and the user runs
