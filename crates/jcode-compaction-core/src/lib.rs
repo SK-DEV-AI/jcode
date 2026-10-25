@@ -3531,3 +3531,138 @@ mod image_rejection_tests {
 /// See the module docs in `span_boundary_tests.rs` for the full argument.
 #[cfg(test)]
 mod span_boundary_tests;
+
+// ── deterministic constraint carry-forward (T14 P1, 2026-10-25) ─────────────
+//
+// The prompt asks the model to merge the previous summary and never to soften a
+// constraint, and that instruction is the only thing enforcing it: the merge is
+// a MODEL step, so a dropped or rewritten constraint is invisible — the new
+// summary looks complete, the gate passes it (it is long, evidential, unlooped),
+// and the session silently loses a standing rule. Constraint decay is the exact
+// failure this project keeps paying for, so the highest-stakes section gets a
+// DETERMINISTIC backstop instead of a request.
+//
+// `reinstate_missing_constraints` compares the previous summary's constraint
+// bullets with the new one and re-appends any that went missing, verbatim. It
+// never removes anything and never rewrites the model's text: it can only add
+// back a rule that was already recorded, which is the one direction that cannot
+// invent policy.
+
+/// Heading text (without bullets/markup) that names the constraint section.
+const CONSTRAINTS_HEADING: &str = "user constraints";
+
+/// Split a summary into (leading heading line, constraint bullets) for the
+/// "User constraints (verbatim)" block. Returns the bullets normalized to their
+/// text without the `- ` marker, trimmed.
+fn constraint_bullets(summary: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_section = false;
+    for line in summary.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_lowercase();
+        if lower.contains(CONSTRAINTS_HEADING) && (lower.starts_with("- **") || lower.contains("**")) {
+            in_section = true;
+            // A constraint written on the heading line itself
+            // (`- **User constraints (verbatim):** do not X`) counts too.
+            if let Some(rest) = trimmed.split(":**").nth(1) {
+                let rest = rest.trim();
+                if !rest.is_empty() && !rest.eq_ignore_ascii_case("none") {
+                    out.push(rest.to_string());
+                }
+            }
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        // The next bolded bullet heading ends this section.
+        if trimmed.starts_with("- **") || trimmed.starts_with("* **") {
+            in_section = false;
+            continue;
+        }
+        if trimmed.starts_with("## ") {
+            in_section = false;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+            let rest = rest.trim();
+            if !rest.is_empty() && !rest.eq_ignore_ascii_case("none") {
+                out.push(rest.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Case- and whitespace-insensitive presence test, so a reflowed bullet still
+/// counts as present. Deliberately NOT fuzzy: a softened rule is a different
+/// string and must be treated as missing.
+fn constraint_present(haystack_lower: &str, needle: &str) -> bool {
+    let needle = needle.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack_lower.contains(&needle)
+}
+
+/// Re-append any previous constraint the new summary dropped.
+///
+/// Returns the (possibly rewritten) summary and the constraints that had to be
+/// re-instated, so the caller can log and count them. When nothing is missing
+/// the input string is returned unchanged and the vec is empty.
+pub fn reinstate_missing_constraints(
+    previous_summary: Option<&str>,
+    new_summary: &str,
+) -> (String, Vec<String>) {
+    let Some(previous) = previous_summary else {
+        return (new_summary.to_string(), Vec::new());
+    };
+    let old_bullets = constraint_bullets(previous);
+    if old_bullets.is_empty() {
+        return (new_summary.to_string(), Vec::new());
+    }
+    let new_lower = new_summary.to_lowercase();
+    let missing: Vec<String> = old_bullets
+        .iter()
+        .filter(|bullet| !constraint_present(&new_lower, bullet))
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        return (new_summary.to_string(), Vec::new());
+    }
+
+    // Insert right after the new summary's constraint heading when it has one;
+    // otherwise add a block at the very top, because a constraint section that
+    // vanished entirely must be recreated rather than appended to the tail.
+    let mut out = String::with_capacity(new_summary.len() + 256);
+    let mut inserted = false;
+    for line in new_summary.lines() {
+        out.push_str(line);
+        out.push('\n');
+        if !inserted {
+            let lower = line.trim().to_lowercase();
+            if lower.contains(CONSTRAINTS_HEADING) && lower.contains("**") {
+                for bullet in &missing {
+                    out.push_str("- ");
+                    out.push_str(bullet);
+                    out.push('\n');
+                }
+                inserted = true;
+            }
+        }
+    }
+    if !inserted {
+        let mut block = String::from("- **User constraints (verbatim):**\n");
+        for bullet in &missing {
+            block.push_str("- ");
+            block.push_str(bullet);
+            block.push('\n');
+        }
+        out = format!("{block}{out}");
+    }
+    (out, missing)
+}
+
+#[cfg(test)]
+#[path = "constraint_carry_tests.rs"]
+mod constraint_carry_tests;

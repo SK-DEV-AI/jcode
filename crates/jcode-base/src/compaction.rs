@@ -254,6 +254,10 @@ pub struct CompactionManager {
     /// The retry is deferred, not cancelled: as soon as the context grows
     /// past the mark (i.e. new messages arrived), compaction may start again.
     summary_refusal_marker: Option<u64>,
+    /// Standing constraints a new summary dropped and the deterministic
+    /// carry-forward had to re-instate (T14 P1, 2026-10-25). Countable, so
+    /// "constraints decayed" is a measurement rather than a fear.
+    constraints_reinstated: usize,
 
     // ── Mode & strategy ────────────────────────────────────────────────────
     /// Active compaction mode (set from config at construction)
@@ -308,6 +312,7 @@ impl CompactionManager {
             applied_trigger: None,
             summary_refusals: 0,
             summary_refusal_marker: None,
+            constraints_reinstated: 0,
             mode,
             compaction_config: cfg,
             token_history: VecDeque::with_capacity(TOKEN_HISTORY_WINDOW + 1),
@@ -1034,6 +1039,12 @@ impl CompactionManager {
         self.summary_refusals
     }
 
+    /// How many standing constraints a new summary dropped and the
+    /// carry-forward had to re-instate (T14 P1).
+    pub fn constraint_reinstatement_count(&self) -> usize {
+        self.constraints_reinstated
+    }
+
     /// Check if we should start compaction
     pub fn should_compact_with(&self, all_messages: &[Message]) -> bool {
         use crate::config::CompactionMode;
@@ -1719,8 +1730,31 @@ impl CompactionManager {
                     ));
                 }
 
+                // T14 P1 backstop (2026-10-25): the prompt TELLS the model to
+                // merge the previous summary and never soften a constraint, but
+                // that instruction is the only thing enforcing it — a dropped
+                // rule is invisible to the gate (the summary is still long,
+                // evidential and unlooped). Re-instate any constraint bullet the
+                // new summary lost, verbatim, before storing. This can only ADD
+                // back a rule that was already recorded, so it cannot invent
+                // policy.
+                let previous_text = self.active_summary.as_ref().map(|s| s.text.clone());
+                let (merged_text, reinstated) = jcode_compaction_core::reinstate_missing_constraints(
+                    previous_text.as_deref(),
+                    &result.summary_text,
+                );
+                if !reinstated.is_empty() {
+                    self.constraints_reinstated = self
+                        .constraints_reinstated
+                        .saturating_add(reinstated.len());
+                    crate::logging::warn(&format!(
+                        "[compaction] The new summary dropped {} standing constraint(s); re-instated them verbatim: {}",
+                        reinstated.len(),
+                        crate::logging::truncate_for_log(&reinstated.join(" | "), 400),
+                    ));
+                }
                 let summary = Summary {
-                    text: result.summary_text,
+                    text: merged_text,
                     openai_encrypted_content: result.openai_encrypted_content,
                     covers_up_to_turn: result.covers_up_to_turn,
                     original_turn_count: self.pending_cutoff,

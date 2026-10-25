@@ -2522,3 +2522,90 @@ fn a_long_summary_with_sections_is_accepted() {
         "a structured summary over the same span must be accepted"
     );
 }
+
+/// T14 P1 (2026-10-25): a constraint the new summary drops is re-instated
+/// before the summary is stored, and the event is countable.
+///
+/// Round 1 stores a summary that carries a standing rule. Round 2 returns a
+/// summary that looks complete — long, evidential, structured — but silently
+/// omits the rule. Without the deterministic carry-forward the rule is gone and
+/// nothing anywhere says so; the gate cannot catch it, because by its own
+/// criteria the summary is fine.
+#[test]
+fn a_dropped_constraint_is_reinstated_before_the_summary_is_stored() {
+    let _lock = crate::storage::lock_test_env();
+    let messages = gate_span(10);
+    let span = &messages[..6];
+    // Evidence-carrying body shared by both rounds. ONE span message, not all
+    // of them: `gate_span` messages differ only by their index, so a body built
+    // from several of them trips the loop detector (duplicate-bigram ratio) and
+    // the gate refuses for an unrelated reason. One message carries plenty of
+    // the span's concrete tokens and does not repeat itself.
+    let body: String = span[0]
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text, .. } => Some(text.to_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let round_one = format!(
+        "## Summary\n\n- **User constraints (verbatim):**\n- never commit secrets to git\n- **Task:** first pass\n- **Current state:** ok\n\n{body}\n"
+    );
+    let anchors = crate::evidence_fluent::EvidenceAnchors::from_text(&body);
+    let check = crate::evidence_fluent::accept_compaction_summary(
+        &round_one,
+        &anchors,
+        body.chars().count(),
+    );
+    assert!(
+        check.is_accepted(),
+        "round one must pass the gate itself: {:?} (chars={}, floor={})",
+        check.verdict,
+        round_one.chars().count(),
+        check.floor
+    );
+    let mut manager = CompactionManager::new().with_budget(1_000_000);
+    manager.inject_completed_result_for_test(6, "reactive", &round_one, "custom", span);
+    manager.check_and_apply_compaction_with(&messages);
+    assert_eq!(
+        manager.constraint_reinstatement_count(),
+        0,
+        "round one has no previous summary, so nothing can be re-instated"
+    );
+    assert!(
+        manager.persisted_state().is_some(),
+        "round one must store, or this test proves nothing (refusals={}, has_summary={})",
+        manager.summary_refusal_count(),
+        manager.stats().has_summary
+    );
+
+    // Round two compacts the two messages that are still ACTIVE (the apply site
+    // discards a result whose cutoff would leave less than MIN_TURNS_TO_KEEP of
+    // healthy tail, which is why the cutoff here is 2 and not 6 again).
+    let round_two = format!(
+        "## Summary\n\n- **User constraints (verbatim):**\n- **Task:** second pass\n- **Current state:** ok\n\n{body}\n"
+    );
+    let active_span = &messages[messages.len() - 3..messages.len() - 1];
+    manager.inject_completed_result_for_test(2, "reactive", &round_two, "custom", active_span);
+    manager.check_and_apply_compaction_with(&messages);
+
+    assert_eq!(
+        manager.constraint_reinstatement_count(),
+        1,
+        "the dropped rule must be counted (refusals={}, has_summary={})",
+        manager.summary_refusal_count(),
+        manager.stats().has_summary
+    );
+    let stored = manager
+        .persisted_state()
+        .expect("round two stores a summary")
+        .summary_text
+        .clone();
+    assert!(
+        stored.contains("never commit secrets to git"),
+        "the rule must survive a summary that omitted it: {stored}"
+    );
+}
