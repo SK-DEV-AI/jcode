@@ -23,20 +23,47 @@ fn mock_summary(prompt: &str, marker: &str) -> String {
     let span = prompt.split("\n\n---\n\n").next().unwrap_or(prompt);
     // 5% of the span, so the mock sits inside the measured 1.74%..18.26% band.
     let target = (span.len() / 20).clamp(64, 400_000);
+    // A COMPLIANT summarizer answers in the shape the prompt asks for (F9,
+    // 2026-10-25): named sections, bullets. The old mock emitted bare `- line`
+    // rows, which is not what a real summarizer returns and which the section
+    // axis now refuses on a long span. Every line is still taken from the
+    // span's own content, so the mock stays realistic in the three ways that
+    // matter: long enough, not a loop, and carrying the span's anchors.
+    const SECTIONS: [&str; 6] = [
+        "Task",
+        "Current state",
+        "Decisions",
+        "Discoveries",
+        "Failed attempts",
+        "Next step",
+    ];
+    let lines: Vec<String> = span
+        .lines()
+        .map(|line| line.trim().chars().take(160).collect::<String>())
+        .filter(|line| !line.is_empty())
+        .collect();
     let mut out = String::from(marker);
-    out.push_str("\n\n");
-    for line in span.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let clipped: String = line.chars().take(160).collect();
-        out.push_str("- ");
-        out.push_str(&clipped);
+    out.push_str("\n\n## Summary\n\n");
+    for (idx, section) in SECTIONS.iter().enumerate() {
+        let body = lines
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| "not stated in the span".to_string());
+        out.push_str("- **");
+        out.push_str(section);
+        out.push_str(":** ");
+        out.push_str(&body);
         out.push('\n');
+    }
+    // Grow toward the band the real summarizer sits in WITHOUT losing the
+    // shape: extra span lines become further bullets, never bare prose.
+    for line in lines.iter().skip(SECTIONS.len()) {
         if out.len() >= target {
             break;
         }
+        out.push_str("- ");
+        out.push_str(line);
+        out.push('\n');
     }
     out
 }
@@ -2401,4 +2428,97 @@ fn split_lines_max(content: &str, cap: usize) -> Vec<String> {
         chunks.push(current);
     }
     chunks
+}
+
+/// Audit F2 (2026-10-25): the refusal marker must record the REAL context
+/// size, not zero.
+///
+/// It used to be `effective_token_count_with(&[])` — an empty message slice —
+/// which is `max(0, observed_input_tokens)`. With no provider usage observed
+/// yet (the normal case outside a provider round-trip) that is 0, so the
+/// deferral gate `count <= marker` was false on the very next turn and the
+/// reactive path re-asked and re-refused on every turn, burning one model call
+/// each time. That is exactly the behaviour the marker exists to prevent.
+#[test]
+fn a_refusal_marker_records_the_real_context_size_not_zero() {
+    let _lock = crate::storage::lock_test_env();
+    let messages = gate_span(10);
+    let mut manager = CompactionManager::new().with_budget(1_000_000);
+    let pre_tokens = manager.effective_token_count_with(&messages) as u64;
+    assert!(
+        pre_tokens > 0,
+        "the fixture must produce a real token estimate, or this test proves nothing"
+    );
+
+    manager.inject_completed_result_for_test(6, "reactive", "ok", "custom", &messages[..6]);
+    manager.check_and_apply_compaction_with(&messages);
+
+    assert_eq!(manager.summary_refusal_count(), 1, "the gate must have fired");
+    let marker = manager
+        .summary_refusal_marker
+        .expect("a refusal records a marker");
+    assert_eq!(
+        marker, pre_tokens,
+        "the marker must be the context size the manager measured, not 0 from an empty slice"
+    );
+}
+
+/// Audit F9 (2026-10-25): a long summary with no section axis is refused.
+///
+/// Every other verdict passes by construction: the text is long enough for the
+/// span, it is not an echo, it does not loop (every word is unique), and it
+/// names the span's concrete tokens. What it lacks is the STRUCTURE the
+/// compaction prompt asks for — the resuming model reads the summary without
+/// the transcript, so a wall of prose with no sections and no bullets is the
+/// axis silently missing.
+#[test]
+fn a_long_sectionless_summary_is_refused() {
+    // Unique words per index, so the loop detector cannot be the reason.
+    let prose = (0..180)
+        .map(|i| format!("w{i}x"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let span = format!("{prose} {}", (0..180).map(|i| format!("h{i}y")).collect::<Vec<_>>().join(" "));
+    let anchors = crate::evidence_fluent::EvidenceAnchors::from_text(&span);
+    let check = crate::evidence_fluent::accept_compaction_summary(
+        &prose,
+        &anchors,
+        span.chars().count(),
+    );
+    assert!(
+        matches!(
+            check.verdict,
+            crate::evidence_fluent::CompactionSummaryVerdict::Sectionless { .. }
+        ),
+        "expected a sectionless refusal, got {:?}",
+        check.verdict
+    );
+}
+
+/// ... and the same content WITH the requested structure is accepted, so the
+/// axis refuses shape, not length or vocabulary.
+#[test]
+fn a_long_summary_with_sections_is_accepted() {
+    let prose = (0..180)
+        .map(|i| format!("w{i}x"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let span = format!("{prose} {}", (0..180).map(|i| format!("h{i}y")).collect::<Vec<_>>().join(" "));
+    let anchors = crate::evidence_fluent::EvidenceAnchors::from_text(&span);
+    let half = 90;
+    let structured = format!(
+        "## Summary\n\n- **Task:** {}\n- **Current state:** {}\n- **Decisions:** w1x w2x w3x\n- **Discoveries:** w4x w5x w6x\n- **Failed attempts:** w7x w8x w9x\n- **Next step:** w10x w11x w12x\n",
+        (0..half).map(|i| format!("w{i}x")).collect::<Vec<_>>().join(" "),
+        (half..180).map(|i| format!("w{i}x")).collect::<Vec<_>>().join(" "),
+    );
+    let check = crate::evidence_fluent::accept_compaction_summary(
+        &structured,
+        &anchors,
+        span.chars().count(),
+    );
+    assert_eq!(
+        check.verdict,
+        crate::evidence_fluent::CompactionSummaryVerdict::Accept,
+        "a structured summary over the same span must be accepted"
+    );
 }

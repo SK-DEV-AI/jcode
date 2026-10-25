@@ -500,6 +500,18 @@ pub enum CompactionSummaryVerdict {
     /// Carries none of the evidence's anchors — a summary that dropped every
     /// specific.
     NotEvidential,
+    /// Long enough, evidence-bearing, not echoed and not looped — and yet
+    /// carries no recognisable section and no list structure (audit F9).
+    ///
+    /// The compaction prompt asks for named sections (task, current state,
+    /// decisions, discoveries, failed attempts, next step) written as bullets,
+    /// because the resuming model reads the summary without the transcript.
+    /// A wall of prose with no sections and fewer than three bullets drops the
+    /// axis the prompt exists to create, and it does so while passing every
+    /// other check: it is not short, not an echo, not a loop, and it can name
+    /// plenty of concrete tokens. Only spans long enough for structure to be
+    /// meaningful are judged this way.
+    Sectionless { bullets: usize },
 }
 
 /// The result of running the gate.
@@ -524,6 +536,50 @@ impl CompactionSummaryCheck {
 /// The length floor a summary of a `span_chars`-character span must reach.
 pub fn summary_length_floor(span_chars: usize) -> usize {
     MIN_COMPACTION_SUMMARY_CHARS.max(span_chars / COMPACTION_SUMMARY_SPAN_DIVISOR)
+}
+
+/// Spans shorter than this are not judged on section structure (F9): a
+/// three-line span can be summarized honestly in one line, and demanding
+/// headings there would refuse good summaries.
+const SECTION_AXIS_MIN_SPAN_CHARS: usize = 1500;
+/// ... and a summary needs at least this many bullets before structure counts.
+const SECTION_AXIS_MIN_BULLETS: usize = 3;
+
+/// Canonical section words the compaction prompt asks for, lowercased
+/// substrings. Deliberately forgiving: the model paraphrases headings
+/// ("Task", "What I was doing"), so this counts CONCEPTS, not exact titles.
+const SUMMARY_SECTION_WORDS: [&str; 6] = [
+    "task",
+    "state",
+    "decision",
+    "discover",
+    "failed",
+    "next",
+];
+
+/// How many canonical section concepts the summary names (0..=6).
+fn summary_section_count(summary: &str) -> usize {
+    let lower = summary.to_lowercase();
+    SUMMARY_SECTION_WORDS
+        .iter()
+        .filter(|word| lower.contains(**word))
+        .count()
+}
+
+/// Markdown list rows: `-`, `*`, `+`, or an ordered `1.` marker at line start.
+fn summary_bullet_count(summary: &str) -> usize {
+    summary
+        .lines()
+        .filter(|line| {
+            let t = line.trim_start();
+            t.starts_with("- ")
+                || t.starts_with("* ")
+                || t.starts_with("+ ")
+                || t.split_once('.').is_some_and(|(n, rest)| {
+                    !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) && rest.starts_with(' ')
+                })
+        })
+        .count()
 }
 
 /// Run the gate over a summarizer's output.
@@ -557,6 +613,16 @@ pub fn accept_compaction_summary(
         CompactionSummaryVerdict::Abstained
     } else if !summary_is_evidential(trimmed, evidence) {
         CompactionSummaryVerdict::NotEvidential
+    } else if span_chars >= SECTION_AXIS_MIN_SPAN_CHARS {
+        // F9: the axis check runs LAST on purpose — every verdict above is a
+        // harder defect, and one of them should be the reason a summary is
+        // refused when several apply.
+        let bullets = summary_bullet_count(trimmed);
+        if summary_section_count(trimmed) == 0 && bullets < SECTION_AXIS_MIN_BULLETS {
+            CompactionSummaryVerdict::Sectionless { bullets }
+        } else {
+            CompactionSummaryVerdict::Accept
+        }
     } else {
         CompactionSummaryVerdict::Accept
     };
@@ -584,6 +650,10 @@ impl std::fmt::Display for CompactionSummaryVerdict {
             CompactionSummaryVerdict::Abstained => {
                 write!(f, "refused: the summarizer declined to summarize")
             }
+            CompactionSummaryVerdict::Sectionless { bullets } => write!(
+                f,
+                "refused: {bullets} bullet(s) and no recognisable section for a span this long"
+            ),
             CompactionSummaryVerdict::NotEvidential => {
                 write!(f, "refused: carries none of the evidence's anchors")
             }

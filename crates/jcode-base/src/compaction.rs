@@ -979,13 +979,23 @@ impl CompactionManager {
         check: &crate::evidence_fluent::CompactionSummaryCheck,
         result: &CompactionResult,
         trigger: &str,
+        context_tokens: u64,
     ) {
         self.summary_refusals = self.summary_refusals.saturating_add(1);
         // Mark the current context size so the next compaction is deferred
         // until the context has actually grown. Without this, the reactive
         // path would re-ask for the same summary on every following turn,
         // because the context did not shrink.
-        self.summary_refusal_marker = Some(self.effective_token_count_with(&[]) as u64);
+        //
+        // 2026-10-25 (audit F2): this used `effective_token_count_with(&[])` —
+        // an EMPTY message list — which returns `max(0, observed_input_tokens)`.
+        // Whenever no provider usage had been observed yet (the normal case
+        // outside a provider round-trip) the marker was 0, so the deferral gate
+        // `count <= marker` was false on the very next turn and the reactive
+        // path re-asked and re-refused, burning one model call per turn — the
+        // exact behaviour the marker exists to prevent. The caller now passes
+        // the context size it actually measured (`pre_tokens`).
+        self.summary_refusal_marker = Some(context_tokens);
 
         let kept = self.pending_cutoff;
         crate::logging::warn(&format!(
@@ -1694,7 +1704,7 @@ impl CompactionManager {
                     result.span_chars,
                 );
                 if !check.is_accepted() {
-                    self.refuse_compaction_summary(&check, &result, &trigger);
+                    self.refuse_compaction_summary(&check, &result, &trigger, pre_tokens);
                     self.pending_cutoff = 0;
                     self.pending_trigger = None;
                     return;
