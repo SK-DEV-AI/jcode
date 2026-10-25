@@ -2178,6 +2178,51 @@ pub fn format_relevant_display_prompt(entries: &[MemoryEntry], limit: usize) -> 
     format_entries_for_prompt_with_header(entries, limit, true, true, None)
 }
 
+/// Contested rows are CONTEXT, not contraband.
+///
+/// Until 2026-10-25 the recall surfaces dropped every row touching an
+/// unresolved `Contradicts` edge (`recall_visible && !barred.contains(id)`), so
+/// a false contradiction cost TWO real memories: `00ffc4429` and the two store
+/// sweeps killed the false pairs they could, but the paraphrase class kept
+/// forming (12 pairs in 21 h, measured) and each one silently removed two facts
+/// from recall. Detection at this layer cannot be made precise enough — a
+/// paraphrase whose two sides each name a different incidental number is
+/// exactly the shape a real replacement has — so the response changes from
+/// "hide both" to "keep both, say so, and rank them after clean rows".
+///
+/// The flag rides on the row the model reads (`CONTESTED — contradicts another
+/// recalled row, verify before relying on it`), which is the same discipline as
+/// the compact-loss and stale-citation markers: the caveat travels with the
+/// claim instead of being enforced silently by omission.
+pub fn format_relevant_prompt_verified_contested(
+    entries: &[MemoryEntry],
+    limit: usize,
+    repo_root: Option<&std::path::Path>,
+    contested: &std::collections::HashSet<String>,
+) -> Option<String> {
+    format_entries_for_prompt_with_header_and_contested(
+        entries,
+        limit,
+        false,
+        false,
+        repo_root,
+        contested,
+    )
+    .map(|formatted| format!("# Memory\n\n{formatted}"))
+}
+
+/// Display twin of [`format_relevant_prompt_verified_contested`] (the UI variant
+/// keeps the header and the updated-at comments).
+pub fn format_relevant_display_prompt_contested(
+    entries: &[MemoryEntry],
+    limit: usize,
+    contested: &std::collections::HashSet<String>,
+) -> Option<String> {
+    format_entries_for_prompt_with_header_and_contested(
+        entries, limit, true, true, None, contested,
+    )
+}
+
 /// Per-entry char-cap shared by the profile and episodic renderers
 /// (P1 + G-rend1): one oversized row must not land verbatim in either
 /// block. Deterministic position cut, so reruns are byte-identical.

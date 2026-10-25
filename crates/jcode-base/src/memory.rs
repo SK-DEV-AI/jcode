@@ -35,7 +35,9 @@ pub use crate::memory_types::{
     MemoryStore, MemoryUserOriginProof, OriginChannel, Provenance, Reinforcement, SourceCitation,
     TrustLevel, authority_of, authority_tier, authority_visible, citation_stale_mark,
     default_recall_scope, format_profile_prompt, format_relevant_display_prompt,
-    format_relevant_prompt, format_relevant_prompt_verified, global_crosses_to_project,
+    format_relevant_display_prompt_contested, format_relevant_prompt,
+    format_relevant_prompt_verified, format_relevant_prompt_verified_contested,
+    global_crosses_to_project,
     is_contradicted, is_elevated,
 };
 use crate::memory_types::{
@@ -3105,39 +3107,30 @@ impl MemoryManager {
         self.collect_memories_with_embeddings_scoped(crate::memory_types::default_recall_scope())
     }
 
-    /// D8 E2 helper: the ids in `graph` touching an unresolved contradiction
-    /// (see `is_contradicted` in memory-types). Recall sites holding a graph
-    /// filter with `recall_visible(e) && !barred.contains(&e.id)` — the ENFORCED
-    /// contradiction gate, so no shipped path serves a contradicted row.
-    /// Pure scoring cores (`hybrid_prefilter_rank`, `score_and_filter`,
-    /// `get_relevant_keywords_scoped`) keep their signatures (bench bins pass
-    /// raw rows); every in-crate caller feeds them through this filter first.
-    /// `list_all` never calls this (auditability).
+    /// Ids in `graph` that touch an unresolved contradiction (see
+    /// `is_contradicted` in memory-types). These rows are CONTESTED: they are
+    /// recalled, labelled `CONTESTED` at render time, and sorted after clean
+    /// rows. They are NOT withheld.
     ///
-    /// NOTE (audit 2026-10-18, lane A1): an earlier revision of this comment
-    /// called this spelling "the graph-free equivalent of `recall_visible(e) &&
-    /// authority_visible(e, graph)`". That was FALSE as a statement about
-    /// `authority_visible` — no production site calls that function. This
-    /// barred-set shape is the enforced contradiction gate, and it is NOT
-    /// interchangeable with `authority_visible`, whose tier half is unwired.
+    /// HISTORY, so nobody re-derives the old design by accident: until
+    /// 2026-10-25 every recall site filtered `recall_visible(e) &&
+    /// !barred.contains(&e.id)`, i.e. either endpoint of an unresolved pair was
+    /// L0 and both rows vanished from recall (still listed). That is the D8
+    /// contract, and it was defensible while the detector was assumed precise.
+    /// It is not precise: the value gate (`00ffc4429`) can only require that
+    /// both sides carry a differing number, which is exactly the shape of a
+    /// historian paraphrase that names two incidental numbers (`300/day` in a
+    /// parenthetical vs `403 PLAN_UPGRADE_REQUIRED`). Measured 2026-10-25: 12
+    /// fresh false pairs in 21 h of normal writes, each hiding two real facts,
+    /// and no lexical rule separates them from a genuine replacement
+    /// (entity/attribute/value normalization is a model job, P-2c).
     ///
-    /// Two barred-set shapes exist. Their behavioural DIFFERENCE is currently
-    /// UNPROVEN — do not merge them without a test that can distinguish them:
-    ///   - this `contradicted_ids_scoped(scope)` alone — 6 sites. For
-    ///     `MemoryScope::Project` it reads the PROJECT graph only, because
-    ///     `includes_global(Project) == false`.
-    ///   - extended with `tier_crossing_global_barred()` — 3 sites (:3019,
-    ///     :3711, :3961).
-    ///
-    /// Audit 2026-10-18 (lane A1, coordinator-verified, then CORRECTED by the
-    /// lane): the extension looks load-bearing — it would bar global-graph
-    /// contradictions that `contradicted_ids_scoped(Project)` cannot see — but
-    /// `tier_crossing_global_rows()` ALREADY filters contradicted global rows
-    /// itself (`barred = contradicted_ids(&global)`) before any site sees them,
-    /// so no contradicted row reaches the extension. :3019 and :3961 do not even
-    /// call `tier_crossing_global_rows()`. No case was found where removing the
-    /// extension leaks a contradicted row. Treat the shapes as UNVERIFIED, not
-    /// as proven-equivalent: keep them until a test distinguishes them.
+    /// So exclusion is retired (item F) and this set became an ORDERING and
+    /// LABELLING input: see [`Self::contested_last`] and
+    /// `format_relevant_prompt_verified_contested`. `contradicted_ids_scoped`
+    /// now returns EMPTY on purpose — it answers the retired question "what may
+    /// not be served" — while [`Self::contested_ids_scoped`] answers "what must
+    /// be caveated". Do not reintroduce a filter on the former.
     fn contradicted_ids(graph: &MemoryGraph) -> std::collections::HashSet<String> {
         graph
             .all_memories()
@@ -3146,22 +3139,40 @@ impl MemoryManager {
             .collect()
     }
 
-    /// D8 E2 helper: union of [`contradicted_ids`] over the graphs in
-    /// `scope` (fail-open: an unloadable graph contributes nothing — recall
-    /// degrades to the quarantine-only gate, never dies).
-    fn contradicted_ids_scoped(&self, scope: MemoryScope) -> std::collections::HashSet<String> {
-        let mut barred = std::collections::HashSet::new();
+    /// RETIRED, returns EMPTY BY DESIGN (item F, 2026-10-25). It used to be the
+    /// union of [`Self::contradicted_ids`] over `scope`, and every recall site
+    /// subtracted it, which withheld both rows of every contradiction.
+    ///
+    /// It is kept — empty — for one reason: the call sites express their
+    /// quarantine decision as `recall_visible(e) && !barred.contains(&e.id)`,
+    /// and leaving the shape while emptying the set is the change with the
+    /// smallest blast radius (nine sites, one meaning). If you need the ids for
+    /// LABELLING or ORDERING, call [`Self::contested_ids_scoped`]. Do not
+    /// repopulate this one: a filter on it silently hides facts again.
+    fn contradicted_ids_scoped(&self, _scope: MemoryScope) -> std::collections::HashSet<String> {
+        std::collections::HashSet::new()
+    }
+
+    /// The real thing, for labelling/ordering (item F): union of
+    /// [`Self::contradicted_ids`] over the graphs in `scope` (fail-open: an
+    /// unloadable graph contributes nothing, so recall degrades to
+    /// quarantine-only rather than dying).
+    pub(crate) fn contested_ids_scoped(
+        &self,
+        scope: MemoryScope,
+    ) -> std::collections::HashSet<String> {
+        let mut contested = std::collections::HashSet::new();
         if scope.includes_project()
             && let Ok(graph) = self.load_project_graph()
         {
-            barred.extend(Self::contradicted_ids(&graph));
+            contested.extend(Self::contradicted_ids(&graph));
         }
         if scope.includes_global()
             && let Ok(graph) = self.load_global_graph()
         {
-            barred.extend(Self::contradicted_ids(&graph));
+            contested.extend(Self::contradicted_ids(&graph));
         }
-        barred
+        contested
     }
 
     /// F-P1-1 tier union, collection half: the global rows that cross into a
@@ -3181,8 +3192,12 @@ impl MemoryManager {
                 global
                     .all_memories()
                     .filter(|memory| {
-                        !barred.contains(&memory.id)
-                            && crate::memory_types::global_crosses_to_project(memory)
+                        // Item F (2026-10-25): a contested row is still a row.
+                        // It stays in the tier union and is labelled/sorted at
+                        // render time; only quarantine (checked inside
+                        // `global_crosses_to_project`) removes it.
+                        let _ = &barred;
+                        crate::memory_types::global_crosses_to_project(memory)
                     })
                     .cloned()
                     .collect()
@@ -3202,17 +3217,25 @@ impl MemoryManager {
         }
     }
 
-    /// D8 E2 helper: drop recall-barred rows (quarantined via
-    /// `recall_visible`, contradicted-unresolved via `barred`) from an
-    /// already-collected set before it enters a graph-free scoring core.
-    fn without_barred(
+    /// D8 E2 helper, REVISED 2026-10-25 (item F): keep quarantined rows out
+    /// (`recall_visible`), and KEEP contradicted ones, sorted last.
+    ///
+    /// The old contract dropped every row touching an unresolved `Contradicts`
+    /// edge, which made a false contradiction cost two live facts. Measured
+    /// 2026-10-25: 12 new false pairs formed in 21 h of normal writes, and
+    /// detection at this layer cannot be made precise enough to stop them (a
+    /// paraphrase where each side names a different incidental number IS the
+    /// shape of a real replacement). So the set still decides ORDER — a clean
+    /// row wins every tie and the limit — but never membership.
+    fn contested_last(
         entries: Vec<MemoryEntry>,
-        barred: &std::collections::HashSet<String>,
+        contested: &std::collections::HashSet<String>,
     ) -> Vec<MemoryEntry> {
-        entries
+        let (clean, flagged): (Vec<MemoryEntry>, Vec<MemoryEntry>) = entries
             .into_iter()
-            .filter(|entry| recall_visible(entry) && !barred.contains(&entry.id))
-            .collect()
+            .filter(recall_visible)
+            .partition(|entry| !contested.contains(&entry.id));
+        clean.into_iter().chain(flagged).collect()
     }
 
     fn collect_memories_with_embeddings_scoped(
@@ -3223,7 +3246,7 @@ impl MemoryManager {
         // `hybrid_fuse`, both graph-free). Quarantine + contradiction gate
         // here so the pure cores inherit it without signature changes
         // (bench bins keep calling the cores with raw rows).
-        let mut barred = self.contradicted_ids_scoped(scope);
+        let mut barred = self.contested_ids_scoped(scope);
         // A6-6 (T-P1-1 residual): the dense collector mirrors the
         // keyword-leg tier union (`get_relevant_keywords:3349-3352`) —
         // under project-without-global the global home-graph gate joins
@@ -3238,7 +3261,7 @@ impl MemoryManager {
             // D8 E2: recall-only collection — quarantine + contradiction
             // gate before the graph-free cores (keeps `score_and_filter` /
             // `hybrid_fuse` signatures stable for bench bins).
-            entries.extend(Self::without_barred(
+            entries.extend(Self::contested_last(
                 project
                     .active_memories()
                     .filter(|m| m.embedding.is_some())
@@ -3250,7 +3273,7 @@ impl MemoryManager {
         if scope.includes_global()
             && let Ok(global) = self.load_global_graph()
         {
-            entries.extend(Self::without_barred(
+            entries.extend(Self::contested_last(
                 global
                     .active_memories()
                     .filter(|m| m.embedding.is_some())
@@ -3265,7 +3288,7 @@ impl MemoryManager {
         // existing contract). Explicit `Global`/`All` already collected the
         // whole global graph; no union there.
         if scope.includes_project() && !scope.includes_global() {
-            entries.extend(Self::without_barred(
+            entries.extend(Self::contested_last(
                 self.tier_crossing_global_rows()
                     .into_iter()
                     .filter(|m| m.embedding.is_some())
@@ -4544,16 +4567,24 @@ Rows without vectors are left for a later run."
         relevant: Vec<MemoryEntry>,
         verify_summary: &str,
     ) -> Result<MemoryRelevanceResult> {
-        let situational: Vec<MemoryEntry> = relevant
-            .iter()
-            .filter(|entry| {
-                !matches!(
-                    entry.category,
-                    MemoryCategory::Preference | MemoryCategory::Correction
-                )
-            })
-            .cloned()
-            .collect();
+        // Item F (2026-10-25): contradicted rows are RECALLED and labelled, not
+        // withheld — a false contradiction used to cost two live facts, and the
+        // detector cannot be made precise enough to prevent the class. Ordering
+        // still respects the signal: clean rows first, contested ones after.
+        let contested = self.contested_ids_scoped(crate::memory_types::default_recall_scope());
+        let situational: Vec<MemoryEntry> = Self::contested_last(
+            relevant
+                .iter()
+                .filter(|entry| {
+                    !matches!(
+                        entry.category,
+                        MemoryCategory::Preference | MemoryCategory::Correction
+                    )
+                })
+                .cloned()
+                .collect(),
+            &contested,
+        );
         let situational_count = situational.len();
         pipeline_update(|p| {
             p.verify = StepStatus::Done;
@@ -4573,11 +4604,15 @@ Rows without vectors are left for a later run."
         // (no root, legacy) fall back to the unverified prompt — recall
         // never withholds a memory.
         let prompt = match self.get_project_dir() {
-            Some(root) => format_relevant_prompt_verified(&situational, 5, &root)
-                .or_else(|| format_relevant_prompt(&situational, 5)),
-            None => format_relevant_prompt(&situational, 5),
+            Some(root) => {
+                format_relevant_prompt_verified_contested(&situational, 5, Some(&root), &contested)
+                    .or_else(|| {
+                        format_relevant_prompt_verified_contested(&situational, 5, None, &contested)
+                    })
+            }
+            None => format_relevant_prompt_verified_contested(&situational, 5, None, &contested),
         };
-        let display = format_relevant_display_prompt(&situational, 5);
+        let display = format_relevant_display_prompt_contested(&situational, 5, &contested);
         set_state(if situational_count == 0 {
             MemoryState::Idle
         } else {

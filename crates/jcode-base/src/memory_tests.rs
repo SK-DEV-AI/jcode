@@ -5975,27 +5975,37 @@ fn d8_u2_authority_table() {
         );
         manager.save_project_graph(&graph).expect("save graph");
         drop(graph);
+        // ITEM F (2026-10-25): the L0 *label* survives (`authority_visible` /
+        // `authority_of` above still say barred) but recall no longer withholds.
+        // A false contradiction used to hide two live facts, and 12 false pairs
+        // formed in 21 h of ordinary writes, so the response is now "recall both,
+        // label both, rank them after clean rows".
         let hits = manager
             .search_scoped("d8 u2", MemoryScope::Project)
             .expect("search");
         assert!(
-            !hits.iter().any(|e| e.id == distilled_id || e.id == user_id),
-            "contradicted rows are withheld from recall"
+            hits.iter().any(|e| e.id == distilled_id) && hits.iter().any(|e| e.id == user_id),
+            "contested rows are RECALLED (item F), not withheld"
         );
         let listed = manager.list_all_scoped(MemoryScope::Project).expect("list");
         assert!(
             listed.iter().any(|e| e.id == distilled_id) && listed.iter().any(|e| e.id == user_id),
             "contradicted rows stay visible in list_all (auditability)"
         );
-        // Keywords leg honors the same gate.
+        // The keyword leg agrees: the retired set is empty by design, so nothing
+        // is filtered out of the fallback either.
         let scope = MemoryScope::Project;
         let barred = MemoryManager::contradicted_ids_for_test(&manager, scope);
+        assert!(
+            barred.is_empty(),
+            "contradicted_ids_scoped is RETIRED and must stay empty; call              contested_ids_scoped for labelling"
+        );
         let kw =
             MemoryManager::get_relevant_keywords_scoped_for_test(&listed, "d8 u2", 10, &barred)
                 .expect("keywords");
         assert!(
-            !kw.iter().any(|e| e.id == distilled_id || e.id == user_id),
-            "keyword fallback withholds contradicted rows"
+            kw.iter().any(|e| e.id == distilled_id) && kw.iter().any(|e| e.id == user_id),
+            "keyword fallback recalls contested rows too"
         );
 
         // Resolution: supersede links the pair ⇒ survivor visible again
@@ -7897,4 +7907,55 @@ fn restore_twice_is_an_in_place_overwrite_not_a_duplicate() {
         );
         assert!(row.active, "an overwrite of a live row stays live");
     });
+}
+
+// --- item F: contested rows are recalled, labelled, ranked last (2026-10-25) --
+
+#[test]
+fn contested_rows_are_kept_and_sorted_after_clean_rows() {
+    let mut clean = d8_fact("contested order clean fact alpha");
+    clean.id = "clean-1".to_string();
+    let mut flagged = d8_fact("contested order flagged fact alpha");
+    flagged.id = "flagged-1".to_string();
+    let mut set = std::collections::HashSet::new();
+    set.insert("flagged-1".to_string());
+    // Contested row FIRST in the input: ordering, not filtering, is the gate.
+    let ordered = MemoryManager::contested_last(vec![flagged, clean], &set);
+    assert_eq!(ordered.len(), 2, "contested rows are not dropped");
+    assert_eq!(ordered[0].id, "clean-1", "a clean row wins the ordering");
+    assert_eq!(ordered[1].id, "flagged-1", "contested rows sort last");
+}
+
+#[test]
+fn contested_rows_render_with_the_verify_before_relying_label() {
+    use crate::memory_types::format_relevant_prompt_verified_contested;
+    let mut a = d8_fact("contested render fact alpha");
+    a.id = "render-a".to_string();
+    let mut b = d8_fact("contested render fact beta");
+    b.id = "render-b".to_string();
+    let mut set = std::collections::HashSet::new();
+    set.insert("render-b".to_string());
+    let rendered = format_relevant_prompt_verified_contested(&[a, b], 5, None, &set)
+        .expect("both rows render");
+    assert!(
+        rendered.contains("render-a") && rendered.contains("render-b"),
+        "both sides of the pair reach the model: {rendered}"
+    );
+    let labelled_lines: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.contains("CONTESTED"))
+        .collect();
+    assert_eq!(
+        labelled_lines.len(),
+        1,
+        "exactly the contested row is flagged: {rendered}"
+    );
+    assert!(
+        labelled_lines[0].contains("render-b"),
+        "the flag rides the contested row, not its peer"
+    );
+    assert!(
+        labelled_lines[0].contains("verify before relying"),
+        "the caveat says what to do with it"
+    );
 }
