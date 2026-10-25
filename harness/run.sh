@@ -338,6 +338,32 @@ assert len(cands) == 1, cands
 print(cands[0])")"
 echo "corpus: $GRAPH_FILE"
 
+# --- capability precondition: the corpus must actually be EMBEDDED -------
+# 2026-10-25: a jcode built without `--features embeddings` (the DEFAULT!) still
+# imports and still ranks, but every row lands with no vector, the dense leg is
+# empty, and C1/C2/C4 all report recall 0.0. That is indistinguishable from a
+# catastrophic ranking regression — it cost one confused harness cycle here,
+# where C1 fell 0.968 -> 0.000 because the binary had just been rebuilt without
+# the feature. Assert the capability instead of trusting the build command.
+EMB_ROWS="$(python3 -c "
+import json
+m = json.load(open('$GRAPH_FILE', encoding='utf-8')).get('memories') or {}
+print(sum(1 for r in m.values() if r.get('embedding')))
+" 2>/dev/null || echo 0)"
+EMB_TOTAL="$(python3 -c "
+import json
+m = json.load(open('$GRAPH_FILE', encoding='utf-8')).get('memories') or {}
+print(len(m))
+" 2>/dev/null || echo 0)"
+if [ "${EMB_ROWS:-0}" -eq 0 ]; then
+    echo "MALFORMED: the corpus has 0 of $EMB_TOTAL rows embedded — this binary cannot embed." >&2
+    echo "  A jcode built without --features embeddings imports and ranks, but the dense" >&2
+    echo "  leg is empty and every recall number here would be 0.0 (a fake regression)." >&2
+    echo "  Build the harness binary with: cargo build --profile selfdev --features \"embeddings dev-bins\" --bin jcode --bin memory_recall_bench" >&2
+    exit 2
+fi
+EMBEDDED="$EMB_ROWS/$EMB_TOTAL"
+
 # Embed the corpus with the REAL local ONNX model (remember_project path),
 # then run prod_hybrid metrics over the bench dir.
 MEMORY_BENCH_DIR="$BENCH_DIR" "$BENCH_BIN" metrics --corpus="$GRAPH_FILE" --config=prod_hybrid > "$SCRATCH/metrics.json" 2>"$SCRATCH/metrics.stderr" || {

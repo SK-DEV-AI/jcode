@@ -1824,7 +1824,12 @@ async fn run_memory_command_for_dir(
                         skipped += 1;
                         continue;
                     }
-                    manager.remember_global_verified_user_origin(entry, proof)
+                    // RESTORE, not remember (2026-10-25): the remember path runs the
+                    // R2 update scan and the contradiction scan, which tombstoned 5
+                    // of 26 restored rows in the harness corpus (4 of them gold) and
+                    // added 8 barring edges. A backup restore must reproduce the
+                    // recorded state, not re-infer it.
+                    manager.restore_global_verified_user_origin(entry, proof)
                 } else {
                     if !overwrite
                         && let Ok(graph) = manager.load_project_graph()
@@ -1833,7 +1838,7 @@ async fn run_memory_command_for_dir(
                         skipped += 1;
                         continue;
                     }
-                    manager.remember_project_verified_user_origin(entry, proof)
+                    manager.restore_project_verified_user_origin(entry, proof)
                 };
 
                 result.map_err(|error| {

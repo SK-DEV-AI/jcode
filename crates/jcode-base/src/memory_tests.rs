@@ -7812,3 +7812,89 @@ fn contradiction_shape_still_requires_a_shared_predicate() {
         "printer queue 09 is offline since yesterday",
     ));
 }
+
+// --- memory import: restore, do not re-derive (2026-10-25, harness C4) ------
+//
+// The import CLI used to write restored rows through `remember_in_graph`, whose
+// R2 update scan and contradiction scan infer state from "a new memory is
+// ARRIVING NOW". Restoring the harness C4 corpus (26 independent rows) through
+// that path tombstoned 5 of them and added 8 Contradicts edges, which took 4 of
+// the 13 gold rows out of recall before the benchmark even started.
+//
+// These two tests pin the RESTORE contract: the recorded state wins, and the
+// graph gains nothing the entry did not declare.
+
+#[test]
+fn restore_preserves_recorded_state_and_declared_edges_only() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/import-restore");
+        // A live row and a tombstone that names it as its superseder, exactly as
+        // an export of a resolved-update pair would look.
+        let newer = d8_fact("import restore newer fact alpha");
+        let mut older = d8_fact("import restore older fact alpha");
+        older.active = false;
+        older.superseded_by = Some(newer.id.clone());
+        let proof = || crate::memory::MemoryUserOriginProof::new("test:import-restore");
+        let newer_id = manager
+            .restore_project_verified_user_origin(newer.clone(), proof())
+            .expect("restore newer");
+        let older_id = manager
+            .restore_project_verified_user_origin(older.clone(), proof())
+            .expect("restore older");
+        assert_eq!(newer_id, newer.id, "restore must keep the given id");
+        assert_eq!(older_id, older.id, "restore must keep the given id");
+
+        let graph = manager.load_project_graph().expect("load graph");
+        let live = graph.get_memory(&newer_id).expect("newer row").clone();
+        let dead = graph.get_memory(&older_id).expect("older row").clone();
+        assert!(live.active, "restored live row must stay live");
+        assert!(!dead.active, "restored tombstone must stay a tombstone");
+        assert_eq!(
+            dead.superseded_by.as_deref(),
+            Some(newer_id.as_str()),
+            "the recorded superseder survives verbatim"
+        );
+        // The only Supersedes edge is the one the tombstone declared, and no
+        // Contradicts edge was invented for a pair that was never contradictory.
+        let supersedes = graph
+            .get_edges(&newer_id)
+            .iter()
+            .filter(|e| e.kind == crate::memory_graph::EdgeKind::Supersedes)
+            .count();
+        assert_eq!(supersedes, 1, "exactly the declared Supersedes edge");
+        let contradicts = graph
+            .get_edges(&newer_id)
+            .iter()
+            .chain(graph.get_edges(&older_id).iter())
+            .filter(|e| e.kind == crate::memory_graph::EdgeKind::Contradicts)
+            .count();
+        assert_eq!(contradicts, 0, "restore must not invent contradictions");
+        assert_eq!(graph.memory_count(), 2, "no extra rows");
+    });
+}
+
+#[test]
+fn restore_twice_is_an_in_place_overwrite_not_a_duplicate() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/import-restore-twice");
+        let proof = || crate::memory::MemoryUserOriginProof::new("test:import-restore");
+        let first = d8_fact("import restore idempotent fact alpha");
+        let id = first.id.clone();
+        manager
+            .restore_project_verified_user_origin(first, proof())
+            .expect("restore first");
+        let mut second = d8_fact("import restore idempotent fact alpha corrected");
+        second.id = id.clone();
+        manager
+            .restore_project_verified_user_origin(second, proof())
+            .expect("restore second");
+        let graph = manager.load_project_graph().expect("load graph");
+        assert_eq!(graph.memory_count(), 1, "same id must overwrite in place");
+        let row = graph.get_memory(&id).expect("row").clone();
+        assert!(
+            row.content.contains("corrected"),
+            "the later restore wins on content"
+        );
+        assert!(row.active, "an overwrite of a live row stays live");
+    });
+}

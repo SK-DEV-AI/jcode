@@ -1462,7 +1462,7 @@ impl MemoryManager {
     pub fn upsert_project_memory(&self, entry: MemoryEntry) -> Result<String> {
         let mut id = String::new();
         self.update_project_graph(|graph| {
-            id = self.upsert_memory_in_graph(graph, entry.clone());
+            id = Self::upsert_memory_in_graph(graph, entry.clone());
             Ok(true)
         })?;
         Ok(id)
@@ -1474,14 +1474,75 @@ impl MemoryManager {
     pub fn upsert_global_memory(&self, entry: MemoryEntry) -> Result<String> {
         let mut id = String::new();
         self.update_global_graph(|graph| {
-            id = self.upsert_memory_in_graph(graph, entry.clone());
+            id = Self::upsert_memory_in_graph(graph, entry.clone());
             Ok(true)
         })?;
         Ok(id)
     }
 
-    fn upsert_memory_in_graph(
+    /// Bulk-restore path for `jcode memory import`.
+    ///
+    /// Writes the entry EXACTLY as given: no R2 update scan, no contradiction
+    /// scan, no exact-dup reinforce. It still stamps the origin proof (A6: the
+    /// interactive import is the one path allowed to bank `Provenance::User`)
+    /// and still ensures an embedding.
+    ///
+    /// WHY THIS IS SEPARATE FROM `remember_*_verified_user_origin`
+    /// (measured 2026-10-25, harness C4): those paths run `remember_in_graph`,
+    /// which infers graph state from "a new memory is ARRIVING NOW and may be
+    /// replacing what is already here". An import is not that. Restoring 26
+    /// independent rows through the remember path silently tombstoned 5 of them
+    /// (19%; 4 were harness gold rows) — the R2 scan found high vector
+    /// similarity plus a soft update marker and called them superseded, and the
+    /// contradiction scan added 8 more barring edges. A backup restore that
+    /// quietly deactivates a fifth of the backup is data loss, so the import
+    /// path restores the recorded state (`active`, `superseded_by`) instead of
+    /// re-deriving it.
+    ///
+    /// `overwrite` stays the caller's business: import skips ids that already
+    /// exist unless overwrite is set, and this path is a faithful overwrite.
+    pub fn restore_project_verified_user_origin(
         &self,
+        entry: MemoryEntry,
+        proof: MemoryUserOriginProof,
+    ) -> Result<String> {
+        self.restore_verified_user_origin(entry, proof, MemoryScope::Project)
+    }
+
+    /// Global-scope twin of [`Self::restore_project_verified_user_origin`].
+    pub fn restore_global_verified_user_origin(
+        &self,
+        entry: MemoryEntry,
+        proof: MemoryUserOriginProof,
+    ) -> Result<String> {
+        self.restore_verified_user_origin(entry, proof, MemoryScope::Global)
+    }
+
+    fn restore_verified_user_origin(
+        &self,
+        mut entry: MemoryEntry,
+        proof: MemoryUserOriginProof,
+        scope: MemoryScope,
+    ) -> Result<String> {
+        let repo_id = match scope {
+            MemoryScope::Global => self.global_repo_id(),
+            _ => self.project_repo_id(),
+        };
+        Self::stamp_origin(&mut entry, repo_id, Some(proof));
+        entry.ensure_embedding();
+        let mut id = String::new();
+        let mutate = |graph: &mut crate::memory_graph::MemoryGraph| {
+            id = Self::upsert_memory_in_graph(graph, entry.clone());
+            Ok(true)
+        };
+        match scope {
+            MemoryScope::Global => self.update_global_graph(mutate)?,
+            _ => self.update_project_graph(mutate)?,
+        }
+        Ok(id)
+    }
+
+    fn upsert_memory_in_graph(
         graph: &mut crate::memory_graph::MemoryGraph,
         entry: MemoryEntry,
     ) -> String {
