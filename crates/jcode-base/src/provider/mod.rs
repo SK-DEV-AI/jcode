@@ -343,7 +343,8 @@ pub use self::models::{
     clear_all_provider_unavailability_for_account,
     clear_claude_provider_unavailability_for_account_label, clear_model_unavailable_for_account,
     clear_openai_provider_unavailability_for_account_label, clear_provider_unavailable_for_account,
-    context_limit_for_model, context_limit_for_model_with_provider, fetch_anthropic_model_catalog,
+    config_context_limit_cache_keys, context_limit_for_model,
+    context_limit_for_model_with_provider, fetch_anthropic_model_catalog,
     fetch_anthropic_model_catalog_oauth, fetch_openai_api_key_model_catalog,
     fetch_openai_context_limits, fetch_openai_model_catalog,
     finish_anthropic_model_catalog_refresh_for_scope, finish_openai_model_catalog_refresh,
@@ -356,7 +357,6 @@ pub use self::models::{
     populate_account_models, populate_anthropic_models, populate_anthropic_models_for_scope,
     populate_context_limits, populate_context_limits_from_config,
     populate_context_limits_from_config_value, provider_for_model, provider_for_model_with_hint,
-    config_context_limit_cache_keys,
     provider_unavailability_detail_for_account, provider_unavailability_detail_for_account_label,
     record_model_unavailable_for_account, record_provider_unavailable_for_account,
     record_provider_unavailable_for_account_label, refresh_openai_model_catalog_in_background,
@@ -485,7 +485,16 @@ impl MultiProvider {
         // limits before they reach the wire. Resuming a session with >20 large
         // screenshots otherwise trips Anthropic's many-image 2000px cap and the
         // whole turn is rejected (#381). Only clones when a clamp is required.
-        let clamped_messages = image_clamp::clamp_outbound_images(messages);
+        // The aggregate request budget is provider-aware: first-party Anthropic
+        // documents 5 MB per image and 32 MB per request, so re-encoding its
+        // screenshots to JPEG would cost legibility for headroom it does not
+        // need; openai-compatible proxies silently truncate around 7-10 MB.
+        let image_budget = match self.active_provider() {
+            ActiveProvider::Claude => image_clamp::PERMISSIVE_REQUEST_IMAGE_BUDGET,
+            _ => image_clamp::DEFAULT_REQUEST_IMAGE_BUDGET,
+        };
+        let clamped_messages =
+            image_clamp::clamp_outbound_images_with_budget(messages, image_budget);
         let messages: &[Message] = clamped_messages.as_deref().unwrap_or(messages);
 
         // Deferred definitions are only meaningful to providers with native

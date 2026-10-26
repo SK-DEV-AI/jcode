@@ -131,12 +131,62 @@ const IMAGE_BASE64_BYTE_LIMIT: usize = 10 * 1024 * 1024;
 /// under the hard limit so we always land safely inside the cap.
 const IMAGE_BASE64_BYTE_TARGET: usize = 9 * 1024 * 1024;
 
+/// Total base64 payload all images in one request may carry.
+///
+/// Per-image limits are not enough: a request replaying a handful of page-sized
+/// PNG crops stays under both the pixel and the per-image byte cap and still
+/// gets answered with a silently truncated stream. A request carrying two
+/// 5-6 MB base64 crops (10.9 MB total) makes Command Code spend ~45s on the
+/// turn and then close the connection with no event, no usage and no finish
+/// event, twice in a row; the same request with one 6.4 MB crop answers
+/// normally.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RequestImageBudget {
+    /// Payload the budget pass aims for. Every image is re-encoded to its
+    /// proportional share of this, so one sweep lands the request on target.
+    pub target: usize,
+    /// Payload above which whole (oldest) images are dropped instead of shrunk
+    /// further. Set to the largest total measured to be answered normally, so a
+    /// request between `target` and `hard` is still sent as-is rather than
+    /// losing content for a rounding-sized overshoot.
+    pub hard: usize,
+}
+
+/// Budget for routes whose upstream request limit is unknown (openai-compatible
+/// proxies, custom endpoints). Measured: 6.4 MB of inline image base64 is
+/// answered normally, 10.9 MB is silently truncated, so 4 MB leaves headroom
+/// for the text prompt next to the images while 6 MB is the proven-good ceiling.
+pub(crate) const DEFAULT_REQUEST_IMAGE_BUDGET: RequestImageBudget = RequestImageBudget {
+    target: 4 * 1024 * 1024,
+    hard: 6 * 1024 * 1024,
+};
+
+/// Budget for providers with documented, generous request limits (Anthropic:
+/// 5 MB per image, 32 MB per request). Re-encoding to JPEG there would trade
+/// screenshot legibility for headroom the provider does not need.
+pub(crate) const PERMISSIVE_REQUEST_IMAGE_BUDGET: RequestImageBudget = RequestImageBudget {
+    target: 20 * 1024 * 1024,
+    hard: 24 * 1024 * 1024,
+};
+
+/// Floor for one image while the request budget is being enforced. Below this
+/// the model cannot read the image anyway, so spending the budget elsewhere is
+/// pointless.
+const IMAGE_REQUEST_PER_IMAGE_FLOOR: usize = 256 * 1024;
+
 /// Inspect `messages` and, if any `ContentBlock::Image` exceeds the per-image
-/// edge limit implied by the total image count, or the per-image base64 byte
-/// cap, return a clamped clone of the messages. Returns `None` when no
-/// downscaling is required so the common path avoids cloning the (potentially
-/// large) message vector.
-pub(crate) fn clamp_outbound_images(messages: &[Message]) -> Option<Vec<Message>> {
+/// edge limit implied by the total image count, the per-image base64 byte cap,
+/// or the aggregate request budget, return a clamped clone of the messages.
+/// Returns `None` when no downscaling is required so the common path avoids
+/// cloning the (potentially large) message vector.
+///
+/// The production call site is the provider chokepoint, which knows the active
+/// provider and therefore picks its own budget; the default-budget shorthand
+/// below exists for the test suite.
+pub(crate) fn clamp_outbound_images_with_budget(
+    messages: &[Message],
+    request_budget: RequestImageBudget,
+) -> Option<Vec<Message>> {
     let image_count = messages
         .iter()
         .flat_map(|m| m.content.iter())
@@ -155,19 +205,29 @@ pub(crate) fn clamp_outbound_images(messages: &[Message]) -> Option<Vec<Message>
     // Cheap pre-scan: the base64 byte check is just a string length, the
     // dimension probe is header-only, and the media-type sniff only reads a
     // handful of magic bytes. Only do the expensive decode/clone when at least
-    // one image actually exceeds a limit or carries a mismatched media type.
-    let needs_change = messages
+    // one image actually exceeds a limit, the request as a whole exceeds the
+    // aggregate image budget, or an image carries a mismatched media type.
+    let total_image_b64: usize = messages
         .iter()
         .flat_map(|m| m.content.iter())
         .filter_map(|b| match b {
-            ContentBlock::Image { media_type, data } => Some((media_type, data)),
+            ContentBlock::Image { data, .. } => Some(data.len()),
             _ => None,
         })
-        .any(|(media_type, data)| {
-            data.len() > IMAGE_BASE64_BYTE_LIMIT
-                || image_exceeds_edge(data, max_edge)
-                || format_needs_fix(media_type, data)
-        });
+        .sum();
+    let needs_change = total_image_b64 > request_budget.target
+        || messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                ContentBlock::Image { media_type, data } => Some((media_type, data)),
+                _ => None,
+            })
+            .any(|(media_type, data)| {
+                data.len() > IMAGE_BASE64_BYTE_LIMIT
+                    || image_exceeds_edge(data, max_edge)
+                    || format_needs_fix(media_type, data)
+            });
     if !needs_change {
         return None;
     }
@@ -207,7 +267,143 @@ pub(crate) fn clamp_outbound_images(messages: &[Message]) -> Option<Vec<Message>
         }
     }
 
+    // Per-image limits do not bound the request as a whole; enforce the total
+    // budget last so it sees the already-clamped payloads.
+    changed |= enforce_request_image_budget(&mut clamped, request_budget);
+
     changed.then_some(clamped)
+}
+
+/// Bring the request's combined image payload within `budget.target`. Returns
+/// `true` when anything was rewritten.
+///
+/// This is the only guard against a request that is legal per image but too
+/// large in aggregate, which the upstream answers with a silently truncated
+/// stream rather than an error.
+///
+/// Two stages:
+///
+/// 1. One sweep re-encodes every image to its proportional share of the target.
+///    Proportional shares matter: charging the whole excess to the largest
+///    image would collapse a page crop to the floor, while its share usually
+///    fits after a JPEG re-encode at the **original dimensions**, which keeps
+///    text readable for OCR. Computing all shares against the original total
+///    lands the request on target in a single sweep, regardless of image count.
+/// 2. If the floor stops the sweep from reaching the target (many screenshots
+///    in one request), the oldest images are dropped with a marker instead of
+///    being squeezed into unreadable thumbnails: the recent context is what the
+///    model needs, and one marker says plainly what was removed.
+fn enforce_request_image_budget(messages: &mut [Message], budget: RequestImageBudget) -> bool {
+    let total: usize = messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|b| match b {
+            ContentBlock::Image { data, .. } => Some(data.len()),
+            _ => None,
+        })
+        .sum();
+    if total <= budget.target {
+        return false;
+    }
+
+    // Collect first: every share is computed against the pre-sweep total.
+    let mut images = Vec::new();
+    for (message_index, message) in messages.iter().enumerate() {
+        for (block_index, block) in message.content.iter().enumerate() {
+            if let ContentBlock::Image { data, .. } = block {
+                images.push((message_index, block_index, data.len()));
+            }
+        }
+    }
+
+    let mut changed = false;
+    let mut shrunk = 0usize;
+    let mut after_shrink = total;
+    for (message_index, block_index, len) in images {
+        // Proportional share of the target, floored so an image is never
+        // destroyed, and capped one byte under the current size so a rewrite
+        // always makes progress.
+        let share = (budget.target as u128 * len as u128 / total as u128) as usize;
+        let target = share
+            .max(IMAGE_REQUEST_PER_IMAGE_FLOOR)
+            .min(len.saturating_sub(1));
+        if len <= IMAGE_REQUEST_PER_IMAGE_FLOOR || target >= len {
+            continue;
+        }
+        let ContentBlock::Image { media_type, data } =
+            &mut messages[message_index].content[block_index]
+        else {
+            continue;
+        };
+        let Some(bytes) = decode_b64(data) else {
+            continue;
+        };
+        let Ok(img) = image::load_from_memory(&bytes) else {
+            continue;
+        };
+        let Some(encoded) = encode_within_byte_budget(&img, target) else {
+            continue;
+        };
+        if encoded.len() >= data.len() {
+            continue;
+        }
+        after_shrink = after_shrink - data.len() + encoded.len();
+        *media_type = "image/jpeg".to_string();
+        *data = encoded;
+        shrunk += 1;
+        changed = true;
+    }
+
+    if shrunk > 0 {
+        crate::logging::debug(&format!(
+            "image request budget: re-encoded {shrunk} image(s) to fit, {total} -> {after_shrink} base64 bytes (target {}, hard {})",
+            budget.target, budget.hard
+        ));
+    }
+
+    // Between the target and the hard ceiling the request is still answerable,
+    // so leave it alone rather than dropping content over a small overshoot.
+    if after_shrink <= budget.hard {
+        return changed;
+    }
+
+    // Still over the proven-good ceiling: the floor is binding, so content has
+    // to go. Drop the oldest images first, one at a time, until the rest fits.
+    let mut remaining = after_shrink;
+    let mut omitted = 0usize;
+    let mut message_index = 0;
+    while message_index < messages.len() && remaining > budget.target {
+        let mut block_index = 0;
+        while block_index < messages[message_index].content.len() && remaining > budget.target {
+            let Some(len) = (match &messages[message_index].content[block_index] {
+                ContentBlock::Image { data, .. } => Some(data.len()),
+                _ => None,
+            }) else {
+                block_index += 1;
+                continue;
+            };
+            let marker = format!(
+                "[Image omitted: the request already carries {} MB of images and this one was dropped to fit the upstream limit. Re-read or re-paste it if you still need it.]",
+                remaining / (1024 * 1024)
+            );
+            omit_image_block(&mut messages[message_index].content, block_index, marker);
+            remaining = remaining.saturating_sub(len);
+            omitted += 1;
+            changed = true;
+            // `omit_image_block` may fold two blocks away, so re-examine this
+            // index instead of advancing past whatever moved into it.
+        }
+        message_index += 1;
+    }
+
+    if omitted > 0 {
+        crate::logging::warn(&format!(
+            "image request budget: dropped the {omitted} oldest image(s), {} -> {remaining} base64 bytes, because shrinking alone could not reach the {}-byte target",
+            total, budget.target
+        ));
+    }
+
+    changed
 }
 
 /// True when the block cannot go on the wire as-is: the payload is not valid
@@ -440,6 +636,13 @@ fn probe_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     }
 
     None
+}
+
+/// Test-only shorthand for the unknown-upstream default budget, which is the
+/// behaviour every pre-existing test in this module was written against.
+#[cfg(test)]
+fn clamp_outbound_images(messages: &[Message]) -> Option<Vec<Message>> {
+    clamp_outbound_images_with_budget(messages, DEFAULT_REQUEST_IMAGE_BUDGET)
 }
 
 #[cfg(test)]
@@ -825,5 +1028,273 @@ mod tests {
             &out[0].content[0],
             ContentBlock::Text { text, .. } if text.starts_with("[Image omitted: image/png")
         ));
+    }
+
+    /// A request that is legal per image but too large in aggregate must be
+    /// shrunk: several page-sized crops in one prompt is the shape the upstream
+    /// answers with a silently truncated stream.
+    #[test]
+    fn aggregate_image_budget_shrinks_oversized_request() {
+        // Two noise images whose per-image payload stays under the 10 MB cap but
+        // whose sum is beyond the request budget.
+        let a = encode_noise_png(900, 900);
+        let b = encode_noise_png(900, 900);
+        assert!(a.len() < IMAGE_BASE64_BYTE_LIMIT && b.len() < IMAGE_BASE64_BYTE_LIMIT);
+        assert!(a.len() + b.len() > DEFAULT_REQUEST_IMAGE_BUDGET.target);
+
+        let messages = vec![image_message(a.clone()), image_message(b.clone())];
+        let out = clamp_outbound_images(&messages).expect("must be rewritten");
+
+        let total: usize = out
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                ContentBlock::Image { data, .. } => Some(data.len()),
+                _ => None,
+            })
+            .sum();
+        assert!(
+            total <= DEFAULT_REQUEST_IMAGE_BUDGET.target,
+            "aggregate payload {total} still exceeds the budget"
+        );
+        // Only the images needed to get under the budget are rewritten; the
+        // others keep their original bytes, so at least one must have moved to
+        // JPEG and every image must still carry readable dimensions.
+        let mut rewritten = 0;
+        for message in &out {
+            let ContentBlock::Image { media_type, data } = &message.content[0] else {
+                panic!("expected an image block");
+            };
+            if media_type == "image/jpeg" {
+                rewritten += 1;
+            }
+            let (w, h) = dims(data);
+            assert!(w > 100 && h > 100, "image collapsed to {w}x{h}");
+        }
+        assert!(rewritten >= 1, "no image was re-encoded to fit the budget");
+    }
+
+    #[test]
+    fn aggregate_image_budget_keeps_dimensions_when_jpeg_fits() {
+        // The real failure: two 3306x1170 page crops whose PNG payloads are
+        // 5.0 MB and 6.4 MB of base64. Both are legal per image, so only the
+        // aggregate budget can catch them, and the proportional share is what
+        // keeps the text readable: the JPEG re-encode fits without downscaling.
+        let a = encode_noise_png(1200, 600);
+        let b = encode_noise_png(1200, 600);
+        assert!(a.len() + b.len() > DEFAULT_REQUEST_IMAGE_BUDGET.target);
+
+        let messages = vec![image_message(a), image_message(b)];
+        let out = clamp_outbound_images(&messages).expect("must be rewritten");
+
+        let mut total = 0usize;
+        let mut reencoded = 0;
+        for message in &out {
+            let ContentBlock::Image { media_type, data } = &message.content[0] else {
+                panic!("expected an image block");
+            };
+            if media_type == "image/jpeg" {
+                reencoded += 1;
+            }
+            let (w, h) = dims(data);
+            assert_eq!(
+                (w, h),
+                (1200, 600),
+                "page crop was downscaled to {w}x{h}, which is unreadable for OCR"
+            );
+            total += data.len();
+        }
+        assert!(reencoded >= 1, "nothing was re-encoded to fit the budget");
+        assert!(
+            total <= DEFAULT_REQUEST_IMAGE_BUDGET.target,
+            "aggregate payload {total} still exceeds the budget"
+        );
+    }
+
+    /// A request already inside the budget keeps its bytes untouched.
+    #[test]
+    fn aggregate_image_budget_leaves_small_requests_alone() {
+        let data = encode_png(64, 64);
+        let messages = vec![image_message(data)];
+        assert!(clamp_outbound_images(&messages).is_none());
+    }
+
+    /// Many images in one request must still land on the target in a single
+    /// sweep. A one-image-per-pass algorithm needed more passes than any fixed
+    /// bound once the floor bound the share, so a 20-image session stayed over
+    /// budget and still went out oversized.
+    #[test]
+    fn aggregate_image_budget_converges_with_many_images() {
+        let mut messages = Vec::new();
+        for _ in 0..20 {
+            messages.push(image_message(encode_noise_png(300, 300)));
+        }
+        let before: usize = messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                ContentBlock::Image { data, .. } => Some(data.len()),
+                _ => None,
+            })
+            .sum();
+        assert!(
+            before > DEFAULT_REQUEST_IMAGE_BUDGET.target,
+            "test fixture must exceed the budget, got {before}"
+        );
+
+        let out = clamp_outbound_images(&messages).expect("must be rewritten");
+        let after: usize = out
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                ContentBlock::Image { data, .. } => Some(data.len()),
+                _ => None,
+            })
+            .sum();
+        assert!(
+            after <= DEFAULT_REQUEST_IMAGE_BUDGET.target,
+            "aggregate payload {after} still exceeds the target"
+        );
+        // Every image survives: shrinking was enough, so nothing was dropped.
+        let images = out
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter(|b| matches!(b, ContentBlock::Image { .. }))
+            .count();
+        assert_eq!(images, 20, "no image should be dropped when shrinking fits");
+    }
+
+    /// When the per-image floor makes the target unreachable, the oldest images
+    /// are dropped with a marker instead of the request going out oversized and
+    /// being silently truncated. The budgets here are small on purpose: the
+    /// mechanic is what is under test, not the production constants.
+    #[test]
+    fn aggregate_image_budget_drops_oldest_when_floor_binds() {
+        let budget = RequestImageBudget {
+            target: 200 * 1024,
+            hard: 300 * 1024,
+        };
+        let mut messages = Vec::new();
+        for _ in 0..10 {
+            messages.push(image_message(encode_noise_png(300, 300)));
+        }
+
+        let out = clamp_outbound_images_with_budget(&messages, budget).expect("must be rewritten");
+
+        let mut kept = 0usize;
+        let mut markers = 0usize;
+        let mut total = 0usize;
+        for message in &out {
+            for block in &message.content {
+                match block {
+                    ContentBlock::Image { data, .. } => {
+                        kept += 1;
+                        total += data.len();
+                    }
+                    ContentBlock::Text { text, .. } => {
+                        assert!(
+                            text.starts_with("[Image omitted:"),
+                            "unexpected text block {text:?}"
+                        );
+                        markers += 1;
+                    }
+                    other => panic!("unexpected block {other:?}"),
+                }
+            }
+        }
+        assert!(markers > 0, "the oldest images should have been dropped");
+        assert_eq!(kept + markers, 10, "no block may vanish without a marker");
+        assert!(
+            total <= budget.target,
+            "aggregate payload {total} still exceeds the target"
+        );
+        // The most recent image is the one the model most needs: it must survive.
+        assert!(
+            matches!(out.last().unwrap().content[0], ContentBlock::Image { .. }),
+            "the newest image was dropped, which inverts the priority"
+        );
+        // Oldest first: the first message must be the one that lost its image.
+        assert!(
+            matches!(out[0].content[0], ContentBlock::Text { .. }),
+            "the oldest image should be dropped before newer ones"
+        );
+    }
+
+    /// Providers with documented generous limits must not have their
+    /// screenshots re-encoded for headroom they do not need.
+    #[test]
+    fn permissive_budget_leaves_large_but_legal_requests_alone() {
+        let a = encode_noise_png(1000, 1000);
+        let b = encode_noise_png(1000, 1000);
+        let total = a.len() + b.len();
+        assert!(
+            total > DEFAULT_REQUEST_IMAGE_BUDGET.target
+                && total < PERMISSIVE_REQUEST_IMAGE_BUDGET.target,
+            "fixture must sit between the two budgets, got {total}"
+        );
+        let messages = vec![image_message(a), image_message(b)];
+
+        assert!(
+            clamp_outbound_images_with_budget(&messages, PERMISSIVE_REQUEST_IMAGE_BUDGET).is_none(),
+            "a request inside the Anthropic limits must go out unchanged"
+        );
+        assert!(
+            clamp_outbound_images(&messages).is_some(),
+            "the same request must be clamped on an unknown-limit proxy route"
+        );
+    }
+
+    /// The real incident: two 3306x1170 PNG page crops (11.4 MB of base64
+    /// between them) that made the upstream close the stream with no error.
+    /// Ignored by default because it reads files from the maintainer's scratch
+    /// directory; run with `--ignored` where those crops exist.
+    #[test]
+    #[ignore = "reads the maintainer's scratch fixtures"]
+    fn real_crop_pair_fits_default_budget() {
+        let paths = [
+            "/home/sk/.jcode/scratch/hdr-crop-19.png",
+            "/home/sk/.jcode/scratch/hdr-crop-20.png",
+        ];
+        let mut messages = Vec::new();
+        for path in paths {
+            let Ok(bytes) = std::fs::read(path) else {
+                eprintln!("skipping: {path} is absent");
+                return;
+            };
+            messages.push(image_message(
+                base64::engine::general_purpose::STANDARD.encode(bytes),
+            ));
+        }
+        let before: usize = messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                ContentBlock::Image { data, .. } => Some(data.len()),
+                _ => None,
+            })
+            .sum();
+        assert!(
+            before > 10 * 1024 * 1024,
+            "fixture must reproduce 11 MB, got {before}"
+        );
+
+        let out = clamp_outbound_images(&messages).expect("must be rewritten");
+        let mut after = 0usize;
+        for message in &out {
+            let ContentBlock::Image { data, .. } = &message.content[0] else {
+                panic!("the crops must stay images");
+            };
+            after += data.len();
+            assert_eq!(
+                dims(data),
+                (3306, 1170),
+                "a page crop was downscaled, which costs OCR legibility"
+            );
+        }
+        eprintln!("real crops: {before} -> {after} base64 bytes");
+        assert!(
+            after <= DEFAULT_REQUEST_IMAGE_BUDGET.target,
+            "real crops still total {after} bytes"
+        );
     }
 }
