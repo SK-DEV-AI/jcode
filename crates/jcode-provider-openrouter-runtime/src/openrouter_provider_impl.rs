@@ -79,9 +79,20 @@ impl Provider for OpenRouterProvider {
         // not synthesize the field when the prior turn did not return one.
         let direct_deepseek_model =
             !self.supports_provider_features && Self::model_is_deepseek_family(&model);
-        let allow_reasoning =
-            (self.supports_provider_features || kimi_coding_endpoint || direct_deepseek_model)
-                && thinking_enabled != Some(false);
+        // If this conversation already holds reasoning the endpoint produced,
+        // the endpoint accepts the field back. Replaying it keeps a reasoning
+        // model's own thinking across a tool loop instead of erasing it every
+        // turn; gateways built on Command Code otherwise reject a follow-up
+        // whose assistant tool call carries no `reasoning_content` at all, and
+        // a model forced to re-derive its plan from visible text alone looks
+        // far weaker than it is. This only ever unlocks stored reasoning: a
+        // turn that returned none still gets no synthesised field.
+        let history_has_reasoning = Self::messages_carry_reasoning(messages);
+        let allow_reasoning = (self.supports_provider_features
+            || kimi_coding_endpoint
+            || direct_deepseek_model
+            || history_has_reasoning)
+            && thinking_enabled != Some(false);
         let include_reasoning_content = thinking_enabled == Some(true)
             || (allow_reasoning && Self::is_kimi_model(&model))
             || kimi_coding_endpoint;

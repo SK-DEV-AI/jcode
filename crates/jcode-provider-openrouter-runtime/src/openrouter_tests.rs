@@ -3618,3 +3618,156 @@ fn venice_disables_venice_system_prompt_by_default_but_user_can_override() {
     );
     assert!(OpenRouterProvider::with_profile_default_extra_body(Some("cerebras"), None).is_none());
 }
+
+/// Command Code gateways reject a follow-up whose earlier assistant tool call
+/// carries no `reasoning_content`. jcode already stores the thinking, but the
+/// request builder only replayed it for routes it recognised as
+/// reasoning-capable (OpenRouter features, Kimi, DeepSeek-family ids), so a
+/// plain OpenAI-compatible profile erased the model's own reasoning every turn
+/// and the model re-derived its plan from visible text alone. A conversation
+/// that already holds reasoning proves the route accepts the field back, so it
+/// must be replayed verbatim rather than dropped or replaced with a filler.
+#[test]
+fn stored_reasoning_is_replayed_on_direct_compatible_profiles() {
+    let _lock = ENV_LOCK.lock();
+    let (api_base, request_rx) = spawn_single_response_chat_server();
+    let provider = OpenRouterProvider {
+        api_base,
+        model: Arc::new(RwLock::new("reflection/beam:free".to_string())),
+        profile_id: Some("cmdcode2api".to_string()),
+        supports_provider_features: false,
+        supports_model_catalog: false,
+        ..make_custom_compatible_provider()
+    };
+
+    let reasoning = "the tests live under crates, list them first";
+    let messages = vec![
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "list the test files".to_string(),
+                cache_control: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        },
+        Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Reasoning {
+                    text: reasoning.to_string(),
+                },
+                ContentBlock::ToolUse {
+                    id: "call_1".to_string(),
+                    name: "bash".to_string(),
+                    input: serde_json::json!({"command": "ls crates"}),
+                    thought_signature: None,
+                },
+            ],
+            timestamp: None,
+            tool_duration_ms: None,
+        },
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "call_1".to_string(),
+                content: "jcode-base\njcode-tui".to_string(),
+                is_error: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        },
+    ];
+
+    assert!(
+        OpenRouterProvider::messages_carry_reasoning(&messages),
+        "history with a stored Reasoning block must unlock replay"
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let mut stream = provider
+            .complete(&messages, &[], "", None)
+            .await
+            .expect("fake chat request should start");
+        while let Some(event) = stream.next().await {
+            if event.is_err() {
+                break;
+            }
+        }
+    });
+
+    let request = request_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("capture fake provider request");
+    let body = parse_captured_request_body(&request);
+    let assistant = body
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .and_then(|msgs| {
+            msgs.iter()
+                .find(|m| m.get("role").and_then(|v| v.as_str()) == Some("assistant"))
+        })
+        .expect("request should carry the assistant turn");
+    assert_eq!(
+        assistant.get("reasoning_content").and_then(|v| v.as_str()),
+        Some(reasoning),
+        "the model's own thinking must be replayed, not dropped or filled: {assistant}"
+    );
+}
+
+/// A display-only trace is not proof that the route accepts the field, so it
+/// must not unlock replay on its own.
+#[test]
+fn reasoning_trace_alone_does_not_unlock_replay() {
+    let messages = vec![
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ReasoningTrace {
+                text: "history only".to_string(),
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        },
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "hello".to_string(),
+                cache_control: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        },
+    ];
+    assert!(!OpenRouterProvider::messages_carry_reasoning(&messages));
+}
+
+/// A bare interrupted reasoning-only turn is not a replay target: unlocking the
+/// field from it would keep an assistant message with empty content, which the
+/// issue #321 guard exists to prevent.
+#[test]
+fn reasoning_only_turn_does_not_unlock_replay() {
+    let messages = vec![
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Reasoning {
+                text: "thinking, then the stream died".to_string(),
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        },
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "carry on".to_string(),
+                cache_control: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        },
+    ];
+    assert!(!OpenRouterProvider::messages_carry_reasoning(&messages));
+}

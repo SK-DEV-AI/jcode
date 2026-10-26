@@ -908,6 +908,35 @@ impl OpenRouterProvider {
         true
     }
 
+    /// Does this conversation already hold reasoning that the current route
+    /// produced, on an assistant turn that has something to replay it with?
+    ///
+    /// Such a route accepts the field back, so stored reasoning can be replayed
+    /// instead of erased between tool turns. The turn must also carry text or a
+    /// tool call: a bare interrupted reasoning-only turn is not a replay target
+    /// and must keep its existing treatment (dropped, or emptied with a
+    /// reasoning field) so the "content or tool_calls" guard from issue #321 is
+    /// never weakened.
+    pub(crate) fn messages_carry_reasoning(messages: &[Message]) -> bool {
+        messages.iter().any(|message| {
+            if message.role != Role::Assistant {
+                return false;
+            }
+            let has_reasoning = message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Reasoning { .. }));
+            if !has_reasoning {
+                return false;
+            }
+            message.content.iter().any(|block| match block {
+                ContentBlock::ToolUse { .. } => true,
+                ContentBlock::Text { text, .. } => !text.trim().is_empty(),
+                _ => false,
+            })
+        })
+    }
+
     fn profile_supports_reasoning_effort(profile_id: Option<&str>) -> bool {
         matches!(profile_id, Some(id) if id.eq_ignore_ascii_case("deepseek"))
     }
