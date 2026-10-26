@@ -228,11 +228,19 @@ fi
 # Raised 8000 -> 10000 on 2026-10-24, deliberately and once. The measured value
 # had reached 7895 of 8000: a ceiling you hover at is not a signal, it just makes
 # every doc edit fail the gate. 8000 was chosen for a 200k window; the session now
-# runs a 1M route, where 10000 is still under 1% of context. This is not licence to
-# grow: the corpus was 32850 before this gate existed, and history still belongs in
-# docs/history/ rather than in these six files.
+# runs a 1M route, where 10000 is still under 1% of context.
+#
+# 2026-10-26, user order: "why make a budget for handoffs? every handoff is not
+# the same." Correct — the size of a handoff is a property of how much actually
+# changed, so 10000 is a TARGET (NOTE when exceeded) and 15000 is the CEILING
+# (FAIL), i.e. 7.5% of a 200k window. Trimming good handoff content to shave 16
+# tokens is the over-engineering this change removes; letting the set drift back
+# to 32k is what the FAIL still prevents. Same for the per-file caps: 5000 warns,
+# 8000 fails.
 BUDGET_MAX=10000
+BUDGET_CEILING=15000
 SINGLE_MAX=5000
+SINGLE_CEILING=8000
 RE_ORIENT="$DOCS/ORIENT.md"
 RE_STATE="$DOCS/STATE.md"
 RE_COMPACT="$DOCS/COMPACT.md"
@@ -280,26 +288,36 @@ TOTAL=$(( T_ORIENT + T_STATE + T_COMPACT + T_POSITION + T_INDEX + T_REMAINING ))
 BREAKDOWN="ORIENT $T_ORIENT + STATE $T_STATE + COMPACT $T_COMPACT + POSITION $T_POSITION + INDEX $T_INDEX + REMAINING-0b $T_REMAINING"
 RE_FAIL=0
 
-if [ "$TOTAL" -gt "$BUDGET_MAX" ]; then
-    echo "FAIL: re-entry cost $TOTAL tokens exceeds the $BUDGET_MAX budget by $((TOTAL - BUDGET_MAX)):"
+if [ "$TOTAL" -gt "$BUDGET_CEILING" ]; then
+    echo "FAIL: re-entry cost $TOTAL tokens exceeds the $BUDGET_CEILING ceiling by $((TOTAL - BUDGET_CEILING)):"
     echo "      $BREAKDOWN"
     echo "      -> move history out of the live section (docs/history/), do not delete it."
     RE_FAIL=1
+elif [ "$TOTAL" -gt "$BUDGET_MAX" ]; then
+    echo "NOTE: re-entry cost $TOTAL tokens is $((TOTAL - BUDGET_MAX)) over the $BUDGET_MAX target (ceiling $BUDGET_CEILING)."
+    echo "      $BREAKDOWN"
+    echo "      Not a failure: a big handoff is a big day. Trim only if the extra text is HISTORY."
 fi
 
 for pair in "ORIENT.md:$T_ORIENT" "STATE.md:$T_STATE" "COMPACT.md:$T_COMPACT" \
             "POSITION.md:$T_POSITION" "INDEX.md:$T_INDEX"; do
     name="${pair%%:*}"
     cost="${pair##*:}"
-    if [ "$cost" -gt "$SINGLE_MAX" ]; then
-        echo "FAIL: $name alone is $cost tokens, over the $SINGLE_MAX single-file cap by $((cost - SINGLE_MAX))."
+    if [ "$cost" -gt "$SINGLE_CEILING" ]; then
+        echo "FAIL: $name alone is $cost tokens, over the $SINGLE_CEILING single-file ceiling by $((cost - SINGLE_CEILING))."
         echo "      -> split the live head (kept) from the ledger (moved to docs/history/)."
         RE_FAIL=1
+    elif [ "$cost" -gt "$SINGLE_MAX" ]; then
+        echo "NOTE: $name alone is $cost tokens, over the $SINGLE_MAX single-file target (ceiling $SINGLE_CEILING)."
     fi
 done
 
 if [ "$RE_FAIL" = "0" ]; then
-    echo "OK: re-entry cost $TOTAL tokens of $BUDGET_MAX ($BREAKDOWN)"
+    if [ "$TOTAL" -gt "$BUDGET_MAX" ]; then
+        echo "OK: re-entry cost $TOTAL tokens, under the $BUDGET_CEILING ceiling (target $BUDGET_MAX exceeded, advisory): $BREAKDOWN"
+    else
+        echo "OK: re-entry cost $TOTAL tokens of $BUDGET_MAX ($BREAKDOWN)"
+    fi
 else
     FAIL=1
 fi
