@@ -7764,11 +7764,14 @@ fn r8audit_vectorless_row_score_independent_of_other_vectors() {
     );
 }
 
-// --- contradiction_shape value gate (audit P-2b, 2026-10-24) -----------------
+// --- contradiction_shape value gate (audit P-2b, 2026-10-24; unit test 2026-10-25) ---
 // The live store had 17 `contradicts` pairs and none was a contradiction: every
 // one was two phrasings of one fact, or one side naming an extra detail. The
-// gate now demands a NUMERIC replacement on both sides. These tests pin the
-// three shapes the live data produced, so the gate cannot drift back.
+// 2026-10-24 fix demanded a NUMERIC token on both sides — and that was still
+// too weak: 12 fresh false pairs appeared in 21 h of normal writes, every one a
+// duplicate with an incidental second number. The gate now demands a VALUE
+// CONFLICT ON A SHARED UNIT (`30s` vs `480s`, `port 8080` vs `port 9090`).
+// These tests pin both directions, so the gate cannot drift back either way.
 
 #[test]
 fn contradiction_shape_fires_on_a_numeric_value_replaced_on_both_sides() {
@@ -7821,6 +7824,89 @@ fn contradiction_shape_still_requires_a_shared_predicate() {
         "vpn east 04 is the approved gateway",
         "printer queue 09 is offline since yesterday",
     ));
+}
+
+#[test]
+fn contradiction_shape_clears_a_paraphrase_naming_a_number_on_each_side() {
+    // The live shape (2026-10-25, all 12 fresh pairs): the same fact written
+    // twice, word order changed, and each side happens to carry a number that
+    // the other does not. Nothing was REPLACED — `100 requests/month` and
+    // `10 requests/minute` are both present on both sides — so the second
+    // number is a new detail, not a conflicting value. The old numeric gate
+    // fired here and labelled two healthy rows CONTESTED.
+    assert!(!MemoryManager::contradiction_shape(
+        "free tier is 100 requests per month and 10 per minute, seat availability needs the paid plan",
+        "free tier confirmed: 10 requests per minute and 100 requests per month",
+    ));
+    // Same shape with the extra number carrying its own unit (a 403 status).
+    assert!(!MemoryManager::contradiction_shape(
+        "free tier is 100 requests per month and 10 per minute",
+        "free tier is 100 requests per month and 10 per minute; seat availability answers 403 plan required",
+    ));
+    // THE DISCRIMINATING CASE, and the exact shape all 12 live pairs had: BOTH
+    // sides carry a number the other lacks (`403` vs `300`), so the old
+    // "a numeric token on each side" gate fired, yet no unit conflicts — the
+    // shared unit `requests` holds `100` on both sides, so nothing was
+    // replaced. Without this case the test passes on the broken gate too.
+    assert!(!MemoryManager::contradiction_shape(
+        "free tier is 100 requests per month and 10 per minute; seat availability answers 403 plan required",
+        "free tier is 100 requests per month and 10 per minute; third party docs claim 300 requests per month",
+    ));
+}
+
+#[test]
+fn contradiction_shape_fires_on_a_bare_number_under_a_named_unit() {
+    // A bare number has no unit of its own, so the old gate saw two unrelated
+    // details. The unit comes from the neighbouring word: the same attribute
+    // (`port`, `memory`) holds two different values, which IS a replacement.
+    assert!(MemoryManager::contradiction_shape(
+        "the service listens on port 8080",
+        "the service listens on port 9090",
+    ));
+    assert!(MemoryManager::contradiction_shape(
+        "the daemon caps memory at 512 mb",
+        "the daemon caps memory at 2048 mb",
+    ));
+}
+
+#[test]
+fn contradiction_value_conflict_reports_the_unit_and_both_value_sets() {
+    let conflict = MemoryManager::contradiction_value_conflict(
+        "the stream fails at the default 30s timeout",
+        "the stream timeout was raised to 480s",
+    )
+    .expect("a replaced value must be reported, not merely inferred");
+    assert_eq!(conflict.0, "s", "the unit is what makes the two numbers comparable");
+    assert_eq!(conflict.1, vec!["30".to_string()]);
+    assert_eq!(conflict.2, vec!["480".to_string()]);
+    // No shared unit with disjoint values ⇒ no conflict, and no edge: the
+    // second row names a value for a unit the first never uses.
+    assert!(MemoryManager::contradiction_value_conflict(
+        "free tier is 100 requests per month",
+        "seat availability needs the paid plan",
+    )
+    .is_none());
+    // Residual, accepted and pinned so nobody "fixes" it into silence: two
+    // DIFFERENT quantities that share one unit word (`requests/month` vs
+    // `requests/minute`) do conflict here, because the noun `requests` carries
+    // 100 on one side and 10 on the other. That is the cost of not doing
+    // entity/attribute normalization (P-2c). It is acceptable because the live
+    // false pairs all repeat BOTH numbers on BOTH sides (the paraphrase case
+    // above), so they never reach this branch.
+    assert_eq!(
+        MemoryManager::contradiction_value_conflict(
+            "free tier is 100 requests per month",
+            "free tier is 10 requests per minute",
+        )
+        .map(|(unit, old, new)| (unit, old, new)),
+        Some(("requests".to_string(), vec!["100".to_string()], vec!["10".to_string()]))
+    );
+    // A commit id is not a value: digits followed by hex letters are skipped.
+    assert!(MemoryManager::contradiction_value_conflict(
+        "deploy runs from the sync worktree tip",
+        "deploy runs from the sync worktree at 968dcda59",
+    )
+    .is_none());
 }
 
 // --- memory import: restore, do not re-derive (2026-10-25, harness C4) ------

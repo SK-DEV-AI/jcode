@@ -1119,7 +1119,7 @@ impl MemoryManager {
         // contradiction DETECTION stays out (Z4's job); this only wires the
         // ALREADY-DETECTED similarity signal to the ALREADY-EXISTING edge.
         // Fail-open: without embeddings the scan is skipped (plain add).
-        if let Some(rival_id) = Self::find_contradiction_candidate(
+        if let Some((rival_id, (unit, old_values, new_values))) = Self::find_contradiction_candidate(
             graph,
             &entry,
             Self::UPDATE_SIMILARITY_THRESHOLD,
@@ -1132,8 +1132,10 @@ impl MemoryManager {
             let entry_id = entry.id.clone();
             let id = graph.add_memory(entry);
             graph.mark_contradiction(&id, &rival_id);
+            // Log the EVIDENCE, not the inference: which attribute carried
+            // which values is the only thing a later audit can check.
             crate::logging::info(&format!(
-                "memory contradiction marked: {entry_id} vs {rival_id} (high similarity, no update signal)"
+                "memory contradiction marked: {entry_id} vs {rival_id} (unit `{unit}`: {old_values:?} vs {new_values:?})"
             ));
             return id;
         }
@@ -1341,13 +1343,13 @@ impl MemoryManager {
         entry: &MemoryEntry,
         threshold: f32,
         embed: &dyn Fn(&str) -> Option<Vec<f32>>,
-    ) -> Option<String> {
+    ) -> Option<(String, (String, Vec<String>, Vec<String>))> {
         let active_model = crate::embedding_backend::active_model_id();
         let incoming_vec: Vec<f32> = match entry.embedding.as_deref() {
             Some(stored) if entry.effective_embedding_model() == active_model => stored.to_vec(),
             _ => embed(&entry.content)?,
         };
-        let mut best: Option<(String, f32)> = None;
+        let mut best: Option<(String, f32, (String, Vec<String>, Vec<String>))> = None;
         for candidate in graph.active_memories() {
             if candidate.id == entry.id || candidate.category != entry.category {
                 continue;
@@ -1382,39 +1384,53 @@ impl MemoryManager {
             if Self::detect_update(&candidate.content, &entry.content) {
                 continue;
             }
+            let Some(conflict) = Self::contradiction_value_conflict(&candidate.content, &entry.content)
+            else {
+                continue;
+            };
             if !Self::contradiction_shape(&candidate.content, &entry.content) {
                 continue;
             }
             let replace = match &best {
-                Some((_, best_sim)) => similarity > *best_sim,
+                Some((_, best_sim, _)) => similarity > *best_sim,
                 None => true,
             };
             if replace {
-                best = Some((candidate.id.clone(), similarity));
+                best = Some((candidate.id.clone(), similarity, conflict));
             }
         }
-        best.map(|(id, _)| id)
+        best.map(|(id, _, conflict)| (id, conflict))
     }
 
     /// Lexical half of the contradiction shape (no model): the pair shares
     /// the predicate (anchor coverage, same gate as `detect_update` gate
-    /// (b)), each side has content the other lacks (gate (c): a value was
-    /// REPLACED, not restated or extended), AND **both** sides carry a
-    /// replaced VALUE token — a numeric run. Marker verbs are NOT required —
-    /// their absence is exactly what routes here instead of the update leg.
-    /// The value-token gate is the precision half: without it, same-predicate
-    /// restatements (three probe rows about one topic: high anchor + prose
-    /// novelty like `user`/`distilled`/`tool` + `alpha`) false-flag as
-    /// contradictions and withhold live rows from recall.
+    /// (b)), each side has content the other lacks (gate (c)), AND at least
+    /// one **attribute carries disjoint values on the two sides** — the
+    /// unit-anchored test in [`Self::contradiction_value_conflict`].
     ///
-    /// Both-sides is load-bearing (2026-10-24, audit P-2b): a number on ONE
-    /// side is a detail being added. In the live store all 17 `contradicts`
-    /// pairs were that shape or a pure paraphrase — one side naming a branch,
-    /// a port, a commit, or a date — and none was a contradiction, yet every
-    /// one of them barred BOTH rows from recall. A real replacement differs
-    /// numerically on both sides (`30s` vs `480s`). Pure-prose novelty alone
-    /// still never fires. The H-006 guard pair stays distinct via the
-    /// same-predicate anchor gate.
+    /// Marker verbs are NOT required — their absence is exactly what routes
+    /// here instead of the update leg. The value test is the precision half.
+    ///
+    /// HISTORY (2026-10-24 → 2026-10-25), so nobody restores the weak gate:
+    /// the first version required only "each side has a differing numeric
+    /// token". That is satisfied by a pair whose extra details happen to
+    /// contain any two different numbers, which is the shape of a historian
+    /// paraphrase, not of a replacement. Measured on the live store: 12 false
+    /// pairs in 21 h of normal writes, every one of them recorded in BOTH
+    /// directions and every one of them a duplicate (`100 requests/month` vs
+    /// `10 requests/minute and 100 requests/month`, where the second row also
+    /// names an unrelated `403` — a number on each side, nothing replaced).
+    /// The old gate also read `port 8080` → `port 9090` as two distinct
+    /// details, because a bare number has no unit of its own.
+    ///
+    /// The unit test fixes both directions of that error: it fires on
+    /// `30s`→`480s`, `8080`/`9090` (unit `port`), `512 mb`→`2048 mb`, and it
+    /// stays silent for all 12 live paraphrase pairs. It is STRICTLY narrower
+    /// than the old gate, so it can only remove false accusations — it can
+    /// never start withholding a row that was visible before.
+    /// Residual, accepted: this is not entity/attribute/value normalization
+    /// (P-2c, a model job). Two sides stating different attributes with the
+    /// same unit name still need that.
     pub(crate) fn contradiction_shape(old_content: &str, new_content: &str) -> bool {
         let old_tokens = Self::update_content_tokens(old_content);
         let new_tokens = Self::update_content_tokens(new_content);
@@ -1434,28 +1450,91 @@ impl MemoryManager {
         if old_minus_new.is_empty() || new_minus_old.is_empty() {
             return false;
         }
-        // Value-token precision gate: the replaced token on EACH side must be
-        // value-shaped. A value token is a numeric run — the tokenizer splits
-        // on every non-alphanumeric character, so `vpn-east-04` arrives as
-        // `vpn`/`east`/`04` and `30s` as `30s`; a token can never contain `-`
-        // or `.` here (the old `contains('-')`/`contains('.')` clauses were
-        // dead code that read as if compound nouns counted as values).
-        //
-        // Both sides are required (2026-10-24, audit P-2b): a number on ONE
-        // side only is a detail being added — the live evidence was 17/17
-        // flagged pairs where the extra side merely named a branch, a port, a
-        // commit, or a date — not a value being replaced. A real replacement
-        // differs numerically on both sides (`30s` vs `300s`).
-        // Residual, accepted: two-sided true statements about the same subject
-        // (`fails at the default 30s` vs `timeout raised to 300s`) still fire;
-        // that needs entity/attribute/value normalization (P-2c), not a token
-        // rule.
-        let has_value_token = |tokens: &[&&str]| {
-            tokens
+        Self::contradiction_value_conflict(old_content, new_content).is_some()
+    }
+
+    /// `(value, unit)` pairs for a content-token stream.
+    ///
+    /// A token that carries digits AND trailing letters is its own unit
+    /// (`30s` → (`30`, `s`), `512mb` → (`512`, `mb`)); a bare number takes the
+    /// nearest FOLLOWING alphabetic token as its unit (`port 8080` →
+    /// (`8080`, `port`)), falling back to the nearest PRECEDING one. A number
+    /// with no alphabetic neighbour at all is skipped — there is nothing to
+    /// compare it against, and guessing is how the old gate produced its false
+    /// contradictions. Stopwords never appear here (`update_content_tokens`
+    /// drops them), so `04 is the approved` anchors on `approved`, not `is`.
+    fn contradiction_value_units(tokens: &[String]) -> Vec<(String, String)> {
+        let is_alpha = |tok: &String| tok.chars().all(|c| c.is_ascii_alphabetic());
+        let mut out = Vec::new();
+        for (idx, tok) in tokens.iter().enumerate() {
+            let digits: String = tok.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.is_empty() {
+                continue;
+            }
+            let suffix: String = tok.chars().skip_while(|c| c.is_ascii_digit()).collect();
+            if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_alphabetic()) {
+                out.push((digits, suffix));
+                continue;
+            }
+            if digits.len() != tok.len() {
+                // Digits followed by something that is neither a unit nor a
+                // clean run (`968dcda59`): a commit id, not a value.
+                continue;
+            }
+            let next = tokens[idx + 1..tokens.len().min(idx + 3)]
                 .iter()
-                .any(|tok| tok.chars().any(|c| c.is_ascii_digit()))
-        };
-        has_value_token(&old_minus_new) && has_value_token(&new_minus_old)
+                .find(|candidate| is_alpha(candidate));
+            let prev = tokens[idx.saturating_sub(3)..idx]
+                .iter()
+                .rev()
+                .find(|candidate| is_alpha(candidate));
+            if let Some(unit) = next.or(prev) {
+                out.push((digits, unit.clone()));
+            }
+        }
+        out
+    }
+
+    /// The replaced-VALUE test: `Some((unit, old_values, new_values))` when one
+    /// attribute carries values on both sides that do not intersect, i.e. the
+    /// same slot was given two different numbers.
+    ///
+    /// This is the difference between a duplicate and a contradiction. A
+    /// paraphrase either restates the same numbers or adds a detail with a
+    /// unit the other side does not use; a replacement reuses the unit and
+    /// changes the number. Both value sets are returned (sorted) so the caller
+    /// can log exactly what was compared instead of asserting an inference.
+    pub(crate) fn contradiction_value_conflict(
+        old_content: &str,
+        new_content: &str,
+    ) -> Option<(String, Vec<String>, Vec<String>)> {
+        let mut old_units: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+            std::collections::BTreeMap::new();
+        for (value, unit) in
+            Self::contradiction_value_units(&Self::update_content_tokens(old_content))
+        {
+            old_units.entry(unit).or_default().insert(value);
+        }
+        let mut new_units: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+            std::collections::BTreeMap::new();
+        for (value, unit) in
+            Self::contradiction_value_units(&Self::update_content_tokens(new_content))
+        {
+            new_units.entry(unit).or_default().insert(value);
+        }
+        for (unit, old_values) in &old_units {
+            let Some(new_values) = new_units.get(unit) else {
+                continue;
+            };
+            if old_values.is_disjoint(new_values) {
+                return Some((
+                    unit.clone(),
+                    old_values.iter().cloned().collect(),
+                    new_values.iter().cloned().collect(),
+                ));
+            }
+        }
+        None
     }
 
     /// Insert or update a memory with a stable ID in the project graph.
