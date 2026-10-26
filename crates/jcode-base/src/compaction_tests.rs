@@ -351,10 +351,35 @@ fn test_context_usage_prefers_observed_tokens() {
     assert!(manager.effective_token_count_with(&messages) >= 900);
 }
 
+/// A manager whose token window is NOT re-capped by the operator's live
+/// `~/.jcode/config.toml`.
+///
+/// `CompactionManager::with_budget` calls `refresh_context_cap`, which reads
+/// `[compaction] max_context_tokens` from the live config and clamps the window
+/// to it. That is correct behaviour for a real session and poison for a test
+/// that asserts an ABSOLUTE threshold (`reactive_threshold_tokens = 200_000`,
+/// `proactive_floor_tokens = 150_000`) against a chosen 1M window: on a machine
+/// that sets a 150k cap the window silently becomes 150k and the assertion
+/// measures something else. These fields are set directly, which also skips
+/// `record_budget_shrink`, so the shrink rescue cannot fire mid-test.
+fn manager_with_uncapped_budget(budget: usize) -> CompactionManager {
+    let mut manager = CompactionManager::new();
+    set_uncapped_budget(&mut manager, budget);
+    manager
+}
+
+/// `set_budget` minus the live-config re-read, for a test that changes the
+/// window mid-scenario (e.g. 1M -> 200k) and still needs the chosen value.
+fn set_uncapped_budget(manager: &mut CompactionManager, budget: usize) {
+    manager.compaction_config.max_context_tokens = 0;
+    manager.model_token_budget = budget;
+    manager.token_budget = budget;
+}
+
 #[test]
 fn reactive_threshold_accepts_tokens_or_percentage() {
     let _lock = crate::storage::lock_test_env();
-    let mut manager = CompactionManager::new().with_budget(1_000_000);
+    let mut manager = manager_with_uncapped_budget(1_000_000);
     manager.set_mode(crate::config::CompactionMode::Reactive);
     manager.compaction_config.reactive_threshold = 0.80;
     manager.compaction_config.reactive_threshold_tokens = 200_000;
@@ -1193,7 +1218,7 @@ fn test_persisted_state_round_trip_preserves_compacted_view() {
 
 #[test]
 fn test_context_usage_with_both_estimate_and_observed() {
-    let mut manager = CompactionManager::new().with_budget(200_000);
+    let mut manager = manager_with_uncapped_budget(200_000);
     // Build messages totalling ~50k chars = ~12.5k token estimate
     let mut messages = Vec::new();
     for i in 0..50 {
@@ -1384,7 +1409,7 @@ fn max_context_tokens_zero_means_no_cap() {
 #[test]
 fn proactive_floor_accepts_tokens_or_percentage() {
     let _lock = crate::storage::lock_test_env();
-    let mut manager = CompactionManager::new().with_budget(1_000_000);
+    let mut manager = manager_with_uncapped_budget(1_000_000);
     manager.compaction_config = crate::config::CompactionConfig::default();
     manager.turns_since_last_compact = 10;
     manager.token_history = [100_000, 120_000, 149_999].into_iter().collect();
@@ -1399,7 +1424,7 @@ fn proactive_floor_accepts_tokens_or_percentage() {
     assert!(!manager.anti_signals_block(&[]));
 
     manager.compaction_config.proactive_floor_tokens = 150_000;
-    manager.set_budget(200_000);
+    set_uncapped_budget(&mut manager, 200_000);
     manager.update_observed_input_tokens(79_999);
     assert!(manager.anti_signals_block(&[]));
     manager.update_observed_input_tokens(80_000);
@@ -2216,20 +2241,56 @@ async fn budget_shrink_drops_only_excess_and_keeps_the_summary() {
     });
 }
 
-/// The normal (non-shrink) case must be untouched: ordinary critical pressure
-/// still hard-compacts, because the fix must never be worse than today there.
+/// Ordinary critical pressure (NO budget change) must also summarize instead of
+/// dropping.
+///
+/// This replaces the old `ordinary_critical_pressure_still_hard_compacts`
+/// contract. Once `[compaction] max_context_tokens` caps a large window
+/// (2026-10-26), the critical line is reachable on ordinary growth, and an
+/// un-summarized drop there is the 2026-10-17 behaviour: messages DELETED, no
+/// summary. A provider that CAN summarize must therefore never reach the drop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ordinary_critical_pressure_still_hard_compacts() {
+async fn ordinary_critical_pressure_summarizes_instead_of_dropping() {
     with_isolated_compaction_config(|| {
         let mut manager = CompactionManager::new().with_budget(200_000);
         let messages = oversized_transcript(&mut manager, 40, 5_000);
         manager.update_observed_input_tokens(195_000);
+        assert!(
+            manager.context_usage_with(&messages) >= CRITICAL_THRESHOLD,
+            "precondition: an untouched budget must be able to strand us above critical"
+        );
 
         let provider: Arc<dyn Provider> = Arc::new(MockSummarizingProvider);
         let action = manager.ensure_context_fits(&messages, provider);
+        assert_eq!(
+            action,
+            CompactionAction::BackgroundStarted {
+                trigger: CRITICAL_RESCUE_TRIGGER.to_string()
+            },
+            "critical pressure with a summarizing provider must summarize, not drop"
+        );
         assert!(
-            matches!(action, CompactionAction::HardCompacted(_)),
-            "no shrink recorded → today's behaviour must be unchanged, got {action:?}"
+            manager.compacted_count() > 0,
+            "messages must be summarized into the summary"
+        );
+
+        let api_messages = manager.messages_for_api_with(&messages);
+        match &api_messages[0].content[0] {
+            ContentBlock::Text { text, .. } => {
+                assert!(
+                    text.contains("RESCUE SUMMARY of prior work"),
+                    "the summary must be the provider's real summary, not a drop marker: {text}"
+                );
+                assert!(
+                    !text.contains("Emergency compaction"),
+                    "no drop-only emergency marker may be emitted"
+                );
+            }
+            other => panic!("expected a text summary block, got {other:?}"),
+        }
+        assert!(
+            manager.context_usage_with(&messages) < CRITICAL_THRESHOLD,
+            "the summary must bring the context back under the critical threshold"
         );
     });
 }

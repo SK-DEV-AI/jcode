@@ -50,6 +50,12 @@ const HARD_THRESHOLD_PENDING_POLL_MS: u64 = 50;
 /// the event stream, persisted state, and log lines.
 const SHRINK_RESCUE_TRIGGER: &str = "budget_shrink";
 
+/// Trigger label recorded for a compaction taken at the CRITICAL line on a
+/// transcript that was not stranded by a budget change. Distinct from
+/// `budget_shrink` so the logs say which rescue ran: the cap makes this path
+/// reachable on ordinary growth, which it never was under a 1M window.
+const CRITICAL_RESCUE_TRIGGER: &str = "critical_rescue";
+
 /// Hard ceiling on how long a budget-shrink rescue may block the caller before
 /// falling back to the emergency drop. One-time cost of a model switch, so it
 /// is generous rather than snappy: the alternative on timeout is losing the
@@ -1253,6 +1259,11 @@ impl CompactionManager {
                         "[compaction] Context still at {:.1}% after waiting for in-flight compaction; escalating to hard compact",
                         post_wait_usage * 100.0,
                     ));
+                    if let Some(action) =
+                        self.rescue_then_drop_at_critical(all_messages, provider.clone())
+                    {
+                        return action;
+                    }
                     match self.hard_compact_with(all_messages) {
                         Ok(dropped) => {
                             let post_usage = self.context_usage_with(all_messages);
@@ -1277,6 +1288,11 @@ impl CompactionManager {
                     usage * 100.0,
                     CRITICAL_THRESHOLD * 100.0,
                 ));
+                if let Some(action) =
+                    self.rescue_then_drop_at_critical(all_messages, provider.clone())
+                {
+                    return action;
+                }
                 match self.hard_compact_with(all_messages) {
                     Ok(dropped) => {
                         let post_usage = self.context_usage_with(all_messages);
@@ -1381,8 +1397,6 @@ impl CompactionManager {
         provider: Arc<dyn Provider>,
         previous_budget: usize,
     ) -> ShrinkRescueOutcome {
-        let started = Instant::now();
-
         if !provider.supports_compaction() {
             crate::logging::warn(&format!(
                 "[compaction/budget-shrink] provider {} does not support compaction; falling back to the emergency drop",
@@ -1417,6 +1431,122 @@ impl CompactionManager {
             };
         }
 
+        // The bounded pass loop lives in `chained_summarize_passes` so the
+        // critical-line rescue runs the identical machinery.
+        self.chained_summarize_passes(
+            all_messages,
+            provider,
+            SHRINK_RESCUE_TRIGGER,
+            "budget-shrink",
+        )
+    }
+
+    /// The critical line, summarized instead of dropped, then drop the excess.
+    ///
+    /// `hard_compact_with` deletes messages with NO summary: everything the
+    /// summarizer would have preserved is gone. That is the path that already
+    /// cost this project 1336 messages on 2026-10-17, and the reason a context
+    /// cap was avoided afterwards. So before that path runs, try the same
+    /// bounded chained summary the budget-shrink rescue uses. If the summary
+    /// lands us under the critical line there is nothing to drop; if it does
+    /// not, the caller's drop proceeds on top of the summary and therefore
+    /// takes only the excess.
+    ///
+    /// `Some(action)` means a summary was applied and nothing needs dropping.
+    /// `None` means "carry on with your ordinary drop", i.e. today's behaviour,
+    /// so no failure mode here can be worse than before.
+    fn rescue_then_drop_at_critical(
+        &mut self,
+        all_messages: &[Message],
+        provider: Arc<dyn Provider>,
+    ) -> Option<CompactionAction> {
+        match self.summarize_before_critical_drop(all_messages, provider) {
+            ShrinkRescueOutcome::SummaryApplied {
+                messages_summarized,
+                passes,
+                duration_ms,
+            } => {
+                let post_usage = self.context_usage_with(all_messages);
+                crate::logging::warn(&format!(
+                    "[compaction/critical-rescue] summarized {} message(s) over {} pass(es) in {}ms at the critical line; context now at {:.1}%{}",
+                    messages_summarized,
+                    passes,
+                    duration_ms,
+                    post_usage * 100.0,
+                    if post_usage >= CRITICAL_THRESHOLD {
+                        " — still over, dropping only the excess on top of the summary"
+                    } else {
+                        ""
+                    },
+                ));
+                if post_usage < CRITICAL_THRESHOLD {
+                    // Same action shape the budget-shrink rescue reports, so
+                    // callers keep their existing hooks and UI notices.
+                    return Some(CompactionAction::BackgroundStarted {
+                        trigger: CRITICAL_RESCUE_TRIGGER.to_string(),
+                    });
+                }
+                None
+            }
+            ShrinkRescueOutcome::NotNeeded { reason } => {
+                crate::logging::info(&format!(
+                    "[compaction/critical-rescue] no rescue needed ({reason})"
+                ));
+                None
+            }
+            ShrinkRescueOutcome::FellBack { reason } => {
+                crate::logging::error(&format!(
+                    "[compaction/critical-rescue] FELL BACK to the emergency drop without summarizing: {reason}"
+                ));
+                None
+            }
+        }
+    }
+
+    /// Prechecks for the critical-line rescue, then the shared pass loop.
+    fn summarize_before_critical_drop(
+        &mut self,
+        all_messages: &[Message],
+        provider: Arc<dyn Provider>,
+    ) -> ShrinkRescueOutcome {
+        if !provider.supports_compaction() {
+            return ShrinkRescueOutcome::FellBack {
+                reason: format!("provider {} does not support compaction", provider.name()),
+            };
+        }
+        let active = self.active_messages(all_messages).len();
+        if active <= RECENT_TURNS_TO_KEEP {
+            return ShrinkRescueOutcome::NotNeeded {
+                reason: format!(
+                    "only {active} active message(s) at the critical line, nothing worth summarizing"
+                ),
+            };
+        }
+        self.chained_summarize_passes(
+            all_messages,
+            provider,
+            CRITICAL_RESCUE_TRIGGER,
+            "critical-rescue",
+        )
+    }
+
+    /// Bounded chained-summarize loop shared by both rescues.
+    ///
+    /// Each pass folds everything but a recent tail into the summary it
+    /// inherits, which is what makes a transcript several times the budget
+    /// tractable: a single pass cuts at `RECENT_TURNS_TO_KEEP` and stops,
+    /// leaving the rest still over. Bounded by `SHRINK_RESCUE_DEADLINE_MS` and
+    /// `SHRINK_RESCUE_MAX_PASSES`; every failure returns
+    /// [`ShrinkRescueOutcome::FellBack`] so the caller falls back to its
+    /// ordinary drop instead of hanging.
+    fn chained_summarize_passes(
+        &mut self,
+        all_messages: &[Message],
+        provider: Arc<dyn Provider>,
+        trigger: &str,
+        log_label: &str,
+    ) -> ShrinkRescueOutcome {
+        let started = Instant::now();
         let mut summarized = 0usize;
         let mut passes = 0usize;
         let mut last_reason = "no summarize pass ran".to_string();
@@ -1424,7 +1554,7 @@ impl CompactionManager {
         while passes < SHRINK_RESCUE_MAX_PASSES {
             if started.elapsed() >= Duration::from_millis(SHRINK_RESCUE_DEADLINE_MS) {
                 crate::logging::error(&format!(
-                    "[compaction/budget-shrink] deadline of {SHRINK_RESCUE_DEADLINE_MS}ms reached after {passes} pass(es); any remaining overage is dropped WITHOUT a summary"
+                    "[compaction/{log_label}] deadline of {SHRINK_RESCUE_DEADLINE_MS}ms reached after {passes} pass(es); any remaining overage is dropped WITHOUT a summary"
                 ));
                 return ShrinkRescueOutcome::FellBack {
                     reason: format!(
@@ -1436,7 +1566,13 @@ impl CompactionManager {
                 break;
             }
 
-            match self.run_one_shrink_summarize_pass(all_messages, provider.clone(), passes) {
+            match self.run_one_shrink_summarize_pass(
+                all_messages,
+                provider.clone(),
+                passes,
+                trigger,
+                log_label,
+            ) {
                 Ok(pass_summarized) => {
                     if pass_summarized == 0 {
                         last_reason = format!("pass {passes} had nothing left to summarize");
@@ -1474,6 +1610,8 @@ impl CompactionManager {
         all_messages: &[Message],
         provider: Arc<dyn Provider>,
         pass: usize,
+        trigger: &str,
+        log_label: &str,
     ) -> Result<usize, String> {
         // An in-flight background compaction summarizes relative to the CURRENT
         // compacted_count. Adopting it is strictly better than aborting it: the
@@ -1502,7 +1640,7 @@ impl CompactionManager {
         let mode_label = self.mode_trigger_label().to_string();
 
         self.pending_cutoff = cutoff;
-        self.pending_trigger = Some(SHRINK_RESCUE_TRIGGER.to_string());
+        self.pending_trigger = Some(trigger.to_string());
 
         self.pending_task = crate::runtime_activity::spawn(async move {
             let result = generate_compaction_artifact(
@@ -1524,7 +1662,7 @@ impl CompactionManager {
 
         let summarized = self.wait_for_pending_shrink_pass(all_messages)?;
         crate::logging::info(&format!(
-            "[compaction/budget-shrink] pass {pass} summarized {summarized} message(s): {}",
+            "[compaction/{log_label}] pass {pass} summarized {summarized} message(s): {}",
             self.last_compaction
                 .as_ref()
                 .map(|event| format!(
