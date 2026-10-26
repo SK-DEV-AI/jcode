@@ -8,7 +8,7 @@
 # $HOME/.jcode/historian.log (UTC timestamp, session id, started/finished with
 # exit code + duration, or skip reason). The nested run's own stdout stays
 # /dev/null (its chatter is not signal); the exit code is the outcome
-# (124 = 300s timeout, 127 = binary missing, 0 = run completed -- NOOP vs
+# (124 = budget timeout, 127 = binary missing, 0 = run completed -- NOOP vs
 # facts-written is decided inside the run, not visible here).
 # Dedup: one lock dir per session under $HOME/.jcode/historian-locks/
 # (mkdir is atomic); N rapid closes -> one run. Locks older than 10 min
@@ -105,11 +105,19 @@ HIST_RETRY_DELAY="${JCODE_HISTORIAN_RETRY_DELAY:-20}"
 # dispatch sets it (hooks.rs:301), suppression reads it (hooks.rs:246).
 # Dedup: atomic mkdir per session -- a second close within the same session
 # logs skip=duplicate-run instead of burning a second 300s model run.
+# Wall-clock budget for one consolidation run, and the lock staleness derived
+# from it (2x). 300 s was measured too tight on 2026-10-26: a worker doing real
+# work (13 todo, 11 batch, 9 memory, 6 bash calls) was still mid-consolidation
+# when the axe fell, and every one of those runs logged an incomplete result.
+# Free-tier calls cost nothing but the window, and partial writes are kept, so
+# the wider bound converts "gave up half-done" into "finished".
+HIST_TIMEOUT="${JCODE_HISTORIAN_TIMEOUT:-600}"
+HIST_STALE_MIN="$(( HIST_TIMEOUT * 2 / 60 ))"
 LOCKDIR="$HOME/.jcode/historian-locks/$JCODE_HOOK_SESSION_ID"
 mkdir -p "$HOME/.jcode/historian-locks" 2>/dev/null || true
 if mkdir "$LOCKDIR" 2>/dev/null; then
   :
-elif [ -n "$(find "$LOCKDIR" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then
+elif [ -n "$(find "$LOCKDIR" -maxdepth 0 -mmin "+$HIST_STALE_MIN" 2>/dev/null)" ]; then
   rmdir "$LOCKDIR" 2>/dev/null || true
   mkdir "$LOCKDIR" 2>/dev/null || { hlog "skip reason=duplicate-run"; exit 0; }
   hlog "stale-lock stolen"
@@ -131,7 +139,7 @@ hlog "started mode=$HIST_MODE bytes=$SESS_BYTES source=$HIST_SOURCE"
 START=$(date +%s)
 # The run detaches (hook must exit 0 fast) and reports its OWN outcome:
 # the subshell inherits HIST_LOG/LOCKDIR/START, logs finished with the
-# timeout exit code (124 = hit the 300s bound, 127 = binary missing),
+# timeout exit code (124 = hit the budget, 127 = binary missing),
 # then releases the lock so a later resume-then-close may consolidate
 # again. The lock only dedups CONCURRENT runs, never future ones.
 # TAIL mode prompt: journal-tail + capped-grep discipline (never bare
@@ -151,14 +159,14 @@ if [ "$HIST_SOURCE" = "crash" ]; then
 fi
 ( CODE=0
   run_hist() {
-    JCODE_HOOKS_DISABLED=1 timeout 300 "$HOME/.jcode/builds/custom" \
+    JCODE_HOOKS_DISABLED=1 timeout "$HIST_TIMEOUT" "$HOME/.jcode/builds/custom" \
       run --parent "$JCODE_HOOK_SESSION_ID" -m "$1" "$HIST_PROMPT" \
       >/dev/null 2>&1
   }
   USED_MODEL="$HIST_MODEL"
   ATTEMPT=0
   # One tier = one model tried up to N times. Returns 0 on success, 2 when the
-  # failure was the 300s timeout (never escalate), 1 when the budget is spent.
+  # failure was the budget timeout (never escalate), 1 when the budget is spent.
   run_tier() {
     local model="$1" tries="$2" i=1
     while :; do
@@ -196,7 +204,7 @@ fi
   fi
   END=$(date +%s)
   if [ "$CODE" -eq 124 ]; then
-    hlog "finished exit=124 dur=$((END - START))s timeout-bounded-incomplete mode=$HIST_MODE source=$HIST_SOURCE model=$USED_MODEL (not a crash: work exceeded the window, partial writes kept)"
+    hlog "finished exit=124 dur=$((END - START))s timeout-bounded-incomplete mode=$HIST_MODE source=$HIST_SOURCE model=$USED_MODEL (not a crash: work exceeded the ${HIST_TIMEOUT}s window, partial writes kept)"
   else
     hlog "finished exit=$CODE dur=$((END - START))s mode=$HIST_MODE source=$HIST_SOURCE model=$USED_MODEL attempts_at_that_tier=$ATTEMPT"
   fi
