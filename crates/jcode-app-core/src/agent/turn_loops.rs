@@ -385,11 +385,20 @@ impl Agent {
                     StreamEvent::ThinkingStart => {
                         // Track start but don't print - wait for ThinkingDone
                         _thinking_start = Some(Instant::now());
+                        // Mark the reasoning region once, then stream its deltas
+                        // inline. One marker per delta turned a normal thought
+                        // (dozens of deltas, none newline-terminated) into a
+                        // wall of repeated markers in the plain stdout printer.
+                        if print_output && crate::config::config().display.show_thinking {
+                            crate::terminal_print!("💭 ");
+                            io::stdout().flush()?;
+                        }
                     }
                     StreamEvent::ThinkingDelta(thinking_text) => {
                         // Display reasoning content only if enabled
                         if print_output && crate::config::config().display.show_thinking {
-                            crate::terminal_println!("💭 {}", thinking_text);
+                            crate::terminal_print!("{}", thinking_text);
+                            io::stdout().flush()?;
                         }
                         // Always capture reasoning text so it can be persisted as a
                         // history-only trace, regardless of provider replay support.
@@ -401,7 +410,13 @@ impl Agent {
                         }
                     }
                     StreamEvent::ThinkingEnd => {
-                        // Don't print here - ThinkingDone has accurate timing
+                        // Close the inline reasoning region before the answer or
+                        // a tool marker starts on the same line.
+                        if print_output && crate::config::config().display.show_thinking {
+                            println!();
+                            io::stdout().flush()?;
+                        }
+                        // Don't print timing here - ThinkingDone has accurate timing
                         _thinking_start = None;
                     }
                     StreamEvent::ThinkingDone { duration_secs } => {
