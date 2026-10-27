@@ -1,4 +1,5 @@
 use super::*;
+use crate::tui::ui::viewport::{take_prefix_to_width, take_suffix_to_width};
 
 #[test]
 fn test_render_rounded_box_sides_aligned() {
@@ -737,4 +738,125 @@ fn test_configured_palette_recolors_a_real_rendered_frame() {
         render(),
         "the default palette must be a no-op on the rendered frame"
     );
+}
+
+/// Repro for the user-reported "everything renders on one long horizontal
+/// line and gets clipped" bug (screenshot 2026-10-27, 203x45 terminal).
+///
+/// The transcript contained a bullet whose lazy continuation paragraph was
+/// ~290 columns wide while the pane is 203. Every prepared line must fit the
+/// pane width.
+#[test]
+fn repro_long_markdown_continuation_stays_within_pane_width() {
+    let _lock = viewport_snapshot_test_lock();
+    let long = "Code anchors for the harness agent: tools.rs:5 MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY = 512*1024, compaction.rs:1065, turn_execution.rs:1599 TurnTokenUsage, kv_cache_monitor.rs, plus proxy handler.go/usage.go/accounts.go changes (account name + credit in [USAGE], per-model counters, quota-aware Acquire).";
+    let body_text = format!(
+        "Done. Hand-off kit at ~/session-root/work/cc2-cost/:\n\n- Calibration honesty: model vs ledger scale 1.00 (5.1 h) / 0.96 (17 h).\n\n  {long}\n\n- Real prompt distribution (median 88.9k, p90 182k, max 386k) replayed through caps: 80k = -27%, 60k = -36%.\n"
+    );
+    let state = TestState {
+        display_messages: vec![DisplayMessage::assistant(body_text)],
+        messages_version: 1,
+        ..Default::default()
+    };
+    for width in [80u16, 120, 203] {
+        let body = prepare::prepare_body(&state, width, false);
+        let widest = body.wrapped_lines.iter().map(|l| l.width()).max().unwrap_or(0);
+        eprintln!("width={width} widest={widest}");
+        assert!(
+            widest <= width as usize,
+            "prepared line {widest} columns wide exceeds pane width {width}"
+        );
+    }
+}
+
+/// The user-reported "text renders cut off at the right edge, only
+/// horizontally" bug (screenshot 2026-10-27, 203x45 terminal).
+///
+/// `Paragraph` does not wrap: a prepared row wider than the transcript draw
+/// area is clipped mid-word with no ellipsis, which is exactly what the
+/// screenshot showed. `draw_messages` asserts that invariant in test builds, so
+/// this test exists to feed the renderer every content shape that can widen a
+/// row (long prose, an unbreakable token, CJK with no spaces, emoji, a markdown
+/// table, a wide code block, tool output, and a long single-line notice) at
+/// several widths, centered and not.
+#[test]
+fn transcript_rows_never_exceed_the_draw_width_for_any_content_shape() {
+    let _lock = viewport_snapshot_test_lock();
+    let prose = "The compressor keeps the last summary and replays the tail. ".repeat(6);
+    let unbreakable = "https://example.invalid/".to_string()
+        + &"abcdefghij_".repeat(20)
+        + "?q="
+        + &"0123456789".repeat(12);
+    let cjk = "这是一段没有空格的中文文本用来验证换行是否按显示宽度而不是按字符数量计算".repeat(4);
+    let emoji = "🧠🚀🛠️ ".repeat(40);
+    let table = "| col | metric | note |\n|---|---|---|\n| beam | 7/9 pass | summarise, extract, format all pass |\n| laguna | 118B MoE | 8B active, 256K context, agentic coding |\n";
+    let code = format!("```rust\nfn wide() {{ let s = \"{}\"; }}\n```", "x".repeat(240));
+    let assistant = format!(
+        "# Report\n\n{prose}\n\n- bullet with a long tail: {unbreakable}\n\n{cjk}\n\n{emoji}\n\n{table}\n\n{code}\n\nClosing paragraph {prose}\n"
+    );
+    let tool = DisplayMessage::tool(
+        format!("{unbreakable}\n{}", "0123456789 ".repeat(40)),
+        crate::message::ToolCall {
+            id: "wide-tool-output".into(),
+            name: "bash".into(),
+            input: serde_json::json!({"command": "ls"}),
+            intent: Some("list".into()),
+            thought_signature: None,
+        },
+    );
+
+    for width in [80u16, 120, 203] {
+        for centered_mode in [false, true] {
+            let state = TestState {
+                display_messages: vec![
+                    DisplayMessage::user(unbreakable.clone()),
+                    DisplayMessage::assistant(assistant.clone()),
+                    tool.clone(),
+                    DisplayMessage::system(format!("status update {emoji}{cjk}")),
+                ],
+                messages_version: u64::from(width) * 7 + u64::from(centered_mode),
+                centered_mode,
+                suppress_info_widgets: true,
+                ..Default::default()
+            };
+            clear_test_render_state_for_tests();
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 45))
+                    .expect("terminal");
+            // `draw_messages` asserts every visible row fits the draw width in
+            // test builds; a clip shows up here as a panic naming the row.
+            terminal
+                .draw(|frame| draw(frame, &state))
+                .unwrap_or_else(|err| {
+                    panic!("width={width} centered={centered_mode}: draw failed: {err}")
+                });
+        }
+    }
+}
+
+/// The sticky "previous prompt" preview slices a prompt into a head and a tail.
+/// It used to slice by char count, so a CJK prompt (two columns per char)
+/// produced a line roughly twice the pane width, which `Paragraph` clipped at
+/// the right edge with no ellipsis.
+#[test]
+fn prompt_preview_slices_measure_display_columns_not_chars() {
+    let cjk = "这是一段没有空格的中文文本用来验证换行是否按显示宽度而不是按字符数量计算";
+    let head = take_prefix_to_width(cjk, 10);
+    assert!(head.chars().count() <= 5, "head={head:?}");
+    assert!(unicode_width::UnicodeWidthStr::width(head.as_str()) <= 10);
+
+    let tail = take_suffix_to_width(cjk, 10);
+    assert!(tail.chars().count() <= 5, "tail={tail:?}");
+    assert!(unicode_width::UnicodeWidthStr::width(tail.as_str()) <= 10);
+    assert!(cjk.ends_with(&tail), "tail must be a real suffix: {tail:?}");
+
+    let emoji = "🧠🚀🛠️🚀🧠🚀";
+    assert!(unicode_width::UnicodeWidthStr::width(take_prefix_to_width(emoji, 3).as_str()) <= 3);
+    assert!(unicode_width::UnicodeWidthStr::width(take_suffix_to_width(emoji, 3).as_str()) <= 3);
+
+    // ASCII still behaves like a plain char slice.
+    assert_eq!(take_prefix_to_width("abcdef", 3), "abc");
+    assert_eq!(take_suffix_to_width("abcdef", 3), "def");
+    // Zero-width chars never consume budget and never straddle the limit.
+    assert_eq!(take_prefix_to_width("a\u{200b}b", 2), "a\u{200b}b");
 }

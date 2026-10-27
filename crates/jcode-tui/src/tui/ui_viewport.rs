@@ -206,6 +206,38 @@ pub(crate) fn truncate_line_in_place_to_width(line: &mut Line<'static>, max_widt
     line.spans = kept;
 }
 
+/// Longest prefix of `text` that fits `max_width` display columns. Unlike a
+/// char slice, a two-column glyph never straddles the limit.
+pub(crate) fn take_prefix_to_width(text: &str, max_width: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if ch_width > 0 && used.saturating_add(ch_width) > max_width {
+            break;
+        }
+        used = used.saturating_add(ch_width);
+        out.push(ch);
+    }
+    out
+}
+
+/// Longest suffix of `text` that fits `max_width` display columns.
+pub(crate) fn take_suffix_to_width(text: &str, max_width: usize) -> String {
+    let mut out: Vec<char> = Vec::new();
+    let mut used = 0usize;
+    for ch in text.chars().rev() {
+        let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if ch_width > 0 && used.saturating_add(ch_width) > max_width {
+            break;
+        }
+        used = used.saturating_add(ch_width);
+        out.push(ch);
+    }
+    out.reverse();
+    out.into_iter().collect()
+}
+
 /// Remove trailing plain spaces from a line so an appended badge sits exactly
 /// one separator space after the content, regardless of how the source line
 /// was rendered (code block headers end with a space, blockquote lines don't).
@@ -396,6 +428,105 @@ pub(crate) fn reserve_copy_badge_margins(
     }
 }
 
+/// Record a wrapped line that is wider than the area it is drawn into.
+///
+/// Ratatui's `Paragraph` clips an over-wide line instead of wrapping it, so any
+/// mismatch between the width the transcript was prepared at and the width it
+/// is drawn at shows up as text silently vanishing at the right edge — exactly
+/// the shape of the "all text truncated horizontally" reports. The two widths
+/// come from the same geometry, so a mismatch is always a bug; prepared content
+/// alone cannot reveal which side is wrong, so log the numbers (and a sample
+/// line) the first time a live frame disagrees. Rate limited: the condition
+/// repeats on every frame while it lasts.
+fn note_transcript_width_mismatch(prepared: &PreparedChatFrame, draw_width: u16) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+
+    if draw_width == 0 {
+        return;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0);
+    let last = LAST_LOG_MS.load(Ordering::Relaxed);
+    if last != 0 && now_ms.saturating_sub(last) < 5_000 {
+        return;
+    }
+
+    let mut over_count = 0usize;
+    let mut worst: Option<(usize, PreparedSectionKind, String)> = None;
+    // The styled lines are what `Paragraph` actually draws — it does not wrap, it
+    // clips — so they are the authority here; the plain copy is checked too
+    // because a mismatch between the two is itself a defect.
+    for section in prepared.sections.iter() {
+        let styled_len = section.prepared.wrapped_lines.len();
+        let plain_len = section.prepared.wrapped_plain_lines.len();
+        for idx in 0..styled_len + plain_len {
+            // Only the width is measured per line; the text is materialized for
+            // the single worst offender, so a huge transcript stays cheap.
+            let width = if idx < styled_len {
+                section.prepared.wrapped_lines[idx].width()
+            } else {
+                UnicodeWidthStr::width(
+                    section.prepared.wrapped_plain_lines[idx - styled_len].as_str(),
+                )
+            };
+            if width <= draw_width as usize {
+                continue;
+            }
+            over_count += 1;
+            if worst.as_ref().is_none_or(|(worst_width, ..)| width > *worst_width) {
+                let text = if idx < styled_len {
+                    section.prepared.wrapped_lines[idx]
+                        .spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>()
+                } else {
+                    section.prepared.wrapped_plain_lines[idx - styled_len].clone()
+                };
+                worst = Some((width, section.kind, text));
+            }
+        }
+    }
+    let Some((worst_width, worst_kind, worst_line)) = worst else {
+        return;
+    };
+    LAST_LOG_MS.store(now_ms, Ordering::Relaxed);
+    let sample: String = worst_line.chars().take(160).collect();
+    crate::logging::warn(&format!(
+        "[tui/transcript-width] {over_count} transcript line(s) exceed the draw width: widest={worst_width} draw_width={draw_width} section={worst_kind:?} lines={} sample={sample:?}",
+        prepared.total_wrapped_lines
+    ));
+}
+
+/// `Paragraph` does not wrap: a line wider than the draw area is silently cut
+/// off mid-word at the right edge, which reads as "the transcript is truncated
+/// horizontally". The prepared transcript is wrapped to the draw width, so any
+/// wider row is a defect. Checked in tests only — drawing must never be altered
+/// to hide it.
+#[cfg(test)]
+fn assert_visible_lines_fit(draw_width: u16, lines: &[Line<'_>]) {
+    for (idx, line) in lines.iter().enumerate() {
+        let width = line.width();
+        if width <= draw_width as usize {
+            continue;
+        }
+        if line.spans.iter().all(|span| span.content.trim().is_empty()) {
+            continue;
+        }
+        panic!(
+            "transcript row {idx} is {width} cells wide but the draw area is {draw_width}; \
+             Paragraph clips it silently. Spans: {:?}",
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
 pub(super) fn draw_messages(
     frame: &mut Frame,
     app: &dyn TuiState,
@@ -412,6 +543,7 @@ pub(super) fn draw_messages(
         width: render_area.width.saturating_sub(left_inset),
         height: render_area.height,
     };
+    note_transcript_width_mismatch(&prepared, text_render_area.width);
     let wrapped_user_indices = &prepared.wrapped_user_indices;
     let clear_start = super::terminal_clear_start(app, &prepared);
     let preview_start = clear_start.map_or(0, |start| {
@@ -1043,6 +1175,8 @@ pub(super) fn draw_messages(
         }
     }
 
+    #[cfg(test)]
+    assert_visible_lines_fit(content_area.width, &visible_lines);
     frame.render_widget(Paragraph::new(visible_lines), content_area);
 
     let centered = app.centered_mode();
@@ -1380,10 +1514,15 @@ pub(super) fn draw_messages(
                 };
 
                 let text_flat = prompt_text.replace('\n', " ");
-                let text_chars: Vec<char> = text_flat.chars().collect();
-                let is_long = text_chars.len() > content_width;
+                let preview_width = content_area.width.saturating_sub(1) as usize;
+                // Measure display columns, not chars: CJK and emoji are two
+                // columns per char, and a char-count comparison let the preview
+                // line grow far past the pane, where `Paragraph` silently clips
+                // it at the right edge.
+                let text_width = UnicodeWidthStr::width(text_flat.as_str());
+                let is_long = text_width + prefix_len > preview_width;
 
-                let preview_lines: Vec<Line<'static>> = if !is_long {
+                let mut preview_lines: Vec<Line<'static>> = if !is_long {
                     vec![
                         Line::from(vec![
                             Span::styled(num_str.clone(), dim_style.fg(dim_color()).bg(user_bg())),
@@ -1394,9 +1533,8 @@ pub(super) fn draw_messages(
                     ]
                 } else {
                     let half = content_width.max(4);
-                    let head: String = text_chars[..half.min(text_chars.len())].iter().collect();
-                    let tail_start = text_chars.len().saturating_sub(half);
-                    let tail: String = text_chars[tail_start..].iter().collect();
+                    let head = take_prefix_to_width(&text_flat, half);
+                    let tail = take_suffix_to_width(&text_flat, half);
 
                     let first = Line::from(vec![
                         Span::styled(num_str.clone(), dim_style.fg(dim_color()).bg(user_bg())),
@@ -1421,11 +1559,21 @@ pub(super) fn draw_messages(
                     vec![first, second]
                 };
 
+                // Belt and braces: whatever the branch above produced must fit
+                // the area it is drawn into, because the paragraph does not wrap.
+                for line in &mut preview_lines {
+                    if line.width() > preview_width {
+                        truncate_line_in_place_to_width(line, preview_width.saturating_sub(1));
+                        line.spans
+                            .push(Span::styled("…", dim_style.fg(dim_color()).bg(user_bg())));
+                    }
+                }
+
                 let line_count = preview_lines.len() as u16;
                 let preview_area = Rect {
                     x: content_area.x,
                     y: render_area.y,
-                    width: content_area.width.saturating_sub(1),
+                    width: preview_width as u16,
                     height: line_count,
                 };
                 clear_area(frame, preview_area);
