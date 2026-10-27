@@ -508,6 +508,15 @@ impl Agent {
     ) -> Self {
         let t = Instant::now();
         provider.set_session_id(&session.id);
+        // Spawned child sessions (swarm workers, subagents, hook agents) get the
+        // worker context cap instead of the operator's interactive ceiling. Do
+        // this before any budget is derived; `reset()` preserves the flag, so
+        // the later `seed_compaction_from_session` cannot undo it.
+        if session.parent_id.is_some() {
+            if let Ok(mut compaction) = registry.compaction().try_write() {
+                compaction.set_swarm_worker(true);
+            }
+        }
         let skills = SkillRegistry::shared_snapshot();
         let skills_ms = t.elapsed().as_millis();
         let tool_config = &crate::config::config().tools;

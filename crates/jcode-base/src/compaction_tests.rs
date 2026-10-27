@@ -1395,15 +1395,72 @@ fn max_context_tokens_caps_budget_from_large_window_models() {
         max_context_tokens: 200_000,
         ..Default::default()
     };
-    assert_eq!(CompactionManager::capped_budget(&cfg, 1_000_000), 200_000);
+    assert_eq!(
+        CompactionManager::capped_budget(&cfg, 1_000_000, false),
+        200_000
+    );
     // A model smaller than the cap keeps its own window.
-    assert_eq!(CompactionManager::capped_budget(&cfg, 128_000), 128_000);
+    assert_eq!(
+        CompactionManager::capped_budget(&cfg, 128_000, false),
+        128_000
+    );
 }
 
 #[test]
 fn max_context_tokens_zero_means_no_cap() {
     let cfg = crate::config::CompactionConfig::default();
-    assert_eq!(CompactionManager::capped_budget(&cfg, 1_000_000), 1_000_000);
+    assert_eq!(
+        CompactionManager::capped_budget(&cfg, 1_000_000, false),
+        1_000_000
+    );
+}
+
+#[test]
+fn swarm_cap_defaults_to_inheriting_the_interactive_cap() {
+    let cfg = crate::config::CompactionConfig {
+        max_context_tokens: 150_000,
+        ..Default::default()
+    };
+    assert_eq!(cfg.max_context_tokens_swarm, None);
+    assert_eq!(
+        CompactionManager::capped_budget(&cfg, 1_048_576, true),
+        150_000
+    );
+}
+
+#[test]
+fn swarm_cap_zero_uncaps_only_workers() {
+    let cfg = crate::config::CompactionConfig {
+        max_context_tokens: 150_000,
+        max_context_tokens_swarm: Some(0),
+        ..Default::default()
+    };
+    // Worker keeps the model window; the interactive session keeps the cap.
+    assert_eq!(
+        CompactionManager::capped_budget(&cfg, 1_048_576, true),
+        1_048_576
+    );
+    assert_eq!(
+        CompactionManager::capped_budget(&cfg, 1_048_576, false),
+        150_000
+    );
+}
+
+#[test]
+fn swarm_cap_explicit_value_overrides_interactive_cap() {
+    let cfg = crate::config::CompactionConfig {
+        max_context_tokens: 150_000,
+        max_context_tokens_swarm: Some(400_000),
+        ..Default::default()
+    };
+    assert_eq!(
+        CompactionManager::capped_budget(&cfg, 1_048_576, true),
+        400_000
+    );
+    assert_eq!(
+        CompactionManager::capped_budget(&cfg, 1_048_576, false),
+        150_000
+    );
 }
 
 #[test]
@@ -1471,6 +1528,56 @@ fn max_context_tokens_applies_at_construction_and_reloads_before_requests() {
     manager.ensure_context_fits(&[], Arc::new(MockSummaryProvider));
     assert_eq!(manager.token_budget(), 128_000);
 }
+
+#[test]
+fn swarm_worker_cap_applies_from_live_config_and_survives_reset() {
+    let _lock = crate::storage::lock_test_env();
+    struct RestoreHome(Option<std::ffi::OsString>);
+    impl Drop for RestoreHome {
+        fn drop(&mut self) {
+            if let Some(home) = &self.0 {
+                crate::env::set_var("JCODE_HOME", home);
+            } else {
+                crate::env::remove_var("JCODE_HOME");
+            }
+            crate::config::Config::invalidate_cache();
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let _restore = RestoreHome(std::env::var_os("JCODE_HOME"));
+    crate::env::set_var("JCODE_HOME", home.path());
+    let mut cfg = crate::config::Config::default();
+    cfg.compaction.max_context_tokens = 150_000;
+    cfg.compaction.max_context_tokens_swarm = Some(0);
+    cfg.save().unwrap();
+
+    // An interactive manager keeps the operator ceiling.
+    let mut interactive = CompactionManager::new();
+    interactive.set_budget(1_048_576);
+    assert_eq!(interactive.token_budget(), 150_000);
+
+    // A worker ignores it and keeps the model window.
+    let mut worker = CompactionManager::new();
+    worker.set_swarm_worker(true);
+    worker.set_budget(1_048_576);
+    assert_eq!(worker.token_budget(), 1_048_576);
+
+    // Session restore resets compaction state; the worker role must survive.
+    worker.reset();
+    worker.set_budget(1_048_576);
+    assert_eq!(worker.token_budget(), 1_048_576);
+
+    // Raising the worker cap is picked up live, no restart.
+    let mut cfg = crate::config::Config::default();
+    cfg.compaction.max_context_tokens = 150_000;
+    cfg.compaction.max_context_tokens_swarm = Some(400_000);
+    cfg.save().unwrap();
+    worker.set_budget(1_048_576);
+    assert_eq!(worker.token_budget(), 400_000);
+    interactive.set_budget(1_048_576);
+    assert_eq!(interactive.token_budget(), 150_000);
+}
+
 // ── Custom summary command ───────────────────────────────────────────────
 
 /// Restores touched env vars and the config cache on drop.

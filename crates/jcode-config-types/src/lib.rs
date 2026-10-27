@@ -412,6 +412,16 @@ pub struct CompactionConfig {
     /// on large-window providers. This bounds the compaction trigger budget,
     /// not the final request size when recent messages cannot be compacted.
     pub max_context_tokens: usize,
+    /// Hard cap on the token budget for spawned child sessions (swarm workers,
+    /// subagents, hook agents), overriding `max_context_tokens` for them only.
+    ///
+    /// `None` (default) inherits `max_context_tokens`, which keeps the operator
+    /// ceiling on workers too. `Some(n)` caps workers at `n`. `Some(0)` removes
+    /// the cap entirely, so a worker on a large-window model keeps the model's
+    /// advertised window — the cap exists to bound interactive-session cost,
+    /// and a research worker that gets folded at 70% of a small cap cannot use
+    /// the window it was given.
+    pub max_context_tokens_swarm: Option<usize>,
     /// External command producing the compaction summary instead of the
     /// built-in model prompt. Receives the summarization request as JSON on
     /// stdin; its trimmed stdout becomes the summary text. Empty output,
@@ -465,6 +475,7 @@ impl Default for CompactionConfig {
             relevance_keep_threshold: 0.65,
             goal_window_turns: 5,
             max_context_tokens: 0,
+            max_context_tokens_swarm: None,
             summary_command: None,
             summary_command_timeout_ms: 120_000,
             clear_tool_results_older_than: None,

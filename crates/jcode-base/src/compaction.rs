@@ -294,6 +294,16 @@ pub struct CompactionManager {
 
     /// Monotonic recency counter for the semantic embedding cache LRU.
     semantic_embed_cache_counter: u64,
+
+    /// True for spawned child sessions (swarm workers, subagents, hook agents).
+    ///
+    /// A worker inherits the operator's `[compaction] max_context_tokens` cap,
+    /// which exists to bound interactive-session spend. Research workers are
+    /// the opposite case: they need the model's whole window, so
+    /// `max_context_tokens_swarm` overrides the cap for them. The flag lives on
+    /// the manager because the cap is applied wherever the budget is set, not
+    /// where the session is built.
+    swarm_worker: bool,
 }
 
 impl CompactionManager {
@@ -309,7 +319,9 @@ impl CompactionManager {
             pending_cutoff: 0,
             total_turns: 0,
             suppress_compaction_until_new_message: false,
-            token_budget: Self::capped_budget(&cfg, DEFAULT_TOKEN_BUDGET),
+            // A fresh manager starts interactive; `set_swarm_worker` re-derives
+            // this for spawned child sessions.
+            token_budget: Self::capped_budget(&cfg, DEFAULT_TOKEN_BUDGET, false),
             model_token_budget: DEFAULT_TOKEN_BUDGET,
             pending_shrink_from_budget: None,
             observed_input_tokens: None,
@@ -326,12 +338,29 @@ impl CompactionManager {
             embedding_history: VecDeque::with_capacity(EMBEDDING_HISTORY_WINDOW + 1),
             semantic_embed_cache: HashMap::with_capacity(SEMANTIC_EMBED_CACHE_CAPACITY),
             semantic_embed_cache_counter: 0,
+            swarm_worker: false,
         }
     }
 
     /// Reset all compaction state
     pub fn reset(&mut self) {
+        // The worker role is a property of the session, not of compaction
+        // state: a reset (session restore, model switch) must not silently
+        // re-apply the operator cap to a worker.
+        let swarm_worker = self.swarm_worker;
         *self = Self::new();
+        if swarm_worker {
+            self.set_swarm_worker(true);
+        }
+    }
+
+    /// Mark this manager as belonging to a spawned child session.
+    ///
+    /// Safe to call before or after the budget is set; it re-derives the cap so
+    /// the role takes effect immediately.
+    pub fn set_swarm_worker(&mut self, swarm_worker: bool) {
+        self.swarm_worker = swarm_worker;
+        self.refresh_context_cap();
     }
 
     pub fn with_budget(mut self, budget: usize) -> Self {
@@ -346,10 +375,12 @@ impl CompactionManager {
     }
 
     fn refresh_context_cap(&mut self) {
-        self.compaction_config.max_context_tokens =
-            crate::config::config().compaction.max_context_tokens;
+        let live = crate::config::config().compaction.clone();
+        self.compaction_config.max_context_tokens = live.max_context_tokens;
+        self.compaction_config.max_context_tokens_swarm = live.max_context_tokens_swarm;
         let previous_budget = self.token_budget;
-        self.token_budget = Self::capped_budget(&self.compaction_config, self.model_token_budget);
+        self.token_budget =
+            Self::capped_budget(&self.compaction_config, self.model_token_budget, self.swarm_worker);
         self.record_budget_shrink(previous_budget);
     }
 
@@ -374,9 +405,23 @@ impl CompactionManager {
 
     /// Apply `[compaction] max_context_tokens` so a large-window model cannot
     /// push per-turn context past the operator's chosen ceiling.
-    fn capped_budget(cfg: &crate::config::CompactionConfig, budget: usize) -> usize {
-        if cfg.max_context_tokens > 0 {
-            budget.min(cfg.max_context_tokens)
+    ///
+    /// Spawned child sessions use `max_context_tokens_swarm` when it is set, so
+    /// a research worker can keep its full model window without the operator
+    /// having to raise the ceiling for every interactive session too.
+    fn capped_budget(
+        cfg: &crate::config::CompactionConfig,
+        budget: usize,
+        swarm_worker: bool,
+    ) -> usize {
+        let cap = if swarm_worker {
+            cfg.max_context_tokens_swarm
+                .unwrap_or(cfg.max_context_tokens)
+        } else {
+            cfg.max_context_tokens
+        };
+        if cap > 0 {
+            budget.min(cap)
         } else {
             budget
         }
