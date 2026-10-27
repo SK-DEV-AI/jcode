@@ -2581,6 +2581,36 @@ fn builtin_evidence(
     )
 }
 
+/// Attach the verbatim excerpts section to a finished summary.
+///
+/// The summarizer never sees a tool result longer than
+/// `COMPACTION_TOOL_RESULT_MAX_CHARS` (500) characters, so a summary that names
+/// a long result — a file body, a log tail, a diff — carries a pointer to text
+/// nobody kept. `crate::compaction_excerpts` copies the few results the summary
+/// actually names back in, verbatim and bounded.
+///
+/// This is the ONE place all three summarizer paths (custom, native, builtin)
+/// pass through, and it runs AFTER the model has written the summary and never
+/// before: the section is evidence, not instructions to the summarizer. The
+/// acceptance gate strips it before judging, so verbatim repetition inside the
+/// excerpts cannot be mistaken for a degenerating model.
+fn attach_verbatim_excerpts(mut result: CompactionResult, span: &[Message]) -> CompactionResult {
+    if result.summary_text.trim().is_empty() || span.is_empty() {
+        return result;
+    }
+    let (text, stats) =
+        crate::compaction_excerpts::append_verbatim_excerpts(&result.summary_text, span);
+    if stats.emitted > 0 {
+        crate::logging::info(&format!(
+            "[compaction] carried {} verbatim excerpt(s) ({} chars) covering {} cited tool result(s) \
+of {} clipped candidate(s); {} cited item(s) left out of the budget",
+            stats.emitted, stats.chars, stats.cited, stats.candidates, stats.dropped,
+        ));
+    }
+    result.summary_text = text;
+    result
+}
+
 async fn generate_compaction_artifact(
     provider: Arc<dyn Provider>,
     messages: Vec<Message>,
@@ -2624,7 +2654,8 @@ async fn generate_compaction_artifact(
         && let Some(summary_text) =
             run_summary_command(&messages, existing_summary.as_ref(), mode_label).await
     {
-        return Ok(CompactionResult {
+        return Ok(attach_verbatim_excerpts(
+            CompactionResult {
             summary_text,
             openai_encrypted_content: None,
             covers_up_to_turn: messages.len(),
@@ -2634,7 +2665,9 @@ async fn generate_compaction_artifact(
             // The custom command received the RAW messages as JSON.
             evidence_anchors: raw_anchors,
             span_chars: raw_chars,
-        });
+            },
+            &messages,
+        ));
     }
 
     if let Ok(native) = provider
@@ -2666,7 +2699,8 @@ async fn generate_compaction_artifact(
                 encrypted_content.len(),
             ));
         } else if native.openai_encrypted_content.is_some() || native.summary_text.is_some() {
-            return Ok(CompactionResult {
+            return Ok(attach_verbatim_excerpts(
+                CompactionResult {
                 summary_text: native.summary_text.unwrap_or_default(),
                 openai_encrypted_content: native.openai_encrypted_content,
                 covers_up_to_turn: messages.len(),
@@ -2676,7 +2710,9 @@ async fn generate_compaction_artifact(
                 // The native path received the RAW messages.
                 evidence_anchors: raw_anchors,
                 span_chars: raw_chars,
-            });
+                },
+                &messages,
+            ));
         }
     }
 
@@ -2731,7 +2767,8 @@ messages; the full transcript remains on disk)"
         usage,
     );
 
-    Ok(CompactionResult {
+    Ok(attach_verbatim_excerpts(
+        CompactionResult {
         summary_text: summary,
         openai_encrypted_content: None,
         covers_up_to_turn: messages.len(),
@@ -2740,7 +2777,9 @@ messages; the full transcript remains on disk)"
         summarizer: "builtin",
         evidence_anchors: builtin_anchors,
         span_chars: builtin_chars,
-    })
+        },
+        &messages,
+    ))
 }
 
 /// Attempt the configured external summary command, if any.
