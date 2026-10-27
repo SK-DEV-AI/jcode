@@ -112,6 +112,9 @@ HIST_RETRY_DELAY="${JCODE_HISTORIAN_RETRY_DELAY:-20}"
 # Free-tier calls cost nothing but the window, and partial writes are kept, so
 # the wider bound converts "gave up half-done" into "finished".
 HIST_TIMEOUT="${JCODE_HISTORIAN_TIMEOUT:-600}"
+# Turn cap for the nested run's own poke loop (see the long note at run_hist):
+# without it a run is chased until the timeout wall, so the log records it.
+HIST_MAX_TURNS="${JCODE_HISTORIAN_MAX_TURNS:-6}"
 HIST_STALE_MIN="$(( HIST_TIMEOUT * 2 / 60 ))"
 LOCKDIR="$HOME/.jcode/historian-locks/$JCODE_HOOK_SESSION_ID"
 mkdir -p "$HOME/.jcode/historian-locks" 2>/dev/null || true
@@ -135,7 +138,7 @@ fi
 # the normal path; it exits 0 here only after forking, so this fires only on an
 # abnormal death.
 trap 'rc=$?; if [ "$rc" -ne 0 ]; then hlog "aborted-before-run code=$rc"; rmdir "$LOCKDIR" 2>/dev/null || true; fi' EXIT
-hlog "started mode=$HIST_MODE bytes=$SESS_BYTES source=$HIST_SOURCE"
+hlog "started mode=$HIST_MODE bytes=$SESS_BYTES source=$HIST_SOURCE max_turns=$HIST_MAX_TURNS timeout=${HIST_TIMEOUT}s"
 START=$(date +%s)
 # The run detaches (hook must exit 0 fast) and reports its OWN outcome:
 # the subshell inherits HIST_LOG/LOCKDIR/START, logs finished with the
@@ -157,9 +160,26 @@ fi
 if [ "$HIST_SOURCE" = "crash" ]; then
   HIST_PROMPT="$HIST_PROMPT NOTE: this session ended in a crash (interrupted mid-turn — disconnect, reload, or killed process), so the transcript tail may cut off mid-thought. Still extract durable facts from completed turns; never bank the cut-off itself as a fact."
 fi
+# BOUNDED SCOPE + DEADLINE (2026-10-26, after 2 days of exit=124 on every run).
+# The prompts above are unbounded by construction ("for EACH candidate"), and a
+# model that can always find one more candidate never returns. The window is
+# finite, so the work must be too: name a candidate ceiling and a write-early
+# rule, and make finishing the run an explicit instruction. A run that banks 3
+# verified facts and exits is worth more than a run that reaches 10 and is killed
+# with its reasoning still in its head.
+HIST_PROMPT="$HIST_PROMPT SCOPE AND DEADLINE: handle AT MOST 3 candidate facts — pick the 3 highest-value ones and do them properly, then STOP looking and finish. Write every fact the moment it is verified (never hold writes to the end: the run can be killed at ${HIST_TIMEOUT}s). Before your final message, mark every remaining todo item completed or cancelled, because the harness keeps poking a run whose todo list still shows open work and that poke loop is what eats the budget."
 ( CODE=0
+  # BOUNDED POKES (root cause of the 2026-10-25/26 timeout streak). `jcode run`
+  # re-pokes the agent while its todo list has unfinished items and NO default
+  # turn cap exists (src/cli/commands.rs run_single_message_command_*_with_auto_poke).
+  # A historian prompt that says "one todo item per candidate" therefore keeps
+  # being chased for as long as the model can find new candidates, and every run
+  # ended at exit=124 on the 600s wall instead of returning its result. Capping
+  # turns makes the run stop on its own schedule with its partial result, which
+  # is the outcome we want: memory written, process exits.
   run_hist() {
-    JCODE_HOOKS_DISABLED=1 timeout "$HIST_TIMEOUT" "$HOME/.jcode/builds/custom" \
+    JCODE_HOOKS_DISABLED=1 JCODE_RUN_AUTO_POKE_MAX_TURNS="$HIST_MAX_TURNS" \
+      timeout "$HIST_TIMEOUT" "$HOME/.jcode/builds/custom" \
       run --parent "$JCODE_HOOK_SESSION_ID" -m "$1" "$HIST_PROMPT" \
       >/dev/null 2>&1
   }
