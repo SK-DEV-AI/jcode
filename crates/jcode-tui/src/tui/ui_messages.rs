@@ -137,6 +137,28 @@ fn render_single_line_system_notice(
         display_content.into_owned()
     };
     let compact = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Structural guard: system/command output that spans multiple lines must
+    // never be flattened into one row and clipped with an ellipsis, because
+    // that silently drops content. When the compacted text does not fit on a
+    // single row, fall through to the full layout (which wraps) instead of
+    // truncating. Genuinely single-line notices (including compacted summaries
+    // such as reload notices) keep the compact/ellipsis behaviour so
+    // short-form notices stay one row even in narrow terminals.
+    // Gate on a minimum usable width: below ~72 usable columns (line_width is
+    // width-4) a multi-row expansion pushes the transcript off screen and no
+    // content is preserved in practice, so collapsing is correct there (and the
+    // existing narrow-width tests pin that). File activity is machine chatter
+    // with a decorative second line, not user content, so it stays compact.
+    let is_file_activity = msg.content.starts_with("⚠ File activity:")
+        || msg.content.starts_with("⚠️ File activity:");
+    if msg.title.is_none()
+        && !is_file_activity
+        && content.contains('\n')
+        && compact.width() > line_width
+        && line_width >= 72
+    {
+        return None;
+    }
     let color = if msg.content.starts_with("⚠ File activity:")
         || msg.content.starts_with("⚠️ File activity:")
     {

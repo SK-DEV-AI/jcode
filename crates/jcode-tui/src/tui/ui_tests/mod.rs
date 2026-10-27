@@ -541,3 +541,5 @@ mod scrollbar_overlay;
 mod swarm_buffer;
 #[path = "tools.rs"]
 mod tools;
+#[path = "notices.rs"]
+mod notices;

@@ -626,7 +626,11 @@ fn render_system_message_drops_emoji_variation_selectors() {
     let lines = render_system_message(&msg, 80, crate::config::DiffDisplayMode::Off);
     let text: String = lines.iter().map(extract_line_text).collect();
 
-    assert!(text.contains("⚠ KV cache miss"), "got: {text}");
+    // Since the KV-cache footer builder (2934994d0) this notice renders as the
+    // corner footer "╰ <summary>" on the response it describes, which drops the
+    // leading warning glyph by design. The VS16 rule still applies: no variation
+    // selector may reach the buffer, whatever path renders the notice.
+    assert!(text.contains("KV cache miss"), "got: {text}");
     assert!(!text.contains('\u{FE0F}'), "VS16 must not reach the buffer");
 }
 
