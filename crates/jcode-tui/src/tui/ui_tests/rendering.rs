@@ -834,6 +834,77 @@ fn transcript_rows_never_exceed_the_draw_width_for_any_content_shape() {
     }
 }
 
+/// The live daemon logged 886 `[tui/transcript-width]` mismatches on 2026-10-29,
+/// with a prepared row as wide as 181 columns drawn into an 82-column transcript
+/// (delta 99). Static analysis refuted every in-frame geometry branch, so the
+/// remaining suspect is cross-frame state: a prepared frame (or the scrollbar
+/// hysteresis that picks the prepare width) carried over a terminal resize.
+///
+/// `draw_messages` asserts in test builds that every visible row fits the draw
+/// width, so a stale frame served after a resize panics right here. Each case
+/// draws the SAME state twice through one terminal whose size changes between
+/// the frames, which is the only shape the single-geometry invariant test above
+/// cannot reach.
+#[test]
+fn transcript_rows_fit_after_a_terminal_resize_between_frames() {
+    let _lock = viewport_snapshot_test_lock();
+    let prose = "The compressor keeps the last summary and replays the tail. ".repeat(6);
+    let unbreakable = "https://example.invalid/".to_string()
+        + &"abcdefghij_".repeat(20)
+        + "?q="
+        + &"0123456789".repeat(12);
+    // The two shapes named in the live log: a padded "Health" row (181 wide) and
+    // a masked swarm/footer line (202 wide) rendered into a 201-column area.
+    let health_table = "| component | status | notes |\n|---|---|---|\n| Health | ok | padded wide table row that the log showed at 181 columns wide |\n";
+    let swarm_line = format!("[ok] {}", "swarm lane progress row ".repeat(10));
+    let tool = DisplayMessage::tool(
+        format!("{health_table}\n{unbreakable}\n{}", "0123456789 ".repeat(40)),
+        crate::message::ToolCall {
+            id: "resize-width-tool-output".into(),
+            name: "bash".into(),
+            input: serde_json::json!({"command": "ls"}),
+            intent: Some("list".into()),
+            thought_signature: None,
+        },
+    );
+
+    for (first, second) in [(203u16, 82u16), (82, 203), (120, 82), (203, 100)] {
+        for centered_mode in [false, true] {
+            let state = TestState {
+                display_messages: vec![
+                    DisplayMessage::user(unbreakable.clone()),
+                    DisplayMessage::assistant(format!(
+                        "# Report\n\n{prose}\n\n- bullet: {unbreakable}\n\n{health_table}\n\n{swarm_line}\n\n{prose}"
+                    )),
+                    tool.clone(),
+                    DisplayMessage::system(swarm_line.clone()),
+                ],
+                messages_version: 7,
+                centered_mode,
+                suppress_info_widgets: true,
+                ..Default::default()
+            };
+            clear_test_render_state_for_tests();
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(first, 45))
+                .expect("terminal");
+            terminal
+                .draw(|frame| draw(frame, &state))
+                .unwrap_or_else(|err| {
+                    panic!("first frame {first}x45 centered={centered_mode}: draw failed: {err}")
+                });
+            terminal.backend_mut().resize(second, 45);
+            terminal.autoresize().expect("autoresize after resize");
+            terminal
+                .draw(|frame| draw(frame, &state))
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "after resize {first}->{second} centered={centered_mode}: draw failed: {err}"
+                    )
+                });
+        }
+    }
+}
+
 /// The sticky "previous prompt" preview slices a prompt into a head and a tail.
 /// It used to slice by char count, so a CJK prompt (two columns per char)
 /// produced a line roughly twice the pane width, which `Paragraph` clipped at
