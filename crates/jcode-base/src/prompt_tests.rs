@@ -1047,3 +1047,63 @@ fn cache_prefix_golden_static_stable_across_memory_change() {
     );
     crate::env::remove_var("JCODE_HOME");
 }
+
+/// Regression (SIDEQUEST item 9, 2026-10-29): the file-backed prompt sections
+/// used to be re-read on every request, so editing `prompt-overlay.md` inside a
+/// live session rewrote the cached static prefix and cost an undocumented
+/// `harness: system changed` KV-cache miss. Sessions now pass a frozen
+/// `PromptFileSnapshot`; the disk-reading entry point still sees edits (tests
+/// and one-shot callers rely on that).
+#[test]
+fn frozen_prompt_files_snapshot_ignores_mid_session_overlay_edits() {
+    let _guard = crate::storage::lock_test_env();
+    let prev_home = std::env::var_os("JCODE_HOME");
+    let temp = tempfile::TempDir::new().unwrap();
+    crate::env::set_var("JCODE_HOME", temp.path());
+    std::fs::create_dir_all(temp.path()).unwrap();
+    std::fs::write(temp.path().join("prompt-overlay.md"), "first overlay text").unwrap();
+
+    let project_dir = tempfile::TempDir::new().unwrap();
+
+    let frozen = PromptFileSnapshot::capture(Some(project_dir.path()));
+
+    // Mid-session edit: exactly what used to bust the prefix.
+    std::fs::write(temp.path().join("prompt-overlay.md"), "second overlay text").unwrap();
+
+    let (frozen_split, _) = build_system_prompt_split_with_frozen_files(
+        None,
+        &[],
+        false,
+        None,
+        Some(project_dir.path()),
+        (None, ContextInfo::default()),
+        &frozen,
+    );
+    assert!(
+        frozen_split.static_part.contains("first overlay text"),
+        "frozen snapshot must keep the text captured at session start"
+    );
+    assert!(
+        !frozen_split.static_part.contains("second overlay text"),
+        "frozen snapshot must not pick up an edit made mid-session"
+    );
+
+    let (fresh_split, _) = build_system_prompt_split_with_agents_md(
+        None,
+        &[],
+        false,
+        None,
+        Some(project_dir.path()),
+        (None, ContextInfo::default()),
+    );
+    assert!(
+        fresh_split.static_part.contains("second overlay text"),
+        "the disk-reading entry point must still observe prompt file edits"
+    );
+
+    if let Some(prev_home) = prev_home {
+        crate::env::set_var("JCODE_HOME", prev_home);
+    } else {
+        crate::env::remove_var("JCODE_HOME");
+    }
+}

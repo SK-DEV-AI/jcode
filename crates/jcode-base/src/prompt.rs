@@ -34,6 +34,35 @@ pub fn load_base_system_prompt(working_dir: Option<&Path>) -> String {
 /// Prompt guidance for the optional Mermaid rendering capability.
 pub const MERMAID_PROMPT: &str = "# Mermaid\n\nRender fenced `mermaid` blocks inline.";
 
+/// The three FILE-BACKED prompt sections, captured once per session.
+///
+/// AGENTS.md and the skills list have been frozen per session for a while; the
+/// base prompt, `prompt-overlay.md` and `preferred-tools.md` were still re-read
+/// on every request, so editing any of them mid-session silently rewrote the
+/// cached static prefix and produced an undocumented
+/// `harness: system changed` KV-cache miss (exec/wave-2026-10-29/
+/// cache-miss-bird, exec/wave-2026-10-27/sysprompt-map).
+///
+/// Capturing them at session boundaries closes that drift: an edit applies to
+/// the next session, never inside a live one. `capture` is the only way to
+/// build one, so there is no half-frozen state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptFileSnapshot {
+    base_prompt: String,
+    overlay: (Option<String>, usize),
+    preferred_tools: (Option<String>, usize),
+}
+
+impl PromptFileSnapshot {
+    pub fn capture(working_dir: Option<&Path>) -> Self {
+        Self {
+            base_prompt: load_base_system_prompt(working_dir),
+            overlay: load_prompt_overlay_files_from_dir(working_dir),
+            preferred_tools: load_preferred_tools_files_from_dir(working_dir),
+        }
+    }
+}
+
 /// Harness capabilities that conditionally contribute prompt modules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromptCapabilities {
@@ -56,9 +85,9 @@ impl PromptCapabilities {
 
 fn base_system_prompt_parts(
     capabilities: PromptCapabilities,
-    working_dir: Option<&Path>,
+    files: &PromptFileSnapshot,
 ) -> Vec<String> {
-    let mut parts = vec![load_base_system_prompt(working_dir)];
+    let mut parts = vec![files.base_prompt.clone()];
     if capabilities.mermaid {
         parts.push(MERMAID_PROMPT.to_string());
     }
@@ -399,7 +428,10 @@ pub fn build_system_prompt_full_with_capabilities(
     working_dir: Option<&Path>,
     capabilities: PromptCapabilities,
 ) -> (String, ContextInfo) {
-    let mut parts = base_system_prompt_parts(capabilities, working_dir);
+    let mut parts = {
+        let files = PromptFileSnapshot::capture(working_dir);
+        base_system_prompt_parts(capabilities, &files)
+    };
     let mut info = ContextInfo {
         system_prompt_chars: parts.join("\n\n").len(),
         ..Default::default()
@@ -493,6 +525,7 @@ pub fn build_system_prompt_split_with_capabilities(
     capabilities: PromptCapabilities,
 ) -> (SplitSystemPrompt, ContextInfo) {
     let agents_md = load_agents_md_files_from_dir(working_dir);
+    let files = PromptFileSnapshot::capture(working_dir);
     build_system_prompt_split_with_capabilities_and_agents_md(
         skill_prompt,
         available_skills,
@@ -501,6 +534,7 @@ pub fn build_system_prompt_split_with_capabilities(
         working_dir,
         capabilities,
         agents_md,
+        &files,
     )
 }
 
@@ -517,6 +551,30 @@ pub fn build_system_prompt_split_with_agents_md(
     working_dir: Option<&Path>,
     agents_md: (Option<String>, ContextInfo),
 ) -> (SplitSystemPrompt, ContextInfo) {
+    // Disk-reading entry point, kept for tests and one-shot callers. Agent
+    // sessions go through `build_system_prompt_split_with_frozen_files` so the
+    // file-backed sections never drift mid-session.
+    let files = PromptFileSnapshot::capture(working_dir);
+    build_system_prompt_split_with_frozen_files(
+        skill_prompt,
+        available_skills,
+        is_selfdev,
+        memory_prompt,
+        working_dir,
+        agents_md,
+        &files,
+    )
+}
+
+pub fn build_system_prompt_split_with_frozen_files(
+    skill_prompt: Option<&str>,
+    available_skills: &[SkillInfo],
+    is_selfdev: bool,
+    memory_prompt: Option<&str>,
+    working_dir: Option<&Path>,
+    agents_md: (Option<String>, ContextInfo),
+    files: &PromptFileSnapshot,
+) -> (SplitSystemPrompt, ContextInfo) {
     build_system_prompt_split_with_capabilities_and_agents_md(
         skill_prompt,
         available_skills,
@@ -525,6 +583,7 @@ pub fn build_system_prompt_split_with_agents_md(
         working_dir,
         PromptCapabilities::current(),
         agents_md,
+        files,
     )
 }
 
@@ -559,8 +618,9 @@ fn build_system_prompt_split_with_capabilities_and_agents_md(
     working_dir: Option<&Path>,
     capabilities: PromptCapabilities,
     agents_md: (Option<String>, ContextInfo),
+    files: &PromptFileSnapshot,
 ) -> (SplitSystemPrompt, ContextInfo) {
-    let mut static_parts = base_system_prompt_parts(capabilities, working_dir);
+    let mut static_parts = base_system_prompt_parts(capabilities, files);
     let mut dynamic_parts = Vec::new();
     let mut info = ContextInfo {
         system_prompt_chars: static_parts.join("\n\n").len(),
@@ -602,15 +662,14 @@ fn build_system_prompt_split_with_capabilities_and_agents_md(
     info.project_progress_md_chars = md_info.project_progress_md_chars;
 
     // Add optional prompt overlays from ~/.jcode/ and ./.jcode/
-    let (overlay_content, overlay_chars) = load_prompt_overlay_files_from_dir(working_dir);
+    let (overlay_content, overlay_chars) = files.overlay.clone();
     if let Some(content) = overlay_content {
         info.prompt_overlay_chars = overlay_chars;
         static_parts.push(content);
     }
 
     // Add optional preferred-tool guidance (static per project/user)
-    let (preferred_tools_content, preferred_tools_chars) =
-        load_preferred_tools_files_from_dir(working_dir);
+    let (preferred_tools_content, preferred_tools_chars) = files.preferred_tools.clone();
     if let Some(content) = preferred_tools_content {
         info.preferred_tools_chars = preferred_tools_chars;
         static_parts.push(content);

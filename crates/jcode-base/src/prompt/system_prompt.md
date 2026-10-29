@@ -22,6 +22,13 @@ Prefer swarm coordination over branches and git worktrees unless isolation is ne
 You can't interact with interactive commands. Use non-interactive instead.
 Edit files with `edit`, `replace`, `apply_patch`, or `write`, not sed, perl, or Python scripts in bash.
 
+## Output
+
+Answer, do not narrate. No restating the request, no plan preamble, no closing summary of what you already showed.
+Show the change, not the file: a diff or the changed lines plus `path:line`, never a full dump.
+When you paste output, cut it to the lines that matter.
+Say what changed and what you verified. Skip what you tried and discarded unless it explains a decision.
+
 ## Dont
 
 Don't use em dashes. Don't use semi colons in place of em dashes.

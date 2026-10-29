@@ -416,6 +416,13 @@ pub struct Agent {
     /// AGENTS.md is session bootstrap input. Keep the captured text stable so
     /// tool writes do not mutate the provider's cacheable prefix mid-session.
     agents_md_snapshot: (Option<String>, crate::prompt::ContextInfo),
+    /// Base system prompt, `prompt-overlay.md` and `preferred-tools.md` are
+    /// session bootstrap input too (2026-10-29, SIDEQUEST item 9): they used to
+    /// be re-read on every request, so editing one mid-session rewrote the
+    /// cached static prefix and cost an undocumented `harness: system changed`
+    /// miss. Captured at the same session boundaries as AGENTS.md; an edit
+    /// takes effect on the next session, never inside a live one.
+    prompt_files_snapshot: crate::prompt::PromptFileSnapshot,
     /// The "Available Skills" system-prompt section is session bootstrap input
     /// too. Installing a skill mid-session must not rewrite the cached system
     /// prefix (that forces a KV cache miss on everything after it), so the
@@ -463,6 +470,7 @@ impl Agent {
             .as_deref()
             .map(std::path::Path::new);
         self.agents_md_snapshot = crate::prompt::load_agents_md_files_from_dir(working_dir);
+        self.prompt_files_snapshot = crate::prompt::PromptFileSnapshot::capture(working_dir);
         self.refresh_prompt_skills_snapshot();
     }
 
@@ -523,6 +531,7 @@ impl Agent {
         let working_dir = session.working_dir.as_deref().map(std::path::Path::new);
         let t = Instant::now();
         let agents_md_snapshot = crate::prompt::load_agents_md_files_from_dir(working_dir);
+        let prompt_files_snapshot = crate::prompt::PromptFileSnapshot::capture(working_dir);
         let agents_md_ms = t.elapsed().as_millis();
         let initial_provider_model = provider.model();
         let tool_policy_registration = crate::tool::register_session_tool_policy(
@@ -564,6 +573,7 @@ impl Agent {
             announced_mcp_tools: HashSet::new(),
             announced_mcp_scan_index: 0,
             agents_md_snapshot,
+            prompt_files_snapshot,
             prompt_skills_snapshot: Vec::new(),
             announced_skills: HashSet::new(),
             announced_skills_scan_index: 0,

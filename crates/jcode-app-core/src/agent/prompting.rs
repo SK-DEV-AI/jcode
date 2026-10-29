@@ -185,14 +185,16 @@ impl Agent {
             .as_ref()
             .map(std::path::PathBuf::from);
 
-        let (mut split, _context_info) = crate::prompt::build_system_prompt_split_with_agents_md(
-            skill_prompt.as_deref(),
-            available_skills,
-            self.session.is_canary,
-            memory_prompt,
-            working_dir.as_deref(),
-            self.agents_md_snapshot.clone(),
-        );
+        let (mut split, _context_info) =
+            crate::prompt::build_system_prompt_split_with_frozen_files(
+                skill_prompt.as_deref(),
+                available_skills,
+                self.session.is_canary,
+                memory_prompt,
+                working_dir.as_deref(),
+                self.agents_md_snapshot.clone(),
+                &self.prompt_files_snapshot,
+            );
 
         // R5 stable-vs-situational split: the always-on profile leg docks at
         // the END of the static part (after the skills list, S6 in R2's
