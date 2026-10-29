@@ -1130,8 +1130,24 @@ impl MemoryManager {
             },
         ) {
             let entry_id = entry.id.clone();
+            let is_profile = matches!(
+                entry.category,
+                MemoryCategory::Preference | MemoryCategory::Correction
+            );
             let id = graph.add_memory(entry);
             graph.mark_contradiction(&id, &rival_id);
+            // C1 contradiction leg (2026-10-29): the third profile write path.
+            // Without this record a Preference/Correction row can enter the
+            // profile block with an EMPTY invalidation journal, which is how
+            // the harness-bust alarm reported 5 unexplained ±286-char misses
+            // over two days (exec/wave-2026-10-29/cache-miss-bird). Same shape
+            // as the supersede and insert legs, so an audit reads one pattern.
+            if is_profile {
+                crate::cache_invalidation::record(
+                    "memory profile",
+                    format!("{entry_id} profile-category contradiction"),
+                );
+            }
             // Log the EVIDENCE, not the inference: which attribute carried
             // which values is the only thing a later audit can check.
             crate::logging::info(&format!(
@@ -3940,9 +3956,19 @@ Rows without vectors are left for a later run."
         // invalidator memory, and inventing one would be a phantom node.
         // Each scope probes under its own lock: a miss is a clean locked
         // read (no write), a hit mutates and writes atomically.
+        let mut profile_forgotten: Option<String> = None;
         let mut tombstoned_project = false;
         self.update_project_graph(|graph| {
             if let Some(tombstone) = graph.get_memory_mut(id) {
+                // Read the category BEFORE the mutation: a tombstoned
+                // Preference/Correction row leaves the profile block, so the
+                // static prefix changes and every later call misses the cache.
+                if matches!(
+                    tombstone.category,
+                    MemoryCategory::Preference | MemoryCategory::Correction
+                ) {
+                    profile_forgotten = Some(tombstone.id.clone());
+                }
                 tombstone.active = false;
                 tombstone.superseded_by = None;
                 tombstoned_project = true;
@@ -3952,12 +3978,24 @@ Rows without vectors are left for a later run."
             }
         })?;
         if tombstoned_project {
+            if let Some(entry_id) = &profile_forgotten {
+                crate::cache_invalidation::record(
+                    "memory profile",
+                    format!("{entry_id} profile-category forget"),
+                );
+            }
             return Ok(true);
         }
 
         let mut tombstoned_global = false;
         self.update_global_graph(|graph| {
             if let Some(tombstone) = graph.get_memory_mut(id) {
+                if matches!(
+                    tombstone.category,
+                    MemoryCategory::Preference | MemoryCategory::Correction
+                ) {
+                    profile_forgotten = Some(tombstone.id.clone());
+                }
                 tombstone.active = false;
                 tombstone.superseded_by = None;
                 tombstoned_global = true;
@@ -3966,14 +4004,33 @@ Rows without vectors are left for a later run."
                 Ok(false)
             }
         })?;
+        if tombstoned_global {
+            if let Some(entry_id) = &profile_forgotten {
+                crate::cache_invalidation::record(
+                    "memory profile",
+                    format!("{entry_id} profile-category forget"),
+                );
+            }
+        }
         Ok(tombstoned_global)
     }
 
     /// Privacy-flagged erasure: hard row removal, no tombstone, no edge.
     fn hard_forget(&self, id: &str) -> Result<bool> {
-        // Try graph-based removal first (new format)
+        // Try graph-based removal first (new format). Same journaling rule as
+        // the tombstone path: a hard-removed Preference/Correction row shrinks
+        // the profile block, so the static prefix changes.
+        let mut profile_forgotten: Option<String> = None;
         let mut removed_project = false;
         self.update_project_graph(|graph| {
+            if let Some(memory) = graph.get_memory(id) {
+                if matches!(
+                    memory.category,
+                    MemoryCategory::Preference | MemoryCategory::Correction
+                ) {
+                    profile_forgotten = Some(memory.id.clone());
+                }
+            }
             if graph.remove_memory(id).is_some() {
                 removed_project = true;
                 Ok(true)
@@ -3982,11 +4039,25 @@ Rows without vectors are left for a later run."
             }
         })?;
         if removed_project {
+            if let Some(entry_id) = &profile_forgotten {
+                crate::cache_invalidation::record(
+                    "memory profile",
+                    format!("{entry_id} profile-category hard-forget"),
+                );
+            }
             return Ok(true);
         }
 
         let mut removed_global = false;
         self.update_global_graph(|graph| {
+            if let Some(memory) = graph.get_memory(id) {
+                if matches!(
+                    memory.category,
+                    MemoryCategory::Preference | MemoryCategory::Correction
+                ) {
+                    profile_forgotten = Some(memory.id.clone());
+                }
+            }
             if graph.remove_memory(id).is_some() {
                 removed_global = true;
                 Ok(true)
@@ -3994,6 +4065,14 @@ Rows without vectors are left for a later run."
                 Ok(false)
             }
         })?;
+        if removed_global {
+            if let Some(entry_id) = &profile_forgotten {
+                crate::cache_invalidation::record(
+                    "memory profile",
+                    format!("{entry_id} profile-category hard-forget"),
+                );
+            }
+        }
         Ok(removed_global)
     }
 

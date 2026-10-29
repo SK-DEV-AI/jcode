@@ -4,9 +4,10 @@
 //!
 //! The summarizer does not see the conversation. It sees a RENDERED span in
 //! which every tool result is clipped to
-//! [`COMPACTION_TOOL_RESULT_MAX_CHARS`] characters — 500 — regardless of how
-//! much the result actually held. Tool results are the bulk of the raw span
-//! (measured: 72.28% of all raw characters across the live corpus), so this
+//! [`COMPACTION_TOOL_RESULT_MAX_CHARS`] characters — 2000 since 2026-10-29, 500 before —
+//! regardless of how much the result actually held. Tool results are the bulk of the raw span
+//! (measured: 64.6% of all raw characters over a 12-session sample; 72.28% over the wider
+//! 786-session corpus), so this
 //! bound, not the summary's own length, is where fidelity is lost: a file body,
 //! a log tail, a diff, or a command's output is gone before the summarizer can
 //! record anything about it.

@@ -33,11 +33,20 @@ pub const EMERGENCY_IMAGE_MAX_CHARS: usize = 1024;
 /// Max chars rendered for a single tool result in the summarizer's span.
 ///
 /// Tool results are the bulk of the raw characters in a compaction span
-/// (measured: 72.28% of all raw characters across the live corpus), so this
-/// bound decides how much of the conversation the summarizer actually sees.
-/// It used to be a bare `500` literal in two places; naming it makes the
-/// bound visible to the next person who wants to change it.
-pub const COMPACTION_TOOL_RESULT_MAX_CHARS: usize = 500;
+/// (measured: 64.6% of all raw characters over a 12-session sample, and
+/// 72.28% over the wider 786-session corpus, which over-weights already
+/// compacted spans), so this bound decides how much of the conversation the
+/// summarizer actually sees. It used to be a bare `500` literal in two places;
+/// naming it makes the bound visible to the next person who wants to change it.
+///
+/// 500 was too tight. Measured over the same 12-session sample: at 500 only
+/// 12.9% of raw tool-result characters survive to the summarizer and 61% of
+/// individual results are clipped; at 2000 that rises to 33.8%. The cost is
+/// +8.6k-10.8k tokens per compaction (mean), ~4.4% of the 784k-char
+/// compaction ceiling, worst observed session +64% prompt growth. The verbatim
+/// excerpt carry (`compaction_excerpts`) covers only the few items a summary
+/// names, so this bound still governs what the model can see at all.
+pub const COMPACTION_TOOL_RESULT_MAX_CHARS: usize = 2000;
 
 /// Max chars RENDERED for a single reasoning block in the summarizer's span.
 ///

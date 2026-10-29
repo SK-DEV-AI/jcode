@@ -2584,8 +2584,9 @@ fn builtin_evidence(
 /// Attach the verbatim excerpts section to a finished summary.
 ///
 /// The summarizer never sees a tool result longer than
-/// `COMPACTION_TOOL_RESULT_MAX_CHARS` (500) characters, so a summary that names
-/// a long result — a file body, a log tail, a diff — carries a pointer to text
+/// `COMPACTION_TOOL_RESULT_MAX_CHARS` (2000 since 2026-10-29; 500 before that)
+/// characters, so a summary that names a long result — a file body, a log tail, a diff —
+/// carries a pointer to text
 /// nobody kept. `crate::compaction_excerpts` copies the few results the summary
 /// actually names back in, verbatim and bounded.
 ///
