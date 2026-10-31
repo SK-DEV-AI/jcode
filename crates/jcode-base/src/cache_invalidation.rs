@@ -72,6 +72,25 @@ pub fn most_recent_since(since: Instant) -> Option<DocumentedInvalidation> {
         .cloned()
 }
 
+/// Most recent entry from `source` recorded at or after `since`.
+///
+/// Used by code that must re-read one specific frozen prompt source when
+/// *this* process documented a change to it, while staying unaffected by
+/// other documented invalidations (a config reload must not force a memory
+/// profile re-read).
+pub fn most_recent_since_source(
+    since: Instant,
+    source: &str,
+) -> Option<DocumentedInvalidation> {
+    JOURNAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .rev()
+        .find(|entry| entry.at >= since && entry.source == source)
+        .cloned()
+}
+
 /// All entries recorded at or after `since`, oldest first.
 ///
 /// Test-support only (see `clear_for_tests`): lets gate tests assert the

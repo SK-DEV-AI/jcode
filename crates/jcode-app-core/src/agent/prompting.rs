@@ -204,21 +204,14 @@ impl Agent {
         // above keeps overrides absolute (no profile appended), matching
         // existing memory behavior. Fail-open: any load error yields no
         // block, never a broken prompt.
-        if self.memory_enabled {
-            let manager = working_dir
-                .as_deref()
-                .map(|dir| crate::memory::MemoryManager::new().with_project_dir(dir))
-                .unwrap_or_default();
-            if let Some(profile) = manager.get_profile_memories_scoped(
-                crate::memory::MEMORY_PROFILE_MAX_ENTRIES,
-                // Two-scope recall: the always-on profile leg is repo-local
-                // standing instructions. Cross-project standards cross only
-                // via the tier rule when the caller passes an explicit scope.
-                crate::memory::default_recall_scope(),
-            ) {
-                split.static_part.push_str("\n\n");
-                split.static_part.push_str(&profile);
-            }
+        //
+        // The block is the session's frozen snapshot, not a live graph read:
+        // a cross-process writer must never rewrite a live session's cached
+        // prefix. In-process writes journal a documented invalidation, and the
+        // snapshot re-reads itself then, so the miss has a named cause.
+        if let Some(profile) = self.prompt_profile_block() {
+            split.static_part.push_str("\n\n");
+            split.static_part.push_str(&profile);
         }
 
         self.append_current_turn_system_reminder(&mut split);

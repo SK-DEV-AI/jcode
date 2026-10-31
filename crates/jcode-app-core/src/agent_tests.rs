@@ -4143,6 +4143,80 @@ fn r5_profile_block_docks_at_end_of_static_and_survives_fact_writes() {
 }
 
 #[test]
+fn profile_snapshot_freezes_cross_process_writes_and_follows_journaled_ones() {
+    // `harness: system changed` root cause (exec/wave-2026-10-30/cache-miss-recurrence):
+    // the always-on profile was re-read from the graph on every request, so a
+    // Preference/Correction row written by ANOTHER process rewrote the cached
+    // static prefix with no journal entry here. Freezing it per session removes
+    // that class; an in-process write still journals and is picked up, so the
+    // miss keeps a named cause instead of an alarm.
+    let _lock = crate::storage::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let prev_home = std::env::var_os("JCODE_HOME");
+    crate::env::set_var("JCODE_HOME", home.path());
+    crate::config::Config::invalidate_cache();
+    jcode_base::cache_invalidation::clear_for_tests();
+    let project = tempfile::tempdir().unwrap();
+    let project_str = project.path().to_str().unwrap().to_string();
+
+    let manager =
+        crate::memory::MemoryManager::new().with_project_dir(project.path().to_path_buf());
+    manager
+        .remember_project(crate::memory::MemoryEntry::new(
+            crate::memory::MemoryCategory::Preference,
+            "snapshot bootstrap preference marker",
+        ))
+        .unwrap();
+
+    let agent = Agent::new_with_initial_working_dir(
+        Arc::new(NativeAutoCompactionProvider),
+        Registry::empty(),
+        Some(project_str.as_str()),
+    );
+    let before = agent.build_system_prompt_split(None).static_part;
+    assert!(before.contains("snapshot bootstrap preference marker"), "{before}");
+
+    // A write from another process mutates the graph file only. Clearing the
+    // journal after it is exactly what this process observes in that case.
+    manager
+        .remember_project(crate::memory::MemoryEntry::new(
+            crate::memory::MemoryCategory::Preference,
+            "snapshot external-writer preference marker",
+        ))
+        .unwrap();
+    jcode_base::cache_invalidation::clear_for_tests();
+
+    let frozen = agent.build_system_prompt_split(None).static_part;
+    assert_eq!(before, frozen, "cross-process write must not rewrite the prefix");
+    assert!(!frozen.contains("snapshot external-writer preference marker"));
+
+    // An in-process documented write is a different case: the journal entry
+    // re-reads the snapshot at the next request, so the row appears.
+    let since = std::time::Instant::now();
+    manager
+        .remember_project(crate::memory::MemoryEntry::new(
+            crate::memory::MemoryCategory::Preference,
+            "snapshot in-process preference marker",
+        ))
+        .unwrap();
+    assert!(
+        jcode_base::cache_invalidation::most_recent_since_source(since, "memory profile").is_some(),
+        "in-process profile writes must journal"
+    );
+    let refreshed = agent.build_system_prompt_split(None).static_part;
+    assert!(
+        refreshed.contains("snapshot in-process preference marker"),
+        "journaled write must reach the prompt: {refreshed}"
+    );
+
+    match prev_home {
+        Some(value) => crate::env::set_var("JCODE_HOME", value),
+        None => crate::env::remove_var("JCODE_HOME"),
+    }
+    crate::config::Config::invalidate_cache();
+}
+
+#[test]
 fn tool_result_journal_wording_distinguishes_offload_from_floor_keep() {
     // T-O1 gate: the journal must say `-> offload` when the substitution
     // wins and `-> kept-original (floor)` when the O1 floor keeps the

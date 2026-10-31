@@ -318,6 +318,14 @@ struct RewindUndoSnapshot {
     visible_message_count: usize,
 }
 
+/// Frozen always-on memory profile text plus when it was captured.
+/// `captured_at` is the boundary the invalidation journal is compared against
+/// to decide whether this process documented a profile write since.
+struct PromptProfileSnapshot {
+    text: Option<String>,
+    captured_at: Instant,
+}
+
 /// Process-wide pressure-notice fire count (T-N1 measurement half):
 /// how many turns fired a context-pressure notice. Tells whether
 /// notices are live guidance or dead text — the number the T-N1 gate
@@ -428,6 +436,16 @@ pub struct Agent {
     /// prefix (that forces a KV cache miss on everything after it), so the
     /// list is frozen here and later installs are announced in the transcript.
     prompt_skills_snapshot: Vec<crate::prompt::SkillInfo>,
+    /// Always-on memory profile block (Preference + Correction rows docked at
+    /// the end of the cached static prefix). Frozen per session: the profile is
+    /// read live from the memory graph otherwise, so a writer in ANOTHER
+    /// process (historian, sidecar extraction, another session, a swarm worker)
+    /// rewrote the cached prefix mid-session with no journal entry here and
+    /// surfaced as an unexplained `harness: system changed` miss. In-process
+    /// profile writes already journal a documented invalidation; that journal
+    /// is what re-reads this snapshot at the next request, so a documented
+    /// cause explains the miss instead of an alarm.
+    prompt_profile_snapshot: std::sync::Mutex<PromptProfileSnapshot>,
     /// Skill names already described to the model, either in the frozen
     /// system-prompt list or by a late-skill transcript announcement.
     announced_skills: HashSet<String>,
@@ -472,6 +490,66 @@ impl Agent {
         self.agents_md_snapshot = crate::prompt::load_agents_md_files_from_dir(working_dir);
         self.prompt_files_snapshot = crate::prompt::PromptFileSnapshot::capture(working_dir);
         self.refresh_prompt_skills_snapshot();
+        self.refresh_prompt_profile_snapshot();
+    }
+
+    /// Read the always-on profile block straight from the memory graph.
+    fn capture_prompt_profile(&self) -> Option<String> {
+        if !self.memory_enabled {
+            return None;
+        }
+        let manager = self
+            .session
+            .working_dir
+            .as_deref()
+            .map(|dir| crate::memory::MemoryManager::new().with_project_dir(std::path::Path::new(dir)))
+            .unwrap_or_default();
+        manager.get_profile_memories_scoped(
+            crate::memory::MEMORY_PROFILE_MAX_ENTRIES,
+            crate::memory::default_recall_scope(),
+        )
+    }
+
+    /// Re-capture the frozen profile block. Session boundaries only.
+    fn refresh_prompt_profile_snapshot(&self) {
+        // Capture first, stamp second: a profile write landing during the read
+        // is then re-read on the next request instead of being swallowed.
+        let text = self.capture_prompt_profile();
+        let mut state = self
+            .prompt_profile_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *state = PromptProfileSnapshot {
+            text,
+            captured_at: Instant::now(),
+        };
+    }
+
+    /// The profile block for this request.
+    ///
+    /// Returns the frozen snapshot unless THIS process documented a profile
+    /// write since it was taken, in which case the snapshot is re-read and
+    /// re-stamped. Cross-process writers journal in their own process, so they
+    /// never rewrite a live session's cached prefix.
+    fn prompt_profile_block(&self) -> Option<String> {
+        let mut state = self
+            .prompt_profile_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if jcode_base::cache_invalidation::most_recent_since_source(
+            state.captured_at,
+            "memory profile",
+        )
+        .is_some()
+        {
+            let text = self.capture_prompt_profile();
+            *state = PromptProfileSnapshot {
+                text: text.clone(),
+                captured_at: Instant::now(),
+            };
+            return text;
+        }
+        state.text.clone()
     }
 
     /// Re-capture the frozen skills list. Only called at session boundaries
@@ -575,6 +653,10 @@ impl Agent {
             agents_md_snapshot,
             prompt_files_snapshot,
             prompt_skills_snapshot: Vec::new(),
+            prompt_profile_snapshot: std::sync::Mutex::new(PromptProfileSnapshot {
+                text: None,
+                captured_at: Instant::now(),
+            }),
             announced_skills: HashSet::new(),
             announced_skills_scan_index: 0,
             memory_enabled: crate::config::config().features.memory,
@@ -589,6 +671,7 @@ impl Agent {
         };
         let t = Instant::now();
         agent.refresh_prompt_skills_snapshot();
+        agent.refresh_prompt_profile_snapshot();
         logging::info(&format!(
             "[TIMING] agent build_base: skills={skills_ms}ms, agents_md={agents_md_ms}ms, prompt_skills={}ms",
             t.elapsed().as_millis()
@@ -1502,6 +1585,15 @@ impl Agent {
                             tokens,
                             memory_exposed,
                         ));
+                        // The notice rides the UNCACHED dynamic block, but the
+                        // miss detector hashes the whole system prompt
+                        // (static + dynamic), so a band crossing still shows up
+                        // as a changed signature. Journal it: a documented cause
+                        // beats an unexplained `harness: system changed`.
+                        jcode_base::cache_invalidation::record(
+                            "context pressure notice",
+                            format!("band {band} notice added ({:.0}% full)", usage * 100.0),
+                        );
                         logging::info(&format!(
                             "Context pressure band {band} notified ({:.0}% full)",
                             usage * 100.0
