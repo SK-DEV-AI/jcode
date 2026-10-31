@@ -167,6 +167,15 @@ number: line numbers go stale, names do not.
 - **Relevant files:** Every touched or referenced path plus one line on why it
   matters. Include exact identifiers (function names, flags, hashes) seen.
 
+- **Keep verbatim:** Tool results you will re-read un-summarised (full file
+  bodies, logs, diffs, command output). List each on its own line as
+  `- <identifier> — <why you will re-read it>`, where <identifier> is the
+  path/command/identifier that names the result. Always include, when present:
+  file paths, URLs, query strings, request IDs, status codes, and error strings.
+  Only items you genuinely need un-summarised; they are carried into the summary
+  verbatim at full length through the same budget as the automatic selector.
+  Write "none" if nothing qualifies.
+
 If a `## Previous Summary` section is present, MERGE it rather than re-summarizing
 it: keep what is still true, correct what changed, and mark anything abandoned
 "superseded: <why>" instead of deleting it silently. Do not compress the old

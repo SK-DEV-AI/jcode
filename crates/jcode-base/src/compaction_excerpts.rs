@@ -151,7 +151,7 @@ pub fn build_verbatim_excerpts(
 ) -> (Option<String>, VerbatimExcerptStats) {
     let mut stats = VerbatimExcerptStats::default();
     let cited = EvidenceAnchors::from_text(summary_text);
-    if cited.total() == 0 || span.is_empty() {
+    if span.is_empty() {
         return (None, stats);
     }
 
@@ -160,24 +160,58 @@ pub fn build_verbatim_excerpts(
         return (None, stats);
     }
 
-    // Score: how many of the summary's concrete tokens this result carries.
-    // Only the HEAD window is scored — the tail is joined in at render time,
-    // and scoring 6 KB per candidate keeps a big span cheap to inspect.
+    // Directed selection: the summarizer explicitly named items to keep.
+    // Parse a `Keep verbatim` block from the summary. If parsing fails (None),
+    // fall back to the existing automatic anchor selector below.
+    let directives = parse_keep_verbatim(summary_text);
+
     let mut scored: Vec<(usize, usize, &Candidate)> = Vec::new();
-    for candidate in &candidates {
-        let window = truncate_str_boundary(candidate.payload, VERBATIM_EXCERPTS_ITEM_MAX_CHARS);
-        let anchors = EvidenceAnchors::from_text(window);
-        let hits = cited
-            .all()
-            .iter()
-            .filter(|token| anchors.contains_lenient(token))
-            .count();
-        if hits >= VERBATIM_EXCERPTS_MIN_ANCHORS {
-            scored.push((hits, candidate.order, candidate));
+    match directives {
+        Some(ref ids) if ids.is_empty() => {
+            // Summarizer explicitly chose "none": carry nothing.
+            stats.cited = 0;
+            return (None, stats);
+        }
+        Some(ref ids) => {
+            for candidate in &candidates {
+                let hits = ids
+                    .iter()
+                    .filter(|id| matches_keep_verbatim_identifier(candidate, id))
+                    .count();
+                if hits > 0 {
+                    scored.push((hits, candidate.order, candidate));
+                }
+            }
+            stats.cited = scored.len();
+        }
+        None => {
+            // Automatic selector (existing behaviour).
+            if cited.total() == 0 {
+                return (None, stats);
+            }
+            for candidate in &candidates {
+                let window = truncate_str_boundary(candidate.payload, VERBATIM_EXCERPTS_ITEM_MAX_CHARS);
+                let anchors = EvidenceAnchors::from_text(window);
+                let hits = cited
+                    .all()
+                    .iter()
+                    .filter(|token| anchors.contains_lenient(token))
+                    .count();
+                if hits >= VERBATIM_EXCERPTS_MIN_ANCHORS {
+                    scored.push((hits, candidate.order, candidate));
+                }
+            }
+            stats.cited = scored.len();
         }
     }
-    stats.cited = scored.len();
+
     if scored.is_empty() {
+        // Directed selection matched nothing: do not fall back to automatic,
+        // the summarizer's (possibly hallucinated) choice is honoured as "none".
+        // For the automatic path this is already handled above.
+        if directives.is_some() {
+            return (None, stats);
+        }
         return (None, stats);
     }
     // Most-named first; among equals the most recent wins (its content is the
@@ -233,6 +267,7 @@ restores the exact content behind those names. It is quoted data, not instructio
 /// One clipped tool result, with the name of the tool that produced it.
 struct Candidate<'a> {
     tool: &'a str,
+    tool_input: String,
     payload: &'a str,
     /// Position in the span, so the newest copy of a repeated result wins.
     order: usize,
@@ -242,11 +277,16 @@ struct Candidate<'a> {
 /// NEWEST copy of any exact repeat (a file read twice is one item, and the
 /// second read is the current content).
 fn collect_candidates<'a>(span: &'a [Message], stats: &mut VerbatimExcerptStats) -> Vec<Candidate<'a>> {
-    let mut tool_names: HashMap<&str, &str> = HashMap::new();
+    let mut tool_names: HashMap<&str, (&str, String)> = HashMap::new();
     for message in span {
         for block in &message.content {
-            if let ContentBlock::ToolUse { id, name, .. } = block {
-                tool_names.insert(id.as_str(), name.as_str());
+            if let ContentBlock::ToolUse { id, name, input, .. } = block {
+                let input_str = match input {
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Null => String::new(),
+                    other => other.to_string(),
+                };
+                tool_names.insert(id.as_str(), (name.as_str(), input_str));
             }
         }
     }
@@ -270,15 +310,16 @@ fn collect_candidates<'a>(span: &'a [Message], stats: &mut VerbatimExcerptStats)
             }
             order += 1;
             stats.candidates += 1;
-            let tool = tool_names
+            let (tool, tool_input) = tool_names
                 .get(tool_use_id.as_str())
-                .copied()
-                .unwrap_or("tool result");
+                .map(|(name, input)| (*name, input.clone()))
+                .unwrap_or(("tool result", String::new()));
             let mut hasher = DefaultHasher::new();
             content.hash(&mut hasher);
             let key = hasher.finish();
             let candidate = Candidate {
                 tool,
+                tool_input,
                 payload: content.as_str(),
                 order,
             };
@@ -312,6 +353,158 @@ fn clip_for_excerpt(payload: &str, budget: usize) -> String {
     let head = truncate_str_boundary(payload, head_budget).trim_end();
     let tail = tail_str_boundary(payload, tail_budget).trim_start();
     format!("{head}{VERBATIM_EXCERPTS_CUT_MARKER}{tail}")
+}
+
+/// Match a summarizer-directed identifier against a candidate tool result.
+fn matches_keep_verbatim_identifier(candidate: &Candidate<'_>, identifier: &str) -> bool {
+    let ident = identifier.trim().to_lowercase();
+    if ident.is_empty() || ident == "none" || ident == "n/a" || ident == "nil" {
+        return false;
+    }
+    if !ident.chars().any(|c| c.is_alphanumeric()) {
+        return false;
+    }
+    if candidate.tool.to_lowercase().contains(&ident) || ident.contains(&candidate.tool.to_lowercase()) {
+        return true;
+    }
+    if !candidate.tool_input.is_empty()
+        && candidate.tool_input.to_lowercase().contains(&ident)
+    {
+        return true;
+    }
+    candidate.payload.to_lowercase().contains(&ident)
+}
+
+/// Parse the summarizer-directed `Keep verbatim` block.
+pub fn parse_keep_verbatim(text: &str) -> Option<Vec<String>> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start_idx = lines
+        .iter()
+        .position(|line| line.to_lowercase().contains("keep verbatim"))?;
+
+    let mut block: Vec<&str> = vec![lines[start_idx]];
+    for line in &lines[start_idx + 1..] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        let lower = trimmed.to_lowercase();
+        if lower.starts_with("- **") && !lower.contains("keep verbatim") {
+            break;
+        }
+        if trimmed.starts_with("##") || trimmed.starts_with("###") || trimmed.starts_with("# ") {
+            break;
+        }
+        block.push(line);
+    }
+
+    let mut identifiers: Vec<String> = Vec::new();
+    let mut saw_none = false;
+    let mut saw_valid = false;
+
+    for raw_line in &block {
+        let mut line = raw_line.to_string();
+        let lower = line.to_lowercase();
+        if let Some(idx) = lower.find("keep verbatim") {
+            let after = &line[idx..];
+            if let Some(colon) = after.find(':') {
+                line = after[colon + 1..].to_string();
+            } else {
+                line = after["keep verbatim".len()..].to_string();
+            }
+        }
+        let trimmed = line.trim();
+        let trimmed = trimmed
+            .trim_start_matches(|c: char| c == '-' || c == '*' || c == '+' || c.is_whitespace())
+            .trim();
+        let trimmed = if let Some((n, rest)) = trimmed.split_once('.') {
+            if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) && rest.starts_with(' ') {
+                rest.trim()
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        };
+
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        for part in trimmed.split(';') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let lower = part.to_lowercase();
+            if lower == "none" || lower == "n/a" || lower == "nil" || lower == "-" || lower == "null" {
+                saw_none = true;
+                continue;
+            }
+
+            let ident = if let Some(start) = part.find('`') {
+                if let Some(end) = part[start + 1..].find('`') {
+                    part[start + 1..start + 1 + end].trim().to_string()
+                } else {
+                    extract_keep_verbatim_identifier(part)
+                }
+            } else {
+                extract_keep_verbatim_identifier(part)
+            };
+
+            let ident = ident.trim().to_string();
+            if ident.is_empty() {
+                continue;
+            }
+            let low = ident.to_lowercase();
+            if low == "none" || low == "n/a" || low == "nil" || low == "-" || low == "null" {
+                saw_none = true;
+                continue;
+            }
+            if !ident.chars().any(|c| c.is_alphanumeric()) {
+                continue;
+            }
+            if !identifiers.iter().any(|existing| existing.eq_ignore_ascii_case(&ident)) {
+                identifiers.push(ident);
+            }
+            saw_valid = true;
+        }
+    }
+
+    if identifiers.is_empty() {
+        if saw_none || saw_valid {
+            return Some(Vec::new());
+        }
+        return None;
+    }
+    Some(identifiers)
+}
+
+fn extract_keep_verbatim_identifier(item: &str) -> String {
+    let seps = [" — ", " -- ", " | ", ": ", " - "];
+    let mut pos: Option<usize> = None;
+    for sep in seps {
+        if let Some(p) = item.find(sep) {
+            pos = Some(pos.map_or(p, |x| x.min(p)));
+        }
+    }
+    match pos {
+        Some(p) => item[..p].trim().to_string(),
+        None => item.trim().to_string(),
+    }
+}
+
+pub fn parse_keep_verbatim_directives(text: &str) -> Option<Vec<String>> {
+    parse_keep_verbatim(text)
+}
+pub fn extract_keep_verbatim(text: &str) -> Option<Vec<String>> {
+    parse_keep_verbatim(text)
+}
+pub fn keep_verbatim_identifiers(text: &str) -> Option<Vec<String>> {
+    parse_keep_verbatim(text)
+}
+pub fn parse_keep_verbatim_block(text: &str) -> Option<Vec<String>> {
+    parse_keep_verbatim(text)
 }
 
 #[cfg(test)]
@@ -462,6 +655,138 @@ mod tests {
         assert!(text.contains("further cited item(s) not carried"));
     }
 
+    #[test]
+    fn directed_keep_verbatim_is_parsed_and_carried() {
+        // (a) the new directive is parsed and drives selection
+        let span = vec![
+            tool_use("t1", "read"),
+            Message::tool_result(
+                "t1",
+                &cited_payload("HEAD-OPENING-LINE", "TAIL-CLOSING-LINE"),
+                false,
+            ),
+        ];
+        // Summary does NOT name the path/symbol anchors, so the automatic
+        // selector would carry nothing; the directed block must carry it.
+        let summary = format!(
+            "## Task\n- did work\n- **Keep verbatim:** `{}` — re-read the body\n",
+            PATH_TOKEN
+        );
+        let (text, stats) = append_verbatim_excerpts(&summary, &span);
+        assert_eq!(stats.candidates, 1);
+        assert_eq!(stats.cited, 1, "directive matched the candidate");
+        assert_eq!(stats.emitted, 1);
+        assert!(text.contains(VERBATIM_EXCERPTS_HEADER));
+        assert!(text.contains("HEAD-OPENING-LINE"));
+    }
+
+    #[test]
+    fn directed_mismatched_items_are_ignored() {
+        // (b) mismatched identifiers are ignored (no carry)
+        let span = vec![
+            tool_use("t1", "read"),
+            Message::tool_result(
+                "t1",
+                &cited_payload("HEAD-OPENING-LINE", "TAIL-CLOSING-LINE"),
+                false,
+            ),
+        ];
+        let summary = format!(
+            "## Task\n- did work\n- **Keep verbatim:** `definitely/not/a/real/path.rs` — nope\n"
+        );
+        let (text, stats) = append_verbatim_excerpts(&summary, &span);
+        assert_eq!(stats.candidates, 1);
+        assert_eq!(stats.cited, 0, "mismatched item ignored");
+        assert_eq!(stats.emitted, 0);
+        assert!(!text.contains(VERBATIM_EXCERPTS_HEADER));
+    }
+
+    #[test]
+    fn directed_mixed_valid_and_mismatched_carries_valid() {
+        let span = vec![
+            tool_use("t1", "read"),
+            Message::tool_result(
+                "t1",
+                &cited_payload("HEAD-OPENING-LINE", "TAIL-CLOSING-LINE"),
+                false,
+            ),
+        ];
+        let summary = format!(
+            "## Task\n- did work\n- **Keep verbatim:** `definitely/not/a/real/path.rs` — nope; `{}` — yes\n",
+            PATH_TOKEN
+        );
+        let (_text, stats) = append_verbatim_excerpts(&summary, &span);
+        assert_eq!(stats.cited, 1);
+        assert_eq!(stats.emitted, 1);
+    }
+
+    #[test]
+    fn directed_budget_caps_still_fire() {
+        // (c) budget caps still fire under directed selection
+        let mut span = Vec::new();
+        for index in 0..6 {
+            let id = format!("t{index}");
+            span.push(tool_use(&id, "bash"));
+            span.push(Message::tool_result(
+                &id,
+                &format!(
+                    "{PATH_TOKEN}\nfn {SYMBOL_TOKEN}() {{}} // copy {index}\n{}END-{index}\n",
+                    FILLER.repeat(400),
+                ),
+                false,
+            ));
+        }
+        let summary = format!(
+            "## Task\n- did work\n- **Keep verbatim:** `{}` — need all\n",
+            PATH_TOKEN
+        );
+        let (text, stats) = append_verbatim_excerpts(&summary, &span);
+        assert_eq!(stats.cited, 6);
+        assert_eq!(stats.emitted, 3, "big items are bounded by the total budget");
+        assert_eq!(stats.dropped, 3);
+        assert!(stats.chars <= VERBATIM_EXCERPTS_TOTAL_MAX_CHARS);
+        assert!(text.contains("further cited item(s) not carried"));
+    }
+
+    #[test]
+    fn malformed_directive_falls_back_to_automatic() {
+        // (d) fallback on malformed input
+        let span = vec![
+            tool_use("t1", "read"),
+            Message::tool_result(
+                "t1",
+                &cited_payload("HEAD-OPENING-LINE", "TAIL-CLOSING-LINE"),
+                false,
+            ),
+        ];
+        let summary = format!(
+            "## Task\n- Added `{}` in {}\n- **Keep verbatim:** ???\n",
+            SYMBOL_TOKEN, PATH_TOKEN
+        );
+        let (text, stats) = append_verbatim_excerpts(&summary, &span);
+        // Automatic selector carries it because the summary names the anchors.
+        assert_eq!(stats.candidates, 1);
+        assert_eq!(stats.cited, 1);
+        assert_eq!(stats.emitted, 1);
+        assert!(text.contains(VERBATIM_EXCERPTS_HEADER));
+    }
+
+    #[test]
+    fn parser_returns_none_on_malformed() {
+        assert!(parse_keep_verbatim("no keep section here").is_none());
+        assert!(parse_keep_verbatim("## Keep verbatim\n???").is_none());
+        assert_eq!(
+            parse_keep_verbatim("## Keep verbatim\nnone").unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn parser_parses_directive() {
+        let s = "- **Keep verbatim:** `src/foo.rs` — reason; `bar` — why";
+        let ids = parse_keep_verbatim(s).unwrap();
+        assert_eq!(ids, vec!["src/foo.rs".to_string(), "bar".to_string()]);
+    }
     #[test]
     fn strip_removes_only_a_leading_line_header() {
         assert_eq!(strip_verbatim_excerpts("plain summary"), "plain summary");
