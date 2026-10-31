@@ -36,14 +36,25 @@ pub fn fit_to_budget(text: &str, budget_tokens: usize) -> String {
     if original <= budget_tokens {
         return text.to_string();
     }
-    let fitted = match serde_json::from_str::<Value>(text.trim()) {
+    let (fitted, dropped) = match serde_json::from_str::<Value>(text.trim()) {
         Ok(value) if value.is_object() || value.is_array() => {
-            fit_json(&value, budget_tokens).unwrap_or_else(|| fit_text(text, budget_tokens))
+            match fit_json_capped(&value, budget_tokens) {
+                Some((out, item_cap)) => (out, dropped_items(&value, item_cap)),
+                None => (fit_text(text, budget_tokens), 0),
+            }
         }
-        _ => fit_text(text, budget_tokens),
+        _ => (fit_text(text, budget_tokens), 0),
+    };
+    // Name the losses in the note too: the model may read only the tail of a
+    // large payload, and a bare token count does not say that array items
+    // were dropped.
+    let dropped_note = if dropped > 0 {
+        format!(" ({dropped} items dropped)")
+    } else {
+        String::new()
     };
     format!(
-        "{fitted}\n\n{TRIMMED_NOTE_PREFIX}{original} to {} tokens to fit the context budget. \
+        "{fitted}\n\n{TRIMMED_NOTE_PREFIX}{original} to {} tokens{dropped_note} to fit the context budget. \
          Pass accept_large_output: true for the full result, or narrow the request.]",
         estimate_tokens(&fitted)
     )
@@ -60,8 +71,9 @@ pub fn parse_trimmed_note(output: &str) -> Option<(usize, usize)> {
 /// Shrink JSON with the loosest string and array caps that fit. Strings are
 /// tightened first, since long text fields are usually the bulk and items are
 /// usually the information; arrays are capped only when strings alone cannot
-/// get under budget.
-fn fit_json(value: &Value, budget_tokens: usize) -> Option<String> {
+/// get under budget. Returns the rendered JSON and the array item cap it
+/// settled on, so callers can report how many items were dropped.
+fn fit_json_capped(value: &Value, budget_tokens: usize) -> Option<(String, usize)> {
     let fits = |strings: usize, items: usize| {
         let out = render(value, strings, items);
         (estimate_tokens(&out) <= budget_tokens).then_some(out)
@@ -72,13 +84,29 @@ fn fit_json(value: &Value, budget_tokens: usize) -> Option<String> {
     if let Some(out) = fits(MIN_STRING_CHARS, widest) {
         // Arrays can stay whole: find the longest strings that still fit.
         let cap = max_fitting(MIN_STRING_CHARS, longest, |cap| fits(cap, widest).is_some());
-        return fits(cap, widest).or(Some(out));
+        return fits(cap, widest).or(Some(out)).map(|out| (out, widest));
     }
     // Strings at their floor are not enough: cap arrays too.
     let items = max_fitting(MIN_ARRAY_ITEMS, widest, |items| {
         fits(MIN_STRING_CHARS, items).is_some()
     });
-    fits(MIN_STRING_CHARS, items)
+    fits(MIN_STRING_CHARS, items).map(|out| (out, items))
+}
+
+/// Array items the squeeze at `item_cap` would discard, summed over every
+/// array in the value (the squeeze applies the cap at every depth).
+fn dropped_items(value: &Value, item_cap: usize) -> usize {
+    match value {
+        Value::Array(items) => {
+            let here = items.len().saturating_sub(item_cap);
+            here + items
+                .iter()
+                .map(|item| dropped_items(item, item_cap))
+                .sum::<usize>()
+        }
+        Value::Object(map) => map.values().map(|v| dropped_items(v, item_cap)).sum(),
+        _ => 0,
+    }
 }
 
 /// Largest `n` in `lo..=hi` for which `ok(n)` holds, assuming `ok` is
@@ -253,6 +281,34 @@ mod tests {
                 .contains("more items")
         );
         assert_eq!(fitted[0]["id"], 0);
+    }
+
+    #[test]
+    fn trimmed_note_names_the_dropped_items() {
+        // A sitemap-shaped payload: 400 objects of short fields. The squeeze
+        // must drop tail items, and the note must say how many.
+        let value: Value = serde_json::json!({
+            "total": 400,
+            "urls": (0..400)
+                .map(|n| serde_json::json!({"url": format!("https://example.com/page-{n}"), "source": "sitemap"}))
+                .collect::<Vec<_>>()
+        });
+        let text = value.to_string();
+        let out = fit_to_budget(&text, 150);
+        let note = out.rsplit('\n').next().unwrap_or_default();
+        assert!(note.contains("items dropped"), "note: {note}");
+        let (original, kept) = parse_trimmed_note(&out).unwrap();
+        assert_eq!(original, estimate_tokens(&text));
+        assert!(kept <= 150, "{kept}");
+        // The count must match the inline marker, not be a guess.
+        let body = out.split("\n\n[MCP result trimmed").next().unwrap();
+        let fitted: Value = serde_json::from_str(body).unwrap();
+        let kept_items = fitted["urls"].as_array().unwrap().len() - 1; // minus marker
+        let dropped = 400 - kept_items;
+        assert!(
+            note.contains(&format!("({dropped} items dropped)")),
+            "note: {note} dropped: {dropped}"
+        );
     }
 
     #[test]
