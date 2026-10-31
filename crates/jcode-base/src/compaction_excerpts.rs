@@ -65,7 +65,15 @@ pub const VERBATIM_EXCERPTS_HEADER: &str = "## Verbatim Excerpts";
 /// A CAP, not a promise: the total budget below decides how many big items
 /// actually fit, and [`VerbatimExcerptStats::dropped`] reports the ones left
 /// out.
-pub const VERBATIM_EXCERPTS_MAX_ITEMS: usize = 4;
+///
+/// Raised 4 -> 8 on 2026-10-31 from live measurement, not from taste: every
+/// real compaction on the live binary reported EXACTLY 4 carried items (this
+/// cap) and 7-16 cited results left out of the budget, e.g. `carried 4
+/// verbatim excerpt(s) (11583 chars) covering 14 cited tool result(s) of 15
+/// clipped candidate(s); 10 cited item(s) left out of the budget`. At 4 the
+/// selector was doing its job and the cap was throwing away most of its
+/// output, so four slots bought ~27% of the cited evidence.
+pub const VERBATIM_EXCERPTS_MAX_ITEMS: usize = 8;
 
 /// The most BYTES one carried item may occupy, its heading included.
 ///
@@ -77,7 +85,14 @@ pub const VERBATIM_EXCERPTS_MAX_ITEMS: usize = 4;
 pub const VERBATIM_EXCERPTS_ITEM_MAX_CHARS: usize = 3_000;
 
 /// The most BYTES the whole section may occupy, prose and headings included.
-pub const VERBATIM_EXCERPTS_TOTAL_MAX_CHARS: usize = 12_000;
+///
+/// Raised 12_000 -> 24_000 on 2026-10-31 with [`VERBATIM_EXCERPTS_MAX_ITEMS`]:
+/// eight items at [`VERBATIM_EXCERPTS_ITEM_MAX_CHARS`] cannot fit in 12_000,
+/// so raising the item cap alone would have changed nothing. 24_000 bytes is
+/// about 6k tokens — still small against a 150k-token context, and smaller
+/// than the 5-19k-char standing-constraint block the same compaction already
+/// re-instates verbatim on every run.
+pub const VERBATIM_EXCERPTS_TOTAL_MAX_CHARS: usize = 24_000;
 
 /// How many distinct anchors the summary must share with a result before that
 /// result counts as "named by the summary".
@@ -630,7 +645,7 @@ mod tests {
     #[test]
     fn budgets_bound_the_section() {
         let mut span = Vec::new();
-        for index in 0..6 {
+        for index in 0..12 {
             let id = format!("t{index}");
             span.push(tool_use(&id, "bash"));
             span.push(Message::tool_result(
@@ -644,9 +659,17 @@ mod tests {
         }
         let (text, stats) = append_verbatim_excerpts(&summary_naming_the_result(), &span);
 
-        assert_eq!(stats.cited, 6);
-        assert_eq!(stats.emitted, 3, "big items are bounded by the total budget");
-        assert_eq!(stats.dropped, 3);
+        // The caps bind; the exact item count is a constant, so assert the
+        // invariants rather than a number that has to change with it.
+        assert_eq!(stats.cited, 12);
+        assert!(stats.emitted >= 1, "at least one item must fit");
+        assert!(
+            stats.emitted <= VERBATIM_EXCERPTS_MAX_ITEMS,
+            "emitted {} exceeded the item cap",
+            stats.emitted
+        );
+        assert_eq!(stats.dropped, stats.cited - stats.emitted);
+        assert!(stats.dropped > 0, "12 cited items cannot all fit");
         assert!(
             stats.chars <= VERBATIM_EXCERPTS_TOTAL_MAX_CHARS,
             "section was {} chars",
@@ -724,7 +747,7 @@ mod tests {
     fn directed_budget_caps_still_fire() {
         // (c) budget caps still fire under directed selection
         let mut span = Vec::new();
-        for index in 0..6 {
+        for index in 0..12 {
             let id = format!("t{index}");
             span.push(tool_use(&id, "bash"));
             span.push(Message::tool_result(
@@ -741,9 +764,11 @@ mod tests {
             PATH_TOKEN
         );
         let (text, stats) = append_verbatim_excerpts(&summary, &span);
-        assert_eq!(stats.cited, 6);
-        assert_eq!(stats.emitted, 3, "big items are bounded by the total budget");
-        assert_eq!(stats.dropped, 3);
+        assert_eq!(stats.cited, 12);
+        assert!(stats.emitted >= 1);
+        assert!(stats.emitted <= VERBATIM_EXCERPTS_MAX_ITEMS);
+        assert_eq!(stats.dropped, stats.cited - stats.emitted);
+        assert!(stats.dropped > 0);
         assert!(stats.chars <= VERBATIM_EXCERPTS_TOTAL_MAX_CHARS);
         assert!(text.contains("further cited item(s) not carried"));
     }

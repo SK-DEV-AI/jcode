@@ -2601,7 +2601,11 @@ fn attach_verbatim_excerpts(mut result: CompactionResult, span: &[Message]) -> C
     }
     let (text, stats) =
         crate::compaction_excerpts::append_verbatim_excerpts(&result.summary_text, span);
-    if stats.emitted > 0 {
+    // Log whenever the span HAD clip-worthy candidates, including when none were
+    // carried: firing only on `emitted > 0` made every zero-excerpt compaction
+    // invisible, which is exactly the case worth seeing (no citation matched, or
+    // the summarizer said "keep none").
+    if stats.candidates > 0 {
         crate::logging::info(&format!(
             "[compaction] carried {} verbatim excerpt(s) ({} chars) covering {} cited tool result(s) \
 of {} clipped candidate(s); {} cited item(s) left out of the budget",
