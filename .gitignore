@@ -12,6 +12,12 @@ ios_simulator_screenshot.png
 target-ttest/
 target-ttest*/
 
+# Swarm worker reports written inside THIS checkout. Scratch, not source: the
+# canonical copies live in the outer work tree (docs/SIDEQUEST.md links to them
+# from there). Keeping this ignored is what lets the tree be clean enough for
+# scripts/deploy-custom.sh, which refuses to deploy from a dirty tree.
+/exec/
+
 # Local capture artefacts are not committed baselines.
 captures/
 
