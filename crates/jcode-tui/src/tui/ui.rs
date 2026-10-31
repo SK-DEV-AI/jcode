@@ -3094,10 +3094,13 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     // "narrow fits" implies "wide fits".
     let scrollbar_enabled = app.chat_native_scrollbar() && chat_area.width > 1;
     let initial_content_height;
-    let (prepared, chat_scrollbar_visible) = if !scrollbar_enabled {
+    // Prepared at two widths, drawn at one: when the scrollbar is reserved the
+    // transcript is wrapped one column narrower, so the width the frame was built
+    // at must travel with it. `note_transcript_width_mismatch` logs both sides.
+    let (prepared, chat_scrollbar_visible, prepared_at_width) = if !scrollbar_enabled {
         let prepared_wide = prepare_at(wide_prepare_width);
         initial_content_height = prepared_wide.total_wrapped_lines().max(1) as u16;
-        (prepared_wide, false)
+        (prepared_wide, false, wide_prepare_width)
     } else if last_chat_scrollbar_visible()
         || transcript_definitely_overflows(
             app.display_messages(),
@@ -3109,11 +3112,11 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         let prepared_narrow = prepare_at(narrow_prepare_width);
         initial_content_height = prepared_narrow.total_wrapped_lines().max(1) as u16;
         if overflows(&prepared_narrow) {
-            (prepared_narrow, true)
+            (prepared_narrow, true, narrow_prepare_width)
         } else {
             // Content shrank enough to fit even at the narrower width, so the wide
             // layout (which wraps no more) also fits: drop the scrollbar.
-            (prepare_at(wide_prepare_width), false)
+            (prepare_at(wide_prepare_width), false, wide_prepare_width)
         }
     } else {
         // No scrollbar last frame: prepare the wide layout first. Only when it
@@ -3121,17 +3124,17 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         let prepared_wide = prepare_at(wide_prepare_width);
         initial_content_height = prepared_wide.total_wrapped_lines().max(1) as u16;
         if !overflows(&prepared_wide) {
-            (prepared_wide, false)
+            (prepared_wide, false, wide_prepare_width)
         } else {
             let prepared_narrow = prepare_at(narrow_prepare_width);
             if overflows(&prepared_narrow) {
-                (prepared_narrow, true)
+                (prepared_narrow, true, narrow_prepare_width)
             } else {
                 // Reserving a scrollbar column changed the wrapped content enough to
                 // make it fit. Prefer the wide layout without the native scrollbar so
                 // the UI does not oscillate between two self-contradictory states
                 // across consecutive frames.
-                (prepared_wide, false)
+                (prepared_wide, false, wide_prepare_width)
             }
         }
     };
@@ -3374,6 +3377,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
             messages_area,
             prepared.clone(),
             chat_scrollbar_visible,
+            prepared_at_width,
         );
         chat_scrollbar = scrollbar;
         margins

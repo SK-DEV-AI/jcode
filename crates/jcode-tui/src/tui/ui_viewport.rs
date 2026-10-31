@@ -460,7 +460,11 @@ fn painted_line_width(line: &Line<'_>) -> usize {
 /// alone cannot reveal which side is wrong, so log the numbers (and a sample
 /// line) the first time a live frame disagrees. Rate limited: the condition
 /// repeats on every frame while it lasts.
-fn note_transcript_width_mismatch(prepared: &PreparedChatFrame, draw_width: u16) {
+fn note_transcript_width_mismatch(
+    prepared: &PreparedChatFrame,
+    draw_width: u16,
+    prepared_width: u16,
+) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -524,7 +528,7 @@ fn note_transcript_width_mismatch(prepared: &PreparedChatFrame, draw_width: u16)
     LAST_LOG_MS.store(now_ms, Ordering::Relaxed);
     let sample: String = worst_line.chars().take(160).collect();
     crate::logging::warn(&format!(
-        "[tui/transcript-width] {over_count} transcript line(s) exceed the draw width: widest_painted={worst_width} widest_measured={worst_measured} draw_width={draw_width} section={worst_kind:?} lines={} sample={sample:?}",
+        "[tui/transcript-width] {over_count} transcript line(s) exceed the draw width: widest_painted={worst_width} widest_measured={worst_measured} draw_width={draw_width} prepared_at={prepared_width} section={worst_kind:?} lines={} sample={sample:?}",
         prepared.total_wrapped_lines
     ));
 }
@@ -561,6 +565,7 @@ pub(super) fn draw_messages(
     area: Rect,
     prepared: Arc<PreparedChatFrame>,
     show_native_scrollbar: bool,
+    prepared_width: u16,
 ) -> (info_widget::Margins, Option<super::NativeScrollbar>) {
     let (render_area, scrollbar_area) =
         super::split_native_scrollbar_area(area, show_native_scrollbar);
@@ -571,7 +576,7 @@ pub(super) fn draw_messages(
         width: render_area.width.saturating_sub(left_inset),
         height: render_area.height,
     };
-    note_transcript_width_mismatch(&prepared, text_render_area.width);
+    note_transcript_width_mismatch(&prepared, text_render_area.width, prepared_width);
     let wrapped_user_indices = &prepared.wrapped_user_indices;
     let clear_start = super::terminal_clear_start(app, &prepared);
     let preview_start = clear_start.map_or(0, |start| {
