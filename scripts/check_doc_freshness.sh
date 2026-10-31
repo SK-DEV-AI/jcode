@@ -71,8 +71,19 @@ fi
 BIN="${JCODE_CUSTOM_BIN:-$HOME/.jcode/builds/custom}"
 if [ -x "$BIN" ]; then
     BIN_VER="$("$BIN" --version 2>/dev/null | head -1)"
-    ACTUAL_SHA="$(printf '%s' "$BIN_VER" | grep -oE '[0-9a-f]{40}' | head -1)"
+    # The stamp is `v0.99.394-dev (dd9714796, dirty)` or the full 40-char form
+    # `v0.99.390-dev (cf7d7cc8c52ce5d10feb4af9623de5f450fc17d3)`. Accept 7-40 hex
+    # and resolve it, otherwise a short-stamped build silently skips the check
+    # (that is lesson 103 shape: a green that tested nothing).
+    ACTUAL_SHA="$(printf '%s' "$BIN_VER" | grep -oE '\([0-9a-f]{7,40}[,)]' | head -1 | tr -d '(),')"
+    [ -n "$ACTUAL_SHA" ] && ACTUAL_SHA="$(git -C "$REPO_ROOT" rev-parse --verify --quiet "${ACTUAL_SHA}^{commit}" 2>/dev/null || printf '%s' "$ACTUAL_SHA")"
+    ACTUAL_SHA_SHORT="$(printf '%s' "$ACTUAL_SHA" | cut -c1-7)"
+    case "$BIN_VER" in *dirty*) DIRTY_BUILD=1 ;; *) DIRTY_BUILD=0 ;; esac
     CODE_PATHS='crates src Cargo.toml Cargo.lock'
+    if [ "$DIRTY_BUILD" = "1" ]; then
+        echo "NOTE: the on-disk binary was built from a DIRTY tree ($ACTUAL_SHA_SHORT + uncommitted changes),"
+        echo "      so 'built from commit X' understates it. The check below compares X..HEAD only."
+    fi
     if [ -n "$ACTUAL_SHA" ] && git -C "$REPO_ROOT" cat-file -e "${ACTUAL_SHA}^{commit}" 2>/dev/null; then
         CODE_DIFF="$(git -C "$REPO_ROOT" diff --name-only "${ACTUAL_SHA}..HEAD" -- $CODE_PATHS 2>/dev/null)"
         if [ -z "$CODE_DIFF" ]; then
