@@ -428,6 +428,28 @@ pub(crate) fn reserve_copy_badge_margins(
     }
 }
 
+/// Width that ratatui will actually paint for `text`.
+///
+/// `Buffer::set_stringn` drops every grapheme containing a control character and
+/// skips zero-width ones, so a tab reports 1 in `UnicodeWidthStr` but occupies 0
+/// cells on screen. Measuring with the painting rule is what separates "this row
+/// really is too wide" from "this row contains tabs"; the log reports both
+/// numbers so a live frame settles which one it is.
+fn painted_width(text: &str) -> usize {
+    use unicode_width::UnicodeWidthChar;
+    text.chars()
+        .filter(|ch| !ch.is_control())
+        .filter_map(|ch| ch.width())
+        .sum()
+}
+
+fn painted_line_width(line: &Line<'_>) -> usize {
+    line.spans
+        .iter()
+        .map(|span| painted_width(&span.content))
+        .sum()
+}
+
 /// Record a wrapped line that is wider than the area it is drawn into.
 ///
 /// Ratatui's `Paragraph` clips an over-wide line instead of wrapping it, so any
@@ -455,28 +477,34 @@ fn note_transcript_width_mismatch(prepared: &PreparedChatFrame, draw_width: u16)
     }
 
     let mut over_count = 0usize;
-    let mut worst: Option<(usize, PreparedSectionKind, String)> = None;
+    let mut worst: Option<(usize, usize, PreparedSectionKind, String)> = None;
     // The styled lines are what `Paragraph` actually draws — it does not wrap, it
     // clips — so they are the authority here; the plain copy is checked too
-    // because a mismatch between the two is itself a defect.
+    // because a mismatch between the two is itself a defect. Widths are measured
+    // with the painting rule (`painted_width`), because a row that only measures
+    // wide because of tabs is not clipped on screen; the plain
+    // `UnicodeWidthStr` figure is kept for the log.
     for section in prepared.sections.iter() {
         let styled_len = section.prepared.wrapped_lines.len();
         let plain_len = section.prepared.wrapped_plain_lines.len();
         for idx in 0..styled_len + plain_len {
             // Only the width is measured per line; the text is materialized for
             // the single worst offender, so a huge transcript stays cheap.
-            let width = if idx < styled_len {
-                section.prepared.wrapped_lines[idx].width()
+            let (painted, measured) = if idx < styled_len {
+                let line = &section.prepared.wrapped_lines[idx];
+                (painted_line_width(line), line.width())
             } else {
-                UnicodeWidthStr::width(
-                    section.prepared.wrapped_plain_lines[idx - styled_len].as_str(),
-                )
+                let text = section.prepared.wrapped_plain_lines[idx - styled_len].as_str();
+                (painted_width(text), UnicodeWidthStr::width(text))
             };
-            if width <= draw_width as usize {
+            if painted <= draw_width as usize {
                 continue;
             }
             over_count += 1;
-            if worst.as_ref().is_none_or(|(worst_width, ..)| width > *worst_width) {
+            if worst
+                .as_ref()
+                .is_none_or(|(worst_width, ..)| painted > *worst_width)
+            {
                 let text = if idx < styled_len {
                     section.prepared.wrapped_lines[idx]
                         .spans
@@ -486,17 +514,17 @@ fn note_transcript_width_mismatch(prepared: &PreparedChatFrame, draw_width: u16)
                 } else {
                     section.prepared.wrapped_plain_lines[idx - styled_len].clone()
                 };
-                worst = Some((width, section.kind, text));
+                worst = Some((painted, measured, section.kind, text));
             }
         }
     }
-    let Some((worst_width, worst_kind, worst_line)) = worst else {
+    let Some((worst_width, worst_measured, worst_kind, worst_line)) = worst else {
         return;
     };
     LAST_LOG_MS.store(now_ms, Ordering::Relaxed);
     let sample: String = worst_line.chars().take(160).collect();
     crate::logging::warn(&format!(
-        "[tui/transcript-width] {over_count} transcript line(s) exceed the draw width: widest={worst_width} draw_width={draw_width} section={worst_kind:?} lines={} sample={sample:?}",
+        "[tui/transcript-width] {over_count} transcript line(s) exceed the draw width: widest_painted={worst_width} widest_measured={worst_measured} draw_width={draw_width} section={worst_kind:?} lines={} sample={sample:?}",
         prepared.total_wrapped_lines
     ));
 }
@@ -509,7 +537,7 @@ fn note_transcript_width_mismatch(prepared: &PreparedChatFrame, draw_width: u16)
 #[cfg(test)]
 fn assert_visible_lines_fit(draw_width: u16, lines: &[Line<'_>]) {
     for (idx, line) in lines.iter().enumerate() {
-        let width = line.width();
+        let width = painted_line_width(line);
         if width <= draw_width as usize {
             continue;
         }

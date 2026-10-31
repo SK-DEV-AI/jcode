@@ -289,3 +289,20 @@ fn expand_badge_all_states_have_explicit_chrome_colors() {
         }
     }
 }
+
+#[test]
+fn painted_width_matches_what_ratatui_draws() {
+    // ratatui drops graphemes containing a control char, so tabs take no cells;
+    // `UnicodeWidthStr` would report one each. The clip check has to use the
+    // painted number or every tabbed diff row looks clipped (567 of the 818
+    // `[tui/transcript-width]` warnings on 2026-10-31 were exactly that).
+    assert_eq!(super::painted_width("\t\ttext"), 4);
+    assert_eq!(super::painted_width("界界"), 4);
+    assert_eq!(super::painted_width("│ +\t\t\"x\""), 6);
+    let line = ratatui::text::Line::from(vec![
+        ratatui::text::Span::raw("ab"),
+        ratatui::text::Span::raw("\t"),
+        ratatui::text::Span::raw("c"),
+    ]);
+    assert_eq!(super::painted_line_width(&line), 3);
+}

@@ -26,13 +26,26 @@ pub struct ColumnWidth;
 
 impl WidthMeasure for ColumnWidth {
     fn measure(&self, text: &str) -> usize {
-        use unicode_width::UnicodeWidthStr;
-        text.width()
+        use unicode_width::UnicodeWidthChar;
+        // Control characters (tabs included) are DROPPED by ratatui when it
+        // paints: `Buffer::set_stringn` filters graphemes that contain one, so a
+        // tab occupies zero cells on screen while `UnicodeWidthStr::width`
+        // reports 1. Measuring them as 0 keeps wrapping in agreement with what
+        // is actually drawn; otherwise every tabbed line measures one column
+        // wider than it paints and the transcript-width check reports clipping
+        // that does not exist.
+        text.chars()
+            .map(|ch| if ch.is_control() { 0 } else { ch.width().unwrap_or(0) })
+            .sum()
     }
 
     fn measure_char(&self, ch: char) -> usize {
         use unicode_width::UnicodeWidthChar;
-        ch.width().unwrap_or(0)
+        if ch.is_control() {
+            0
+        } else {
+            ch.width().unwrap_or(0)
+        }
     }
 }
 

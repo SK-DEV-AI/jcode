@@ -183,18 +183,28 @@ impl App {
                     .unwrap_or_else(|| "not validated".to_string()),
             ]);
         }
+        // Display COLUMNS, not chars: a cell containing a wide glyph (CJK, emoji)
+        // occupies two cells per char, so padding by `chars().count()` produced rows
+        // wider than the width they were padded to. `/auth` rows showed up among the
+        // transcript-width mismatch samples because of it.
         let mut widths = [0usize; 5];
         for row in &rows {
             for (i, cell) in row.iter().enumerate() {
-                widths[i] = widths[i].max(cell.chars().count());
+                widths[i] = widths[i].max(unicode_width::UnicodeWidthStr::width(cell.as_str()));
             }
         }
+        let pad_to = |cell: &str, width: usize| {
+            let mut padded = String::from(cell);
+            let deficit = width.saturating_sub(unicode_width::UnicodeWidthStr::width(cell));
+            padded.push_str(&" ".repeat(deficit));
+            padded
+        };
         let mut message = String::from("Authentication Status:\n\n");
         for row in &rows {
             let line = row
                 .iter()
                 .enumerate()
-                .map(|(i, cell)| format!("{:width$}", cell, width = widths[i]))
+                .map(|(i, cell)| pad_to(cell, widths[i]))
                 .collect::<Vec<_>>()
                 .join("  ");
             message.push_str(line.trim_end());

@@ -234,3 +234,45 @@ fn wrap_noop_when_fits() {
     assert_eq!(wrapped.len(), 1);
     assert_eq!(wrapped[0].plain_text(), "short");
 }
+
+#[test]
+fn column_width_counts_control_chars_as_zero_columns() {
+    // ratatui's `Buffer::set_stringn` drops graphemes containing a control
+    // character, so a tab paints nothing. Measuring it as a column made every
+    // tabbed transcript row look one cell too wide per tab.
+    assert_eq!(ColumnWidth.measure("\tvalue"), 5);
+    assert_eq!(ColumnWidth.measure("\t\t\t"), 0);
+    assert_eq!(ColumnWidth.measure_char('\t'), 0);
+    assert_eq!(ColumnWidth.measure_char('界'), 2);
+    assert_eq!(ColumnWidth.measure("界\t界"), 4);
+}
+
+#[test]
+fn wrap_budget_is_the_painted_width() {
+    // A line whose measured width exceeds the budget only because of tabs must
+    // not be wrapped at all: on screen it already fits.
+    let fits_on_screen = StyledLine::from_spans(vec![StyledSpan::plain("\t\tabcdef")]);
+    assert_eq!(ColumnWidth.measure(&fits_on_screen.plain_text()), 6);
+    assert_eq!(wrap_line(&fits_on_screen, 6, &ColumnWidth).len(), 1);
+
+    // And when wrapping does happen, every produced row still fits, tabs
+    // included, so no row can be clipped by the draw area.
+    let line = StyledLine::from_spans(vec![StyledSpan::plain("\tone\ttwo\tthree")]);
+    let wrapped = wrap_line(&line, 7, &ColumnWidth);
+    assert!(wrapped.len() > 1);
+    for l in &wrapped {
+        assert!(
+            ColumnWidth.measure(&l.plain_text()) <= 7,
+            "line too wide: {:?}",
+            l.plain_text()
+        );
+    }
+    assert_eq!(
+        wrapped
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<String>()
+            .replace('\t', ""),
+        "onetwothree"
+    );
+}
