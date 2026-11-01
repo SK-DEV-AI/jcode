@@ -5,6 +5,12 @@
 # Every other doc points at it for position; tip hashes elsewhere are
 # dated history, not position.
 #
+# POLICY (2026-11-01): tip-pin-on-runtime-stamps is KEEP, not pointer-only.
+# SIDEQUEST/LIVE-STATE/STATE keep daemon/build SHAs in their verification
+# stamps, because gate 10 derives its pid/version check from LIVE-STATE's
+# own text and lesson 77 needs the evidence. Do not rewrite those stamps
+# to pointers.
+#
 # WHAT IT CHECKS NOW (2026-10-20, after the audit-wave finding F4 — the old
 # version checked ONE regex in ONE file and exited 0 on a POSITION.md that
 # contradicted itself three times):
