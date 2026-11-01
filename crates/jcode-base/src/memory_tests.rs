@@ -4694,6 +4694,43 @@ fn d2_router_off_by_default_judge_path_unchanged() {
     );
 }
 
+/// R1 (2026-11-01) mutation proof: with the judge-router flag OFF (the
+/// default) the per-turn Jev recall judge is NOT consulted, so a bogus
+/// provider (which would force the judge Err arm and bump the keyword
+/// fallback counter) leaves the fallback counter flat while still serving
+/// the seeded row via deterministic retrieval. Before the R1 change this
+/// asserted `fallback_after == fallback_before + 1`.
+#[test]
+fn r1_default_off_serves_deterministic_without_jev_judge() {
+    let (
+        served,
+        _routed_before,
+        _det_before,
+        _routed_after,
+        _det_after,
+        fallback_before,
+        fallback_after,
+    ) = d2_drive_recall_counted_full(
+        "/r1-default-off",
+        "r1-default-off-session",
+        "what do we know about quokka",
+        &["r1 default-off probe quokka"],
+        &[
+            ("JCODE_MEMORY_JEV_PROVIDER", "bogus-provider-r1"),
+            ("JCODE_MEMORY_JUDGE_ROUTER", "off"),
+        ],
+    );
+    assert!(
+        served.iter().any(|e| e.content.contains("quokka")),
+        "deterministic retrieval must serve the seeded row: {:?}",
+        served.iter().map(|e| e.id.as_str()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        fallback_after, fallback_before,
+        "default-OFF path must not call the Jev judge (no fallback bump)"
+    );
+}
+
 /// D2 gate (low margin routes to judge): a confusable pool (near-tied
 /// fused scores, margin below the interim threshold) with the router ON
 /// reaches the judge. The bogus provider forces the judge Err arm, so the

@@ -707,11 +707,10 @@ pub struct AgentsConfig {
     #[serde(default = "default_memory_recency_weight")]
     pub memory_recency_weight: f32,
     /// Recency half-life override in days (G-R, shipped 2026-09-30).
-    /// 0.0 = per-category half-lives from the existing decay table
-    /// (Fact 30 / Entity 60 / Preference 90 / Correction 365 / Custom 45).
     /// Default 90.0 (tuning grid safe cell: holds C1, lifts C4; tau=7 and
-    /// w=0.2 are cliff regions, dropped). Positive values force a single
-    /// global tau.
+    /// w=0.2 are cliff regions, dropped). A positive value is the single tau
+    /// used for every category; 0 or negative ALSO yields 90.0, since the
+    /// per-category table was removed 2026-11-01 (R3).
     /// Env override: `JCODE_MEMORY_RECENCY_TAU_DAYS` (wins over file).
     #[serde(default = "default_memory_recency_tau_days")]
     pub memory_recency_tau_days: f32,

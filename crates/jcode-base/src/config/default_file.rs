@@ -647,9 +647,9 @@ swarm_stall_after_secs = 600
 # Default w=0.05, tau=90 (tuning grid safe cell + blind no-regression).
 # Env overrides: JCODE_MEMORY_RECENCY_W / JCODE_MEMORY_RECENCY_TAU_DAYS.
 # memory_recency_weight = 0.05
-# memory_recency_tau_days = 90.0 (0 = per-category half-lives:
-# Fact 30 / Entity 60 / Preference 90 / Correction 365 / Custom 45;
-# positive forces a single global tau for sweeps {7, 30, 90}).
+# memory_recency_tau_days = 90.0 (a single tau for every category; 0 or a
+# negative value ALSO yields 90.0, because the per-category half-life table
+# was removed 2026-11-01 (R3). Use 7 / 30 / 90 for the positive tau sweeps).
 #
 # Slot-B hybrid prefilter for Jev automatic recall: narrows the exhaustive
 # active set via hybrid dense+BM25 RRF ranking before Jev judges the top-K.

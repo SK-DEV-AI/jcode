@@ -1874,20 +1874,25 @@ impl MemoryManager {
         v
     }
 
-    /// Recency half-life in days for an entry: global override when
-    /// positive, else the existing decay table (Fact 30 / Entity 60 /
-    /// Preference 90 / Correction 365 / Custom 45).
-    pub fn recency_half_life_days(category: &MemoryCategory) -> f32 {
+    /// Recency half-life in days: a single tau for all categories (R3,
+    /// 2026-11-01). The per-category table (Fact 30 / Entity 60 / Preference
+    /// 90 / Correction 365 / Custom 45) is GONE, so the category argument is
+    /// gone with it: a signature that takes a category it ignores is a lie to
+    /// the next reader.
+    ///
+    /// `recency_tau_override_days` wins when positive; otherwise the shipped
+    /// default 90.0 applies. NOTE the documented escape hatch changed with the
+    /// table: `memory_recency_tau_days = 0` used to mean "use the per-category
+    /// table" and now means "use 90.0 flat", because there is no table left.
+    /// Validity flags for facts/preferences/corrections (no decay at all) are
+    /// the planned replacement, tracked in
+    /// `exec/wave-2026-11-01/main-plan-actions/REPORT.md` R3.
+    pub fn recency_half_life_days() -> f32 {
         let ov = Self::recency_tau_override_days();
         if ov > 0.0 {
-            return ov;
-        }
-        match category {
-            MemoryCategory::Correction => 365.0,
-            MemoryCategory::Preference => 90.0,
-            MemoryCategory::Fact => 30.0,
-            MemoryCategory::Entity => 60.0,
-            MemoryCategory::Custom(_) => 45.0,
+            ov
+        } else {
+            90.0
         }
     }
 
@@ -1902,7 +1907,7 @@ impl MemoryManager {
         }
         let latest = entry.created_at.max(entry.updated_at);
         let age_days = (Utc::now() - latest).num_seconds().max(0) as f32 / 86_400.0;
-        let tau = Self::recency_half_life_days(&entry.category);
+        let tau = Self::recency_half_life_days();
         Self::recency_bonus_for(w, tau, age_days)
     }
 
@@ -4217,10 +4222,13 @@ Rows without vectors are left for a later run."
             .collect())
     }
 
-    /// R4 recall-count reinforcement: strengthen the judge-verified
-    /// kept-set. Called ONLY from the `Ok` arm of `get_relevant_parallel`
-    /// (kept-set from Jev select) — never from the keyword fallback or
-    /// bench paths. Record-only: no ranking consumer reads these fields
+    /// R4 recall-count reinforcement: strengthen the served kept-set so
+    /// `recall_count` / `last_recalled_at` record every surfacing. THREE
+    /// callers: the `Ok` arm of the Jev judge, the D2 margin-gate
+    /// deterministic arm, and the R1 default-off deterministic arm. The
+    /// Jev-down keyword FALLBACK arm deliberately does not call it — a
+    /// degraded serve is not a verified surfacing. Never from bench paths.
+    /// Record-only: no ranking consumer reads these fields
     /// yet. Fail-open: persistence errors are swallowed (recall degrades
     /// to unrecorded, never dies).
     ///
@@ -4496,6 +4504,32 @@ Rows without vectors are left for a later run."
         // below moves `entries` into the Jev select coroutine. The router
         // reads this same clone (never the moved set).
         let fallback_entries = entries.clone();
+        // R1 (2026-11-01): per-turn Jev judge demoted to opt-in. With the
+        // flag OFF (default) we never call memory_jev::select; deterministic
+        // BM25 retrieval over the narrowed pool serves instead.
+        if !Self::judge_router_enabled() {
+            let relevant = Self::get_relevant_keywords_scoped(
+                &fallback_entries,
+                query,
+                5,
+                &barred_parallel,
+            )
+            .unwrap_or_default();
+            let mut relevant = relevant;
+            self.strengthen_kept_set(&mut relevant);
+            let verify_summary = format!(
+                "deterministic (judge off by default): {} relevant",
+                relevant.len()
+            );
+            return Self::finish_relevant_parallel_tail(
+                self,
+                event_tx,
+                started,
+                relevant,
+                &verify_summary,
+            )
+            .await;
+        }
         // S0 shape-router (research-judgealt section 3 scope rule,
         // default OFF with the D2 gate: only reads when
         // `judge_router_enabled()` is true, so mode-off recall is
@@ -4654,8 +4688,10 @@ Rows without vectors are left for a later run."
     /// fused scores) — all fail open to the judge, preserving current
     /// behavior. Sync and side-effect-free (no counters here): the caller
     /// counts the decision and strengthens the kept set (F-P1-6 record-only
-    /// parity with the judge-Ok arm). The keyword fallback still never
-    /// touches recall_count.
+    /// parity with the judge-Ok arm). The Jev-DOWN keyword fallback still
+    /// never touches recall_count; the R1 default-off arm above is a
+    /// different path and DOES strengthen, because with the judge demoted to
+    /// opt-in it is the normal serve, not a degraded one.
     ///
     /// Sandbox note: the query embed reads the model from `JCODE_HOME`
     /// (`models/all-MiniLM-L6-v2`), so unit tests driving this under a temp

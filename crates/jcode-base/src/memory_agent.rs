@@ -268,9 +268,10 @@ impl MemoryAgent {
         ss.last_check = Some(Instant::now());
         let manager = manager_for_working_dir(ss.working_dir.as_deref());
         memory::clear_pending_memory(session_id);
-        if !memory::memory_runtime_active() {
-            return Ok(());
-        }
+        // R1 (2026-11-01): deterministic retrieval is the default path and
+        // does not require a Jev credential, so runtime availability is no
+        // longer a gate for auto-recall. Jev-dependent arms inside
+        // `get_relevant_parallel_enabled` still fail closed on their own.
         let memory::MemoryRelevanceResult {
             prompt,
             display_prompt,
