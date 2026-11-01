@@ -3665,8 +3665,18 @@ fn recall_count_untouched_on_keyword_fallback() {
         .lock()
         .expect("r4 jev selector lock poisoned");
     let old_selector = std::env::var("JCODE_MEMORY_JEV_PROVIDER").ok();
+    // R1 (2026-11-01): the judge is OFF by default, so the bogus provider below
+    // would never be consulted and the deterministic arm (which legitimately
+    // strengthens the kept set) would serve. `always` is the state that makes
+    // this test mean what it says: judge attempted, judge fails, keyword
+    // fallback serves, and a degraded serve must not bump recall_count.
+    let old_judge_mode = std::env::var("JCODE_MEMORY_JUDGE_ROUTER").ok();
     // SAFETY: serialized by R4_JEV_SELECTOR_TEST_LOCK; restored below.
-    unsafe { std::env::set_var("JCODE_MEMORY_JEV_PROVIDER", "bogus-provider-r4") };
+    unsafe {
+        std::env::set_var("JCODE_MEMORY_JEV_PROVIDER", "bogus-provider-r4");
+        std::env::set_var("JCODE_MEMORY_JUDGE_ROUTER", "always");
+    }
+    crate::config::Config::invalidate_cache();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         with_temp_home(|_| {
             let manager = MemoryManager::new().with_project_dir("/r4-fallback");
@@ -3718,7 +3728,12 @@ fn recall_count_untouched_on_keyword_fallback() {
             Some(value) => std::env::set_var("JCODE_MEMORY_JEV_PROVIDER", value),
             None => std::env::remove_var("JCODE_MEMORY_JEV_PROVIDER"),
         }
+        match old_judge_mode {
+            Some(value) => std::env::set_var("JCODE_MEMORY_JUDGE_ROUTER", value),
+            None => std::env::remove_var("JCODE_MEMORY_JUDGE_ROUTER"),
+        }
     }
+    crate::config::Config::invalidate_cache();
     result.expect("r4 fallback test body panicked");
 }
 

@@ -24,13 +24,31 @@ pub const MIN_MISSED_TOKENS: u64 = 1_024;
 /// 1024; treating them as misses produced constant false alarms.
 pub const OPENAI_MIN_MISSED_TOKENS: u64 = 2_048;
 
+/// Routing layers (a proxy that fans out over several upstream nodes) show the
+/// same block-granularity shortfall as OpenAI: measured on 2026-11-01, 26 of
+/// 105 `low_read` notices were 1,000-1,999 tokens on `cmdcode2api`, all with a
+/// verified-unchanged prefix and 0-35 s idle, and they recover on the next call.
+/// Sub-block shortfalls through a router are noise, not evidence of a loss.
+pub const ROUTED_MIN_MISSED_TOKENS: u64 = 2_048;
+
 /// Noise floor for a provider identity (`openai`, `openai-api`, `OpenAI`, ...).
 pub fn min_missed_tokens_for_provider(provider: &str) -> u64 {
-    if provider.trim().to_ascii_lowercase().starts_with("openai") {
+    let identity = provider.trim().to_ascii_lowercase();
+    if identity.starts_with("openai") {
         OPENAI_MIN_MISSED_TOKENS
+    } else if is_routing_layer(&identity) {
+        ROUTED_MIN_MISSED_TOKENS
     } else {
         MIN_MISSED_TOKENS
     }
+}
+
+/// Whether this provider identity is a routing layer rather than one upstream
+/// vendor (its cache is best-effort across nodes, so block rounding applies).
+fn is_routing_layer(identity: &str) -> bool {
+    ["cmdcode2api", "openrouter", "router", "proxy"]
+        .iter()
+        .any(|marker| identity.contains(marker))
 }
 
 /// Whether a provider drops its conversation prompt cache when the UTC date
@@ -62,6 +80,10 @@ pub fn utc_day_of(time: std::time::SystemTime) -> i64 {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestSignature {
     pub system_static_hash: u64,
+    /// Character length of the static system prompt this hash was taken over.
+    /// Carried only so a `system_changed` miss can say HOW MUCH moved; the
+    /// classifier never decides on it (the hash is the evidence).
+    pub system_chars: usize,
     pub tools_hash: u64,
     pub tool_count: usize,
     pub messages_hash: u64,
@@ -284,6 +306,18 @@ fn or_unknown(value: Option<&str>) -> &str {
     value.filter(|v| !v.is_empty()).unwrap_or("default")
 }
 
+/// Signed character delta: `-286 chars`, `+1.2K chars`, `unchanged`.
+fn format_signed_chars(old: usize, new: usize) -> String {
+    let delta = new as i64 - old as i64;
+    if delta == 0 {
+        "unchanged length".to_string()
+    } else if delta.abs() < 1_000 {
+        format!("{delta:+} chars")
+    } else {
+        format!("{:+.1}K chars", delta as f64 / 1_000.0)
+    }
+}
+
 /// Inputs for a specific, human-readable explanation of one cache miss.
 #[derive(Debug, Clone, Copy)]
 pub struct MissContext<'a> {
@@ -301,6 +335,10 @@ pub struct MissContext<'a> {
     pub ttl_is_estimate: bool,
     pub expected_tokens: u64,
     pub read_tokens: u64,
+    /// Static system-prompt length on each side of a `system_changed` miss.
+    /// `None` when the client that built the signature did not report it.
+    pub old_system_chars: Option<usize>,
+    pub new_system_chars: Option<usize>,
     /// Index of the first previously sent message that changed, when known.
     pub first_changed_message: Option<usize>,
 }
@@ -366,7 +404,15 @@ pub fn describe_miss(reason: MissReason, ctx: &MissContext<'_>) -> String {
             "provider resets its prompt cache at 00:00 UTC; not avoidable by the harness"
                 .to_string()
         }
-        MissReason::SystemChanged => "system prompt changed mid-session".to_string(),
+        MissReason::SystemChanged => match (ctx.old_system_chars, ctx.new_system_chars) {
+            (Some(old), Some(new)) => format!(
+                "static system prompt {} -> {} chars ({}); tools, provider, model and the message prefix are unchanged, so the change is inside the system prompt",
+                old,
+                new,
+                format_signed_chars(old, new)
+            ),
+            _ => "system prompt changed mid-session".to_string(),
+        },
         MissReason::ToolsChanged => "tool set changed mid-session".to_string(),
         MissReason::PrefixChanged => match ctx.first_changed_message {
             Some(index) => {
@@ -534,6 +580,10 @@ fn classify(
             ttl_is_estimate: old.ttl_is_estimate,
             expected_tokens: expected,
             read_tokens,
+            old_system_chars: (baseline.signature.system_chars > 0)
+                .then_some(baseline.signature.system_chars),
+            new_system_chars: (pending.signature.system_chars > 0)
+                .then_some(pending.signature.system_chars),
             first_changed_message: pending
                 .signature
                 .message_hashes
@@ -625,6 +675,7 @@ mod tests {
     fn sig(messages: &[u64]) -> RequestSignature {
         RequestSignature {
             system_static_hash: 1,
+            system_chars: 20_000,
             tools_hash: 2,
             tool_count: 3,
             messages_hash: messages.iter().sum(),
@@ -806,6 +857,70 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn routed_provider_uses_the_block_noise_floor() {
+        // A proxy fanning out over several upstream nodes rounds cache reads to
+        // blocks the same way OpenAI does, so a sub-2K shortfall on an unchanged
+        // prefix is noise. Measured 2026-11-01: 26 of 105 low_read notices on
+        // cmdcode2api were 1,000-1,999 tokens and recovered on the next call.
+        assert_eq!(
+            min_missed_tokens_for_provider("cmdcode2api"),
+            ROUTED_MIN_MISSED_TOKENS
+        );
+        assert_eq!(
+            min_missed_tokens_for_provider("openrouter"),
+            ROUTED_MIN_MISSED_TOKENS
+        );
+        assert_eq!(min_missed_tokens_for_provider("claude"), MIN_MISSED_TOKENS);
+
+        let mut routed = route();
+        routed.provider = "cmdcode2api".into();
+        let mut monitor = KvCacheMonitor::new();
+        monitor.begin_request(routed.clone(), sig(&[10]));
+        assert_eq!(monitor.finish_request(60_200, Some(60_200)), None);
+        monitor.begin_request(routed.clone(), sig(&[10, 11]));
+        assert_eq!(
+            monitor.finish_request(61_800, Some(58_800)),
+            None,
+            "1400 tokens through a router is block noise"
+        );
+
+        // The same shortfall on a single-vendor identity is still reported.
+        let mut monitor = KvCacheMonitor::new();
+        monitor.begin_request(route(), sig(&[10]));
+        assert_eq!(monitor.finish_request(60_200, Some(60_200)), None);
+        monitor.begin_request(route(), sig(&[10, 11]));
+        let miss = monitor
+            .finish_request(61_800, Some(58_800))
+            .expect("reported");
+        assert_eq!(miss.reason, MissReason::LowRead);
+        assert_eq!(miss.missed_tokens, 1_400);
+    }
+
+    #[test]
+    fn system_changed_detail_names_the_prompt_length_delta() {
+        let mut monitor = KvCacheMonitor::new();
+        warm(&mut monitor);
+        let mut changed = sig(&[10, 11, 12]);
+        changed.system_chars = 24_651;
+        changed.system_static_hash += 1;
+        monitor.begin_request(route(), changed);
+        let miss = monitor.finish_request(50_000, Some(0)).expect("miss");
+        assert_eq!(miss.reason, MissReason::SystemChanged);
+        assert!(
+            miss.detail
+                .contains("static system prompt 20000 -> 24651 chars (+4.7K chars)"),
+            "{}",
+            miss.detail
+        );
+        assert!(
+            miss.detail
+                .contains("the change is inside the system prompt"),
+            "{}",
+            miss.detail
+        );
     }
 
     #[test]

@@ -623,6 +623,13 @@ fn test_env_override_memory_judge_router() {
     cfg.apply_env_overrides();
     assert_eq!(cfg.agents.memory_judge_router_mode, "on");
 
+    // Third state: `always` = judge every recall (pre-R1 behaviour), which the
+    // judge-attempt tests need because the default is now `off`.
+    crate::env::set_var("JCODE_MEMORY_JUDGE_ROUTER", " ALWAYS ");
+    let mut cfg = Config::default();
+    cfg.apply_env_overrides();
+    assert_eq!(cfg.agents.memory_judge_router_mode, "always");
+
     // Anything else (including garbage) leaves the file value in place.
     for bad in ["ON ", "yes", "true", "1", "hybrid", "", "judge"] {
         crate::env::set_var("JCODE_MEMORY_JUDGE_ROUTER", bad);

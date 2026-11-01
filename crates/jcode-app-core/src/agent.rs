@@ -179,6 +179,7 @@ impl Agent {
     fn begin_kv_cache_monitor_request(&mut self, event: &ServerEvent, model: &str) {
         let ServerEvent::KvCacheRequest {
             system_static_hash,
+            system_static_chars,
             tools_hash,
             messages_hash,
             message_hashes,
@@ -200,6 +201,7 @@ impl Agent {
         };
         let signature = crate::kv_cache_monitor::RequestSignature {
             system_static_hash: *system_static_hash,
+            system_chars: *system_static_chars,
             tools_hash: *tools_hash,
             tool_count: *tool_count,
             messages_hash: *messages_hash,

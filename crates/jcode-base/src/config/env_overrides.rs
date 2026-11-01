@@ -532,11 +532,11 @@ impl Config {
             }
         }
         if let Ok(v) = std::env::var("JCODE_MEMORY_JUDGE_ROUTER") {
-            // D2 margin-gated judge router: "on" engages, "off" keeps the
-            // current always-judge default; anything else (including
-            // garbage) leaves the file value in place.
+            // Three states: "off" (default, never judge), "on" (D2 margin
+            // gate), "always" (judge every recall, the pre-R1 behaviour).
+            // Anything else leaves the file value in place.
             let trimmed = v.trim().to_ascii_lowercase();
-            if trimmed == "on" || trimmed == "off" {
+            if trimmed == "on" || trimmed == "off" || trimmed == "always" {
                 self.agents.memory_judge_router_mode = trimmed;
             }
         }

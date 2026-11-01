@@ -744,13 +744,14 @@ pub struct AgentsConfig {
     /// Env override: `JCODE_MEMORY_PREFILTER_SHADOW_RATE` (wins over file).
     #[serde(default = "default_memory_prefilter_shadow_rate")]
     pub memory_prefilter_shadow_rate: f32,
-    /// D2 margin-gated judge router (`off` default; `"on"` routes ONLY
-    /// bottom-margin pools to the Jev judge and serves all other queries
-    /// deterministic top-5 + recency). Default-off until the router is
-    /// gated on a larger blind sample (power caveat: the interim margin
-    /// threshold is fitted on n=17, not portable) — the flip-bar traffic
-    /// stays comparable while off. Only the exact string `"on"` engages;
-    /// anything else (including garbage) is off.
+    /// Per-turn Jev recall judge, three states. `"off"` (default): the judge
+    /// is never called, deterministic BM25 over the narrowed pool serves.
+    /// `"on"`: the D2 margin gate, which sends ONLY bottom-margin pools to the
+    /// judge and serves everything else deterministic top-5 + recency (kept off
+    /// by default because the interim margin threshold is fitted on n=17, not
+    /// portable). `"always"`: the judge on every recall, i.e. the pre-R1
+    /// behaviour, kept as an explicit rollback. Anything else (including
+    /// garbage) is `off`, so an unparseable flag never re-enables a model call.
     /// Env override: `JCODE_MEMORY_JUDGE_ROUTER` (wins over file).
     #[serde(default = "default_memory_judge_router_mode")]
     pub memory_judge_router_mode: String,

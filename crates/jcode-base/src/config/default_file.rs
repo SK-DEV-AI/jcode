@@ -674,11 +674,13 @@ swarm_stall_after_secs = 600
 # Env override: JCODE_MEMORY_PREFILTER_SHADOW_RATE.
 # memory_prefilter_shadow_rate = 0.01
 #
-# D2 margin-gated judge router: "on" routes ONLY bottom-margin pools to the
-# Jev judge and serves all other queries deterministic top-5 + recency.
-# Default OFF until the router is gated on a larger blind sample (the
-# interim margin threshold is fitted on n=17, not portable) — the flip-bar
-# traffic stays comparable while off. Only the exact string "on" engages.
+# Per-turn Jev recall judge. "off" (default) never calls the judge and serves
+# deterministic BM25 over the narrowed pool. "on" engages the D2 margin gate:
+# only bottom-margin (confusable) pools reach the judge, the rest serve
+# deterministic top-5 + recency. "always" calls the judge on every recall (the
+# pre-R1 behaviour, kept as an explicit rollback and used by the judge
+# acceptance tests). Anything else is treated as "off".
+# The margin threshold is fitted on n=17, not portable, hence the default off.
 # Env override: JCODE_MEMORY_JUDGE_ROUTER (wins over file).
 # memory_judge_router_mode = "off"
 #

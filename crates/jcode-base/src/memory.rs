@@ -2474,18 +2474,47 @@ impl MemoryManager {
         SHAPE_ROUTER_JUDGE_ALLOWED.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// D2 router: whether the margin-gated judge router is engaged this
-    /// process (`memory_judge_router_mode`, default `"off"`; env
-    /// `JCODE_MEMORY_JUDGE_ROUTER` wins). Only the exact string `"on"`
-    /// engages; anything else (including garbage) is off, so the
-    /// flip-bar traffic stays comparable until the router is gated.
-    pub fn judge_router_enabled() -> bool {
-        crate::config::config()
+    /// How the per-turn Jev recall judge is engaged this process
+    /// (`memory_judge_router_mode`; env `JCODE_MEMORY_JUDGE_ROUTER` wins).
+    ///
+    /// Three states, because the R1 default-off demotion and the D2 margin
+    /// gate are DIFFERENT questions and one flag answering both made the
+    /// judge-acceptance tests unrunnable:
+    ///
+    /// - `Off` (default, `"off"`): the judge is never called; deterministic
+    ///   BM25 over the narrowed pool serves and strengthens the kept set.
+    /// - `MarginGated` (`"on"`): D2 router. Clean (high-margin) pools serve
+    ///   deterministically, confusable ones fall through to the judge.
+    /// - `Always` (`"always"`): every recall calls the judge, i.e. the
+    ///   pre-2026-11-01 shipped behaviour. Kept so the acceptance tests that
+    ///   assert the judge HTTP pipeline (and any operational rollback) have an
+    ///   exact way to ask for it.
+    ///
+    /// Garbage (including the empty string) is `Off`: an unparseable flag must
+    /// never re-enable a model call the operator did not ask for.
+    pub fn judge_mode() -> JudgeMode {
+        match crate::config::config()
             .agents
             .memory_judge_router_mode
             .trim()
             .to_ascii_lowercase()
-            == "on"
+            .as_str()
+        {
+            "always" => JudgeMode::Always,
+            "on" => JudgeMode::MarginGated,
+            _ => JudgeMode::Off,
+        }
+    }
+
+    /// Master switch: may the judge be called at all this process.
+    pub fn judge_enabled() -> bool {
+        Self::judge_mode() != JudgeMode::Off
+    }
+
+    /// D2 router: whether the margin-gated judge router is engaged. Only the
+    /// `MarginGated` state engages it; `Always` bypasses the gate by design.
+    pub fn judge_router_enabled() -> bool {
+        Self::judge_mode() == JudgeMode::MarginGated
     }
 
     /// D2 router margin math: s1-s2 gap over a DESCENDING fused-score
@@ -4507,7 +4536,7 @@ Rows without vectors are left for a later run."
         // R1 (2026-11-01): per-turn Jev judge demoted to opt-in. With the
         // flag OFF (default) we never call memory_jev::select; deterministic
         // BM25 retrieval over the narrowed pool serves instead.
-        if !Self::judge_router_enabled() {
+        if !Self::judge_enabled() {
             let relevant = Self::get_relevant_keywords_scoped(
                 &fallback_entries,
                 query,
@@ -5528,6 +5557,21 @@ static PREFILTER_TAIL_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 /// judge-ok turns never touch it. Process-wide, `Relaxed`. Surfaced in
 /// the debug-server-state metrics JSON (same-process daemon read).
 static KEYWORD_FALLBACK_SERVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How the per-turn Jev recall judge is engaged, parsed from
+/// `memory_judge_router_mode` (env `JCODE_MEMORY_JUDGE_ROUTER` wins). See
+/// [`MemoryManager::judge_mode`] for what each state does and why there are
+/// three of them rather than a bool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JudgeMode {
+    /// Deterministic BM25 serve; the judge is never called (default).
+    Off,
+    /// D2 margin gate: clean pools serve deterministically, confusable ones
+    /// fall through to the judge.
+    MarginGated,
+    /// Every recall calls the judge (pre-2026-11-01 shipped behaviour).
+    Always,
+}
 
 /// D2 router decision counters: how many recall turns the margin gate
 /// sent to the Jev judge (`ROUTED`) vs served deterministic top-5 +
