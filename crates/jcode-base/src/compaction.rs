@@ -2109,7 +2109,10 @@ impl CompactionManager {
                         encrypted_content: encrypted_content.clone(),
                     })
                     .unwrap_or_else(|| ContentBlock::Text {
-                        text: compacted_summary_text_block(&summary.text),
+                        text: compacted_summary_text_block(
+                            &summary.text,
+                            self.compacted_count,
+                        ),
                         cache_control: None,
                     });
 

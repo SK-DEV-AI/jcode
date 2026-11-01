@@ -593,18 +593,18 @@ fn summary_bullet_count(summary: &str) -> usize {
 /// grounding report is advisory and must never cause a refusal — see the
 /// module docs.
 ///
-/// A carried `## Verbatim Excerpts` section is STRIPPED before judgement (see
-/// `crate::compaction_excerpts`). Those excerpts are copied span text — code,
-/// logs, tables — so they repeat by nature and would otherwise read as a
-/// looping model on the `duplicate_bigram_ratio` axis. The gate judges what the
-/// MODEL wrote; the excerpts are verbatim by construction and are not the
-/// model's claim.
+/// A carried `## Verbatim Excerpts` or `## Re-enter` section is STRIPPED before
+/// judgement (see `crate::compaction_excerpts`). Those sections are machine-made:
+/// the excerpts are copied span text — code, logs, tables — so they repeat by
+/// nature and would read as a looping model on the `duplicate_bigram_ratio` axis;
+/// the re-entry index is a list of paths, which repeats by construction too. The
+/// gate judges what the MODEL wrote; neither section is the model's claim.
 pub fn accept_compaction_summary(
     summary: &str,
     evidence: &EvidenceAnchors,
     span_chars: usize,
 ) -> CompactionSummaryCheck {
-    let summary = crate::compaction_excerpts::strip_verbatim_excerpts(summary);
+    let summary = crate::compaction_excerpts::strip_generated_sections(summary);
     let floor = summary_length_floor(span_chars);
     let trimmed = summary.trim();
     let chars = trimmed.chars().count();

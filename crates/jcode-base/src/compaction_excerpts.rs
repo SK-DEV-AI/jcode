@@ -60,6 +60,35 @@ use std::hash::{Hash, Hasher};
 /// on, so changing it changes what a previously carried section looks like.
 pub const VERBATIM_EXCERPTS_HEADER: &str = "## Verbatim Excerpts";
 
+/// The header of the deterministic re-entry index (added 2026-11-01).
+///
+/// Unlike [`VERBATIM_EXCERPTS_HEADER`], this section is not model output and not
+/// citation-driven: the harness lists the paths the compacted span's tool calls
+/// touched. It exists because the resuming agent cannot know what it lost. A
+/// model asked for its own "files I need again" list is recall, and recall is
+/// exactly what a compacted agent has already lost; a computed list cannot be
+/// recalled wrongly.
+pub const REENTRY_HEADER: &str = "## Re-enter (read again before acting)";
+
+/// The most paths the re-entry index lists.
+///
+/// 40 is a bound, not a target: a long coding span touches hundreds of paths and
+/// past ~40 the list stops being an index and becomes a directory dump nobody
+/// reads. Newest first, so the freshest work survives the cap.
+pub const REENTRY_MAX_PATHS: usize = 40;
+
+/// The most bytes the re-entry index may occupy.
+///
+/// About 450 tokens, deliberately smaller than one verbatim excerpt: a path is a
+/// pointer, and pointers are cheap to store and expensive to wish you had.
+pub const REENTRY_MAX_CHARS: usize = 1_800;
+
+/// Tool-input keys that carry a single path.
+const REENTRY_PATH_KEYS: [&str; 4] = ["file_path", "notebook_path", "path", "path_file"];
+
+/// Tool-input keys that carry a list of paths.
+const REENTRY_PATH_LIST_KEYS: [&str; 2] = ["paths", "files"];
+
 /// The most items carried with one summary.
 ///
 /// A CAP, not a promise: the total budget below decides how many big items
@@ -121,26 +150,148 @@ pub struct VerbatimExcerptStats {
     pub dropped: usize,
 }
 
-/// Append the verbatim excerpts section to a finished summary.
+/// Attach the generated sections to a finished summary.
 ///
-/// Returns the summary text and what happened. When nothing qualifies, the
-/// summary is returned unchanged (trimmed of trailing whitespace) and
-/// `stats.emitted` is 0.
+/// Two sections, in this order and for different reasons:
+///
+/// 1. the deterministic **re-entry index** ([`build_reentry_index`]) — paths the
+///    span's tool calls touched, computed from the messages, never recalled;
+/// 2. the **verbatim excerpts** ([`build_verbatim_excerpts`]) — span text the
+///    model's own summary named.
+///
+/// They are assembled here rather than at the call sites because this is the ONE
+/// function all three summarizer paths (custom, native, builtin) pass through.
+/// Both sections go last, excerpts outermost, so [`strip_generated_sections`]
+/// removes them as a unit on re-compaction.
 ///
 /// `span` is the message slice the summarizer summarized (the compacted span,
 /// oldest first). A previous section already inside `summary_text` is removed
-/// first, so re-compacting never stacks them: the new section is derived from
+/// first, so re-compacting never stacks them: the new sections are derived from
 /// the new span.
 pub fn append_verbatim_excerpts(
     summary_text: &str,
     span: &[Message],
 ) -> (String, VerbatimExcerptStats) {
-    let base = strip_verbatim_excerpts(summary_text).trim_end().to_string();
+    let base = strip_generated_sections(summary_text)
+        .trim_end()
+        .to_string();
+    // Anchors are read from the MODEL's text only: the index lists dozens of
+    // paths, and every one of them would become an anchor that "cites" results
+    // the summary never mentioned.
     let (section, stats) = build_verbatim_excerpts(&base, span);
-    match section {
-        Some(section) => (format!("{base}\n\n{section}"), stats),
-        None => (base, stats),
+    let mut out = base;
+    if let Some(index) = build_reentry_index(span) {
+        out.push_str("\n\n");
+        out.push_str(&index);
     }
+    if let Some(section) = section {
+        out.push_str("\n\n");
+        out.push_str(&section);
+    }
+    (out, stats)
+}
+
+/// Build the re-entry index for `span`, or `None` when no tool call named a path.
+///
+/// Newest first, one line per path, `REENTRY_MAX_PATHS` and `REENTRY_MAX_CHARS`
+/// bounding the section. The count of paths left out is stated, because a
+/// silently truncated index reads as a complete one.
+pub fn build_reentry_index(span: &[Message]) -> Option<String> {
+    let paths = collect_tool_paths(span);
+    if paths.is_empty() {
+        return None;
+    }
+    let mut section = String::new();
+    section.push_str(REENTRY_HEADER);
+    section.push_str("\n\n");
+    section.push_str(
+        "Paths this span's tool calls touched, newest first. This list is computed from \
+         the tool calls, not recalled from the summary: it is the set of files the previous \
+         turns actually opened or wrote. A path here is a pointer, not a claim that you still \
+         hold its contents.",
+    );
+    let mut listed = 0usize;
+    for path in &paths {
+        if listed == REENTRY_MAX_PATHS {
+            break;
+        }
+        let line = format!("\n- {path}");
+        if section.len() + line.len() > REENTRY_MAX_CHARS {
+            break;
+        }
+        section.push_str(&line);
+        listed += 1;
+    }
+    let left_out = paths.len().saturating_sub(listed);
+    if left_out > 0 {
+        section.push_str(&format!(
+            "\n({left_out} further path(s) touched and not listed: this index is capped at \
+             {REENTRY_MAX_PATHS} paths.)\n"
+        ));
+    } else {
+        section.push('\n');
+    }
+    Some(section)
+}
+
+/// Every path named by a tool call in `span`, newest first, one entry per path.
+///
+/// Reads the arguments of every tool call rather than a table of tool names, so a
+/// new tool that takes a `path` is indexed without this function changing.
+fn collect_tool_paths(span: &[Message]) -> Vec<String> {
+    let mut encountered: Vec<String> = Vec::new();
+    for message in span {
+        for block in &message.content {
+            let ContentBlock::ToolUse { input, .. } = block else {
+                continue;
+            };
+            let serde_json::Value::Object(map) = input else {
+                continue;
+            };
+            for key in REENTRY_PATH_KEYS {
+                if let Some(serde_json::Value::String(path)) = map.get(key) {
+                    push_path(&mut encountered, path);
+                }
+            }
+            for key in REENTRY_PATH_LIST_KEYS {
+                if let Some(serde_json::Value::Array(items)) = map.get(key) {
+                    for item in items {
+                        if let serde_json::Value::String(path) = item {
+                            push_path(&mut encountered, path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Newest first: walk the encounters backwards, so a path touched twice is
+    // listed once, at the position of its most recent touch.
+    let mut out: Vec<String> = Vec::new();
+    for path in encountered.into_iter().rev() {
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Record one path, if it looks like one and was not already recorded in this
+/// position.
+fn push_path(paths: &mut Vec<String>, raw: &str) {
+    let path = raw.trim();
+    if path.is_empty() {
+        return;
+    }
+    // A bare word is a search key, not a file: require a separator or a suffix.
+    if !path.contains('/') && !path.contains('.') {
+        return;
+    }
+    paths.push(path.to_string());
+}
+
+/// Remove a previously carried re-entry index, returning the text before it.
+pub fn strip_reentry_index(text: &str) -> &str {
+    strip_section(text, REENTRY_HEADER)
 }
 
 /// Remove a previously carried excerpts section, returning the model's summary.
@@ -149,7 +300,31 @@ pub fn append_verbatim_excerpts(
 /// text is untouched. Everything after the header goes with it, because the
 /// section is always appended last (see [`append_verbatim_excerpts`]).
 pub fn strip_verbatim_excerpts(text: &str) -> &str {
-    for (index, _) in text.match_indices(VERBATIM_EXCERPTS_HEADER) {
+    strip_section(text, VERBATIM_EXCERPTS_HEADER)
+}
+
+/// Remove every generated section, returning the model's own text.
+///
+/// This is what the compaction gate must judge, and what a re-compaction must
+/// start from: the sections are machine-made, so judging them as model output
+/// produces false verdicts (repeated paths read as a loop) and stacking them
+/// re-compaction after re-compaction buries the summary.
+pub fn strip_generated_sections(text: &str) -> &str {
+    let mut end = text.len();
+    for header in [REENTRY_HEADER, VERBATIM_EXCERPTS_HEADER] {
+        for (index, _) in text.match_indices(header) {
+            let line_start = text[..index].rfind('\n').map_or(0, |newline| newline + 1);
+            if line_start == index && index < end {
+                end = index;
+            }
+        }
+    }
+    text[..end].trim_end()
+}
+
+/// Cut `text` at the first line-start occurrence of `header`.
+fn strip_section<'a>(text: &'a str, header: &str) -> &'a str {
+    for (index, _) in text.match_indices(header) {
         let line_start = text[..index].rfind('\n').map_or(0, |newline| newline + 1);
         if line_start == index {
             return text[..line_start].trim_end();
@@ -849,6 +1024,109 @@ mod tests {
         );
 
         let check = accept_compaction_summary(&text, &EvidenceAnchors::from_text(&summary), 0);
+        assert_eq!(check.verdict, CompactionSummaryVerdict::Accept);
+    }
+
+    fn tool_use_with(input: serde_json::Value) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "t".to_string(),
+                name: "read".to_string(),
+                input,
+                thought_signature: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        }
+    }
+
+    fn index_paths(section: &str) -> Vec<String> {
+        section
+            .lines()
+            .filter_map(|line| line.strip_prefix("- "))
+            .map(|path| path.trim().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn reentry_index_lists_paths_newest_first_without_repeats() {
+        let span = vec![
+            tool_use_with(serde_json::json!({ "file_path": "crates/a.rs" })),
+            tool_use_with(serde_json::json!({ "file_path": "crates/b.rs" })),
+            // Touching a.rs again moves it to the newest position, once.
+            tool_use_with(serde_json::json!({ "path": "crates/a.rs" })),
+            tool_use_with(serde_json::json!({ "paths": ["docs/plan.md", "docs/plan.md"] })),
+            // A bare word is a search key, not a file.
+            tool_use_with(serde_json::json!({ "pattern": "compaction" })),
+        ];
+        let section = build_reentry_index(&span).expect("paths were touched");
+        assert!(section.starts_with(REENTRY_HEADER));
+        assert_eq!(
+            index_paths(&section),
+            vec![
+                "docs/plan.md".to_string(),
+                "crates/a.rs".to_string(),
+                "crates/b.rs".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn reentry_index_is_absent_when_no_tool_named_a_path() {
+        let span = vec![
+            tool_use_with(serde_json::json!({ "command": "cargo test -p jcode-base" })),
+            tool_use_with(serde_json::Value::Null),
+        ];
+        assert!(build_reentry_index(&span).is_none());
+        // An empty span must not produce an empty section either.
+        assert!(build_reentry_index(&[]).is_none());
+    }
+
+    #[test]
+    fn reentry_index_caps_paths_and_says_how_many_were_left_out() {
+        let mut span = Vec::new();
+        for index in 0..(REENTRY_MAX_PATHS + 7) {
+            span.push(tool_use_with(serde_json::json!({
+                "file_path": format!("crates/dir{index}/file.rs")
+            })));
+        }
+        let section = build_reentry_index(&span).expect("paths were touched");
+        assert_eq!(index_paths(&section).len(), REENTRY_MAX_PATHS);
+        assert!(
+            section.contains("7 further path(s) touched and not listed"),
+            "a truncated index must say what it dropped: {section}"
+        );
+        // The byte cap holds too, prose and note included.
+        assert!(section.len() <= REENTRY_MAX_CHARS + 200, "{section}");
+    }
+
+    #[test]
+    fn recompaction_does_not_stack_reentry_sections() {
+        let span = vec![tool_use_with(serde_json::json!({ "file_path": "crates/a.rs" }))];
+        let (once, _) = append_verbatim_excerpts("## Task\n- did things\n", &span);
+        let (twice, _) = append_verbatim_excerpts(&once, &span);
+        assert_eq!(twice.matches(REENTRY_HEADER).count(), 1, "{twice}");
+        assert_eq!(twice.matches("- crates/a.rs").count(), 1, "{twice}");
+        assert!(twice.contains("- did things"));
+    }
+
+    #[test]
+    fn gate_ignores_the_reentry_index() {
+        // 40 repetitions of the same path shape are exactly what a loop detector
+        // must NOT see: the index is machine-made, not written by the model.
+        let mut span = Vec::new();
+        for index in 0..30 {
+            span.push(tool_use_with(serde_json::json!({
+                "file_path": format!("crates/same/path{index}.rs")
+            })));
+        }
+        let summary = "## Task\n- Touched thirty files under crates/same\n- Nothing else\n";
+        let (text, _) = append_verbatim_excerpts(summary, &span);
+        assert!(text.contains(REENTRY_HEADER));
+
+        assert_eq!(strip_generated_sections(&text), summary.trim_end());
+        let check = accept_compaction_summary(&text, &EvidenceAnchors::from_text(summary), 0);
         assert_eq!(check.verdict, CompactionSummaryVerdict::Accept);
     }
 }

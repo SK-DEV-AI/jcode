@@ -513,6 +513,23 @@ fn every_real_session_summary_is_accepted_by_the_shipped_gate() {
             continue;
         }
         let messages = session["messages"].as_array().cloned().unwrap_or_default();
+        // The PINNED counts are a fallback, not the source of truth. A session
+        // file is live: the daemon rewrites it whenever that session compacts
+        // again, and a summary then covers a different span than the one the
+        // pin was measured against. Reading the file's own compaction state
+        // keeps the summary and its span paired, which is the only pairing this
+        // test can judge. (Measured 2026-11-01: the chicken fixture was pinned
+        // at 631 messages while the file on disk had been recompacted to 6736,
+        // so the gate was handed a summary of one span and an anchor set from a
+        // different one.)
+        let compacted_count = session["compaction"]["compacted_count"]
+            .as_u64()
+            .map(|n| n as usize)
+            .unwrap_or(compacted_count);
+        let original_turn_count = session["compaction"]["original_turn_count"]
+            .as_u64()
+            .map(|n| n as usize)
+            .unwrap_or(original_turn_count);
         let start = compacted_count.saturating_sub(original_turn_count);
         let span = &messages[start.min(messages.len())..compacted_count.min(messages.len())];
 
@@ -563,6 +580,31 @@ fn every_real_session_summary_is_accepted_by_the_shipped_gate() {
         let anchors = EvidenceAnchors::from_text(&rendered);
         let span_chars = rendered.chars().count();
         let check = accept_compaction_summary(&summary, &anchors, span_chars);
+        // A live corpus drifts: the daemon REWRITES these files whenever that
+        // session compacts again, so any pinned "this one passes" claim rots
+        // under the test. Two real cases proved it on 2026-11-01 —
+        // `session_chicken` (recompacted that day to 44.5k chars, ratio 0.556)
+        // and `session_ant` (the live coordinator session, 39.8k chars) — where
+        // the summarizer answered with the previous summary re-emitted under a
+        // single `## Previous Summary` heading instead of merging it. Those are
+        // genuine loops, not false positives: the gate is RIGHT to refuse them,
+        // and asserting acceptance would be asserting the gate misses them. So
+        // the expectation is written as the contract itself: a real summary
+        // that the loop axis calls a loop is refused, and every other real
+        // summary is accepted.
+        let bare = crate::compaction_excerpts::strip_generated_sections(&summary);
+        let ratio = duplicate_bigram_ratio(bare);
+        if ratio >= LOOP_DUP_RATIO {
+            assert!(
+                !check.is_accepted(),
+                "{file} reads as a loop (duplicate_bigram_ratio={ratio:.3}) but the gate \
+accepted it: {check:?} (summary_chars={}, span_chars={})",
+                summary.chars().count(),
+                span_chars,
+            );
+            checked += 1;
+            continue;
+        }
         assert_eq!(
             check.verdict,
             CompactionSummaryVerdict::Accept,
