@@ -2730,6 +2730,15 @@ impl App {
             });
         let ttl_is_estimate = baseline
             .is_some_and(|baseline| crate::provider::cache_ttl_is_estimate(&baseline.provider));
+        // Static system-prompt length on each side, so a `system_changed` notice
+        // can say how much it moved (the daemon-side monitor does the same).
+        let old_system_chars = baseline
+            .and_then(|baseline| baseline.signature.as_ref())
+            .map(|signature| signature.system_static_chars);
+        let new_system_chars = request
+            .signature
+            .as_ref()
+            .map(|signature| signature.system_static_chars);
         crate::kv_cache_monitor::describe_miss(
             shared,
             &crate::kv_cache_monitor::MissContext {
@@ -2749,6 +2758,8 @@ impl App {
                 ttl_is_estimate,
                 expected_tokens,
                 read_tokens,
+                old_system_chars,
+                new_system_chars,
                 first_changed_message,
             },
         )
