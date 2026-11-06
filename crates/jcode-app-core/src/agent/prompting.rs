@@ -157,6 +157,24 @@ impl Agent {
         split.dynamic_part.push_str(reminder);
     }
 
+    fn append_plan_reinjection(&self, split: &mut crate::prompt::SplitSystemPrompt) {
+        if !plan_reinject_enabled() {
+            return;
+        }
+        let Some(block) = render_live_plan_block(&self.session.id) else {
+            return;
+        };
+        if !split.dynamic_part.is_empty() {
+            split.dynamic_part.push_str("\n\n");
+        }
+        split.dynamic_part.push_str(&block);
+        crate::logging::info(&format!(
+            "Plan re-injection: {} chars (~{} tokens)",
+            block.len(),
+            crate::util::estimate_tokens(&block)
+        ));
+    }
+
     /// Build split system prompt for better caching
     /// Returns static (cacheable) and dynamic (not cached) parts separately
     pub(super) fn build_system_prompt_split(
@@ -216,6 +234,8 @@ impl Agent {
 
         self.append_current_turn_system_reminder(&mut split);
 
+        self.append_plan_reinjection(&mut split);
+
         split
     }
 
@@ -227,5 +247,154 @@ impl Agent {
         _memory_event_tx: Option<crate::memory::MemoryEventSink>,
     ) -> Option<crate::memory::PendingMemory> {
         self.build_memory_prompt_nonblocking_shared(messages.to_vec().into(), _memory_event_tx)
+    }
+}
+
+/// Default OFF: flip with `JCODE_PLAN_REINJECT=1` (or true/yes/on).
+pub fn plan_reinject_enabled() -> bool {
+    match std::env::var("JCODE_PLAN_REINJECT") {
+        Ok(value) => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Render the live plan/todo for one session as a capped text block.
+/// Returns `None` when there is nothing to inject.
+pub fn render_live_plan_block(session_id: &str) -> Option<String> {
+    let todos = crate::todo::load_todos(session_id).unwrap_or_default();
+    let plan = crate::todo::load_plan(session_id).unwrap_or_default();
+
+    let has_intent = plan
+        .user_intention
+        .as_ref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_understanding = plan.understands_user_intent.is_some();
+    if todos.is_empty() && !has_intent && !has_understanding {
+        return None;
+    }
+
+    const CAP_CHARS: usize = 2000; // ~500 tokens at 4 chars/token
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("# Live Plan (re-injected each turn)".to_string());
+    if has_intent {
+        lines.push(format!(
+            "Intent: {}",
+            plan.user_intention.as_deref().unwrap().trim()
+        ));
+    }
+    if let Some(u) = plan.understands_user_intent {
+        lines.push(format!("Understanding: {}", u.as_str()));
+    }
+    if !todos.is_empty() {
+        lines.push("Todos:".to_string());
+        for todo in &todos {
+            let group = todo
+                .group
+                .as_deref()
+                .map(|g| format!(" [{}]", g))
+                .unwrap_or_default();
+            lines.push(format!("- [{}] {}{}", todo.status, todo.content, group));
+        }
+    }
+
+    let mut block = lines.join("\n");
+    if block.len() > CAP_CHARS {
+        let marker = "\n... (truncated to ~500 tokens)";
+        let keep = CAP_CHARS.saturating_sub(marker.len());
+        let mut truncated: String = block.chars().take(keep).collect();
+        if let Some(idx) = truncated.rfind('\n') {
+            truncated.truncate(idx);
+        }
+        truncated.push_str(marker);
+        block = truncated;
+    }
+    Some(block)
+}
+
+#[cfg(test)]
+mod plan_reinject_tests {
+    use super::*;
+
+    fn with_temp_home() -> (tempfile::TempDir, Option<std::ffi::OsString>) {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let prev = std::env::var_os("JCODE_HOME");
+        crate::env::set_var("JCODE_HOME", dir.path());
+        (dir, prev)
+    }
+
+    fn restore_home(prev: Option<std::ffi::OsString>) {
+        match prev {
+            Some(v) => crate::env::set_var("JCODE_HOME", v),
+            None => crate::env::remove_var("JCODE_HOME"),
+        }
+    }
+
+    #[test]
+    fn renders_none_when_empty() {
+        let (dir, prev) = with_temp_home();
+        let _guard = crate::storage::lock_test_env();
+        assert!(render_live_plan_block("empty-session").is_none());
+        drop(dir);
+        restore_home(prev);
+    }
+
+    #[test]
+    fn renders_and_stays_under_cap() {
+        let (dir, prev) = with_temp_home();
+        let _guard = crate::storage::lock_test_env();
+        let session = "measure-session";
+        let plan = crate::todo::TodoPlan {
+            user_intention: Some("do the thing".to_string()),
+            understands_user_intent: Some(crate::todo::IntentUnderstanding::Clear),
+            ..Default::default()
+        };
+        crate::todo::save_plan(session, &plan).expect("save plan");
+        let todos = vec![crate::todo::TodoItem {
+            content: "task one".to_string(),
+            status: "in_progress".to_string(),
+            priority: "high".to_string(),
+            id: "t1".to_string(),
+            ..Default::default()
+        }];
+        crate::todo::save_todos(session, &todos).expect("save todos");
+
+        let block = render_live_plan_block(session).expect("block");
+        let tokens = crate::util::estimate_tokens(&block);
+        println!("MEASURED_PLAN_REINJECT_CHARS={} TOKENS={}", block.len(), tokens);
+        assert!(tokens <= 500, "got {} tokens", tokens);
+        assert!(block.contains("Live Plan"));
+        assert!(block.contains("task one"));
+
+        drop(dir);
+        restore_home(prev);
+    }
+
+    #[test]
+    fn caps_large_plan() {
+        let (dir, prev) = with_temp_home();
+        let _guard = crate::storage::lock_test_env();
+        let session = "big-session";
+        let todos: Vec<crate::todo::TodoItem> = (0..200)
+            .map(|i| crate::todo::TodoItem {
+                content: format!("a fairly long todo item number {} with extra context", i),
+                status: "pending".to_string(),
+                priority: "high".to_string(),
+                id: format!("t{}", i),
+                ..Default::default()
+            })
+            .collect();
+        crate::todo::save_todos(session, &todos).expect("save todos");
+        let block = render_live_plan_block(session).expect("block");
+        let tokens = crate::util::estimate_tokens(&block);
+        println!("MEASURED_PLAN_REINJECT_BIG_CHARS={} TOKENS={}", block.len(), tokens);
+        assert!(tokens <= 500, "got {} tokens", tokens);
+        assert!(block.contains("truncated"));
+
+        drop(dir);
+        restore_home(prev);
     }
 }
