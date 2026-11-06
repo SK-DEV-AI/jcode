@@ -20,11 +20,14 @@ use super::*;
 ///
 /// This is the shape `SUMMARY_PROMPT` asks for. The fixture as stored here is
 /// ~1.8k chars and is ACCEPTED by the gate (see
-/// `a_real_bulleted_compaction_summary_at_the_bar_is_accepted`). The ceiling
-/// (`MAX_COMPACTION_SUMMARY_CHARS`, 9,000 chars) is exercised separately by
-/// `a_real_but_oversized_compaction_summary_is_refused_as_too_long`, which
-/// builds a genuinely oversized input from this same text. Do not "fix" a
-/// failure here by widening the ceiling; the ceiling is the point.
+/// `a_real_bulleted_compaction_summary_at_the_bar_is_accepted`). The ceiling is
+/// exercised separately by
+/// `a_real_but_oversized_compaction_summary_is_refused_as_too_long`, which builds
+/// a genuinely oversized input from this same text. The ceiling is span-RELATIVE
+/// (`compaction_summary_ceiling`): `max(9,000 chars, 30% of the span)`. Do not
+/// "fix" a failure here by widening the ratio; the ratio is the point. It exists
+/// because a flat 9,000-char bar refused our own real 25,751- and 36,174-char
+/// summaries and drove four live compactions onto a raw message drop.
 const REAL_BULLETED_SUMMARY: &str = r#"## Session Consolidation Summary — `session_ant_1789317667267_c17939a1a5960233`
 
 - **Task:** Consolidate the full transcript of session `session_ant_1789317667267_c17939a1a5960233` (title "sup") into project-scope memory, following the ordered protocol: (1) semantic-search memory per candidate predicate, (2) verify survivors against raw transcript + newer rows, (3) tombstone/link on contradiction. Durable facts only; NOOP where nothing material.
@@ -109,32 +112,104 @@ fn real_summary_at_the_bar() -> String {
         .join("\n")
 }
 
+/// A real-shaped summary of MORE than `min_chars` characters, built by repeating
+/// the real fixture.
+///
+/// Exact repetition is deliberate. This helper exists to exercise the LENGTH axis
+/// alone, so a `Looped` verdict is an outcome the caller must tolerate and never
+/// rely on — see `a_long_summary_of_a_long_span_is_not_refused_for_length`, which
+/// asserts only that the refusal is not a size refusal.
+fn repeated_summary_above(min_chars: usize) -> String {
+    let base_chars = REAL_BULLETED_SUMMARY.trim().chars().count();
+    let repeats = (min_chars / base_chars) + 1;
+    REAL_BULLETED_SUMMARY.repeat(repeats)
+}
+
 /// An oversized summary is refused as `TooLong`, and specifically for the
 /// ceiling — not for being short, echoing, looping, unevidenced or sectionless.
 /// A refusal loses nothing: the covered messages stay in context and the session
 /// retries. The real fixture is only ~1.8k chars (accepted), so to exercise the
-/// ceiling we repeat it until it exceeds `MAX_COMPACTION_SUMMARY_CHARS`.
+/// ceiling we repeat it until it exceeds the ceiling for this span.
 #[test]
 fn a_real_but_oversized_compaction_summary_is_refused_as_too_long() {
     let anchors = real_span();
-    let repeats = (MAX_COMPACTION_SUMMARY_CHARS / REAL_BULLETED_SUMMARY.trim().chars().count()) + 1;
+    let span_chars = 50_667;
+    let ceiling = compaction_summary_ceiling(span_chars);
+    let repeats = (ceiling / REAL_BULLETED_SUMMARY.trim().chars().count()) + 1;
     let oversized = REAL_BULLETED_SUMMARY.repeat(repeats);
     let expected_chars = oversized.trim().chars().count();
     assert!(
-        expected_chars > MAX_COMPACTION_SUMMARY_CHARS,
+        expected_chars > ceiling,
         "the constructed input must actually exceed the ceiling"
     );
-    let check = accept_compaction_summary(&oversized, &anchors, 50_667);
+    let check = accept_compaction_summary(&oversized, &anchors, span_chars);
     assert_eq!(
         check.verdict,
         CompactionSummaryVerdict::TooLong {
             chars: expected_chars,
-            max: MAX_COMPACTION_SUMMARY_CHARS,
+            max: ceiling,
         },
         "the ceiling did not fire on an oversized summary: {:?}",
         check.verdict
     );
     assert!(!check.is_accepted());
+}
+
+/// The ceiling is the absolute backstop or 30% of the span, whichever is LARGER.
+///
+/// Arithmetic only, no fixtures: this is the invariant the two live refusals of
+/// 2026-11-06 turned on. 25,751 chars of a 204,271-char span and 36,174 of
+/// 224,913 must both be INSIDE the ceiling, and a summary that is not a real
+/// reduction must be outside it.
+#[test]
+fn the_ceiling_is_the_larger_of_the_backstop_and_thirty_percent_of_the_span() {
+    // Small spans: the absolute backstop wins, unchanged from the old bar.
+    assert_eq!(compaction_summary_ceiling(0), MAX_COMPACTION_SUMMARY_CHARS);
+    assert_eq!(
+        compaction_summary_ceiling(20_000),
+        MAX_COMPACTION_SUMMARY_CHARS
+    );
+    // 20,000 * 30% = 6,000 < 9,000, so the backstop still governs.
+    assert_eq!(
+        compaction_summary_ceiling(50_667),
+        50_667 * MAX_COMPACTION_SUMMARY_SPAN_PERCENT / 100
+    );
+    // The two live refusals now fit, with room.
+    assert!(compaction_summary_ceiling(204_271) > 25_751);
+    assert!(compaction_summary_ceiling(224_913) > 36_174);
+    // A summary that is not a reduction of its span is still refused.
+    assert!(204_271 > compaction_summary_ceiling(204_271));
+}
+
+/// **The live regression of 2026-11-06.** A real-shaped summary that is a
+/// genuine reduction of a large span must never be refused for LENGTH, however
+/// many characters it is.
+///
+/// Measured from `~/.jcode/logs/jcode-2026-11-06.log`: the summarizer produced
+/// 25,751 chars for a 204,271-char span and 36,174 for a 224,913-char span.
+/// Under the old flat 9,000-char bar both were refused as `TooLong`, the
+/// in-flight background compaction was then aborted as
+/// `superseded by hard compact`, and 135 then 148 messages were DROPPED with no
+/// summary at all. Only the length verdict is asserted here: any other refusal
+/// (loop, echo, evidence, section) is a separate axis with its own tests.
+#[test]
+fn a_long_summary_of_a_long_span_is_not_refused_for_length() {
+    let anchors = real_span();
+    let span_chars = 204_271;
+    let summary = repeated_summary_above(25_751);
+    assert!(
+        summary.trim().chars().count() > MAX_COMPACTION_SUMMARY_CHARS,
+        "the fixture must be well above the absolute backstop"
+    );
+    let check = accept_compaction_summary(&summary, &anchors, span_chars);
+    assert!(
+        !matches!(
+            check.verdict,
+            CompactionSummaryVerdict::TooLong { .. } | CompactionSummaryVerdict::TooShort { .. }
+        ),
+        "a real reduction of a 204k-char span was refused for size: {:?}",
+        check.verdict
+    );
 }
 
 /// **The load-bearing test of this whole lane.**
@@ -464,7 +539,8 @@ fn thresholds_are_the_measured_values() {
     assert!((LOOP_DUP_RATIO - 0.34).abs() < f64::EPSILON);
     assert_eq!(COMPACTION_SUMMARY_SPAN_DIVISOR, 500);
     assert_eq!(MIN_COMPACTION_SUMMARY_CHARS, 12);
-    assert_eq!(COMPACTION_SUMMARY_GATE_VERSION, "compaction-summary-gate-v1");
+    assert_eq!(MAX_COMPACTION_SUMMARY_SPAN_PERCENT, 30);
+    assert_eq!(COMPACTION_SUMMARY_GATE_VERSION, "compaction-summary-gate-v2");
 }
 
 // ------------------------------------------------------- LIVE PROOF
@@ -646,14 +722,21 @@ fn every_real_session_summary_is_accepted_by_the_shipped_gate() {
         // genuine loops, not false positives: the gate is RIGHT to refuse them,
         // and asserting acceptance would be asserting the gate misses them. So
         // the expectation is written as the contract itself: a real summary
-        // above `MAX_COMPACTION_SUMMARY_CHARS` is refused as `TooLong` (a refusal
+        // above the SPAN-RELATIVE ceiling (`compaction_summary_ceiling`, i.e.
+        // `max(9,000 chars, 30% of span)`) is refused as `TooLong` (a refusal
         // loses nothing — the covered messages stay in context), a real summary
         // that the loop axis calls a loop is refused, and every other real
         // summary is accepted.
+        //
+        // 2026-11-06: this used the flat `MAX_COMPACTION_SUMMARY_CHARS` bar and
+        // failed the shipped gate's own live corpus (`session_swan`, 22,497 chars
+        // of a 1,235,799-char span — 1.8% of its span, accepted, correctly). The
+        // bar that mattered was the span-relative one all along.
         let bare = crate::compaction_excerpts::strip_generated_sections(&summary);
         let ratio = duplicate_bigram_ratio(bare);
         let bare_trimmed_chars = bare.trim().chars().count();
-        let is_too_long = bare_trimmed_chars > MAX_COMPACTION_SUMMARY_CHARS;
+        let ceiling = compaction_summary_ceiling(span_chars);
+        let is_too_long = bare_trimmed_chars > ceiling;
         let is_loop = ratio >= LOOP_DUP_RATIO && bare.trim().split_whitespace().count() >= 6;
 
         if is_too_long {
@@ -663,10 +746,10 @@ fn every_real_session_summary_is_accepted_by_the_shipped_gate() {
                 check.verdict,
                 CompactionSummaryVerdict::TooLong {
                     chars: bare_trimmed_chars,
-                    max: MAX_COMPACTION_SUMMARY_CHARS,
+                    max: ceiling,
                 },
                 "{file} is oversized ({bare_trimmed_chars} chars, ceiling \
-{MAX_COMPACTION_SUMMARY_CHARS}) but the gate did not refuse it as TooLong: \
+{ceiling}) but the gate did not refuse it as TooLong: \
 {check:?} (span_chars={})",
                 span_chars,
             );

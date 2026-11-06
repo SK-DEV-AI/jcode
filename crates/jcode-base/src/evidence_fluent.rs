@@ -79,7 +79,11 @@ use std::collections::BTreeSet;
 
 /// Version tag for the gate. Bump when the rules change, so a recorded
 /// verdict can never be silently re-interpreted under new rules.
-pub const COMPACTION_SUMMARY_GATE_VERSION: &str = "compaction-summary-gate-v1";
+///
+/// v2 (2026-11-06): the length ceiling became span-RELATIVE
+/// ([`compaction_summary_ceiling`]) because the flat 9,000-char bar of v1 refused
+/// this session's own real summaries.
+pub const COMPACTION_SUMMARY_GATE_VERSION: &str = "compaction-summary-gate-v2";
 
 /// Minimum characters a summary must carry, whatever the span size.
 ///
@@ -88,11 +92,37 @@ pub const COMPACTION_SUMMARY_GATE_VERSION: &str = "compaction-summary-gate-v1";
 /// span-relative floor in [`COMPACTION_SUMMARY_SPAN_DIVISOR`] does the real
 /// work.
 pub const MIN_COMPACTION_SUMMARY_CHARS: usize = 12;
-/// Hard ceiling for a model-written compaction summary (characters). Mirrors
-/// the `~9,000 characters` bar in `SUMMARY_PROMPT`. An oversized summary is
-/// refused so the compaction retries instead of storing a handoff that is a
-/// copy of the session.
+/// Hard ceiling for a model-written compaction summary (characters), used as the
+/// ABSOLUTE BACKSTOP. Mirrors the `~9,000 characters` bar in `SUMMARY_PROMPT`.
+///
+/// This alone is NOT the ceiling: a real 204,271-char span summarises to 25,751
+/// chars and a 224,913-char span to 36,174 chars — 6-8x smaller than what they
+/// replace, which is exactly what the mechanism exists for — and refusing those
+/// sent four live compactions in one session onto `critical_rescue` and a raw
+/// message DROP (log `jcode-2026-11-06.log`). The operative limit is
+/// [`compaction_summary_ceiling`], which only refuses a summary that is not a
+/// real reduction of its span.
 pub const MAX_COMPACTION_SUMMARY_CHARS: usize = 9_000;
+
+/// A summary may use at most this % of the character count of the span it
+/// replaces.
+///
+/// Calibrated against the eight real summaries in `~/.jcode/sessions` and two
+/// live ones measured 2026-11-06: they ran 1.74% .. 18.26% of their span. 30%
+/// therefore sits ~1.6x above the worst observed real summary and still refuses
+/// a "summary" that is a copy of the session.
+pub const MAX_COMPACTION_SUMMARY_SPAN_PERCENT: usize = 30;
+
+/// The length ceiling for a summary of a `span_chars`-character span: the
+/// absolute backstop or a fixed fraction of the span, whichever is LARGER.
+///
+/// Larger, not smaller, because each limit guards a different failure: the
+/// backstop stops a tiny span being summarised into a novel, and the fraction
+/// stops a span being copied. Taking the minimum would re-introduce the bug this
+/// function exists to fix.
+pub fn compaction_summary_ceiling(span_chars: usize) -> usize {
+    MAX_COMPACTION_SUMMARY_CHARS.max(span_chars * MAX_COMPACTION_SUMMARY_SPAN_PERCENT / 100)
+}
 
 /// The span must be at least this many times larger than the summary floor.
 ///
@@ -496,9 +526,12 @@ pub enum CompactionSummaryVerdict {
     ///
     /// `chars` is the summary's length, `floor` the length it had to reach.
     TooShort { chars: usize, floor: usize },
-    /// The summary exceeded the hard size bar (default 9,000 chars) and was
-    /// refused so the compaction retries instead of storing an oversized
-    /// handoff.
+    /// The summary exceeded the span-relative ceiling and was refused so the
+    /// compaction retries instead of storing a handoff that is a copy of the
+    /// session.
+    ///
+    /// `max` is the ceiling that applied: `max(9,000 chars, 30% of the span)`
+    /// from [`compaction_summary_ceiling`], not a flat bar.
     TooLong { chars: usize, max: usize },
     /// The model pasted the compaction prompt back instead of answering.
     PromptEcho,
@@ -615,16 +648,14 @@ pub fn accept_compaction_summary(
 ) -> CompactionSummaryCheck {
     let summary = crate::compaction_excerpts::strip_generated_sections(summary);
     let floor = summary_length_floor(span_chars);
+    let ceiling = compaction_summary_ceiling(span_chars);
     let trimmed = summary.trim();
     let chars = trimmed.chars().count();
 
     let verdict = if chars < floor {
         CompactionSummaryVerdict::TooShort { chars, floor }
-    } else if chars > MAX_COMPACTION_SUMMARY_CHARS {
-        CompactionSummaryVerdict::TooLong {
-            chars,
-            max: MAX_COMPACTION_SUMMARY_CHARS,
-        }
+    } else if chars > ceiling {
+        CompactionSummaryVerdict::TooLong { chars, max: ceiling }
     } else if prompt_echoed(trimmed) {
         CompactionSummaryVerdict::PromptEcho
     } else if duplicate_bigram_ratio(trimmed) >= LOOP_DUP_RATIO
