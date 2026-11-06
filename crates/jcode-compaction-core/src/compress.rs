@@ -42,15 +42,11 @@ pub fn compress(content: &str, head: usize, tail: usize) -> String {
     // belong to a collapsible boilerplate run (handled below).
     let mut retained = vec![false; n];
     let head_n = head.min(n);
-    for i in 0..head_n {
-        retained[i] = true;
-    }
+    retained[..head_n].fill(true);
     let tail_start = n.saturating_sub(tail);
-    for i in tail_start..n {
-        retained[i] = true;
-    }
-    for i in 0..n {
-        if important[i] {
+    retained[tail_start..].fill(true);
+    for (i, is_important_line) in important.iter().enumerate() {
+        if *is_important_line {
             retained[i] = true;
         }
     }
@@ -69,9 +65,7 @@ pub fn compress(content: &str, head: usize, tail: usize) -> String {
         let run_len = j - i;
         let has_important = (i..j).any(|k| important[k]);
         if run_len >= COMPRESS_COLLAPSE_MIN_RUN && !has_important {
-            for k in i..j {
-                collapsible[k] = true;
-            }
+            collapsible[i..j].fill(true);
         }
         i = j;
     }
