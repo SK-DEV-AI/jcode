@@ -36,10 +36,15 @@ pub use jcode_compaction_core::{
     build_emergency_summary_text,
     compacted_summary_text_block, content_char_count, effective_context_tokens_from_usage,
     emergency_strip_large_images, emergency_truncate_large_payloads, estimate_compaction_tokens,
-    is_image_rejection_error, is_request_payload_too_large_error, mean_embedding,
+    inject_last_assistant_message, is_image_rejection_error, is_request_payload_too_large_error, mean_embedding,
     message_char_count, reusable_cache_tokens_from_usage, safe_compaction_cutoff,
     semantic_cache_key, semantic_goal_text, semantic_message_text, strip_large_images_in_contents,
     summary_payload_char_count,
+    // Content-aware tool-result compressor (crates/jcode-compaction-core/src/compress.rs).
+    compress::compress_tool_result, compress::maybe_compress_tool_output, compress::should_compress,
+    compress::tool_compress_enabled, compress::is_compressible_tool, compress::is_repetition_heavy,
+    compress::COMPRESS_HEAD_LINES, compress::COMPRESS_TAIL_LINES, compress::COMPRESS_MIN_CHARS,
+    compress::COMPRESS_MIN_LINES, compress::COMPRESS_MIN_REPEAT_COUNT,
 };
 
 const HARD_THRESHOLD_PENDING_WAIT_MS: u64 = 15_000;

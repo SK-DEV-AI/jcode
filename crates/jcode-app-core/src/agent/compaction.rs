@@ -57,6 +57,30 @@ impl Agent {
         if let Some(event) = event.as_ref() {
             self.note_compaction_applied();
             self.persist_session_best_effort("compaction completion");
+            // Cheap 80% alternative (SELF-COMPACT-DESIGN.md): carry the agent's
+            // final assistant message verbatim as "What I was about to do".
+            let last = self.last_assistant_text();
+            if let Some(last) = last {
+                if !last.trim().is_empty() {
+                    if let Some(state) = self.session.compaction.as_mut() {
+                        state.summary_text =
+                            crate::compaction::inject_last_assistant_message(
+                                &state.summary_text,
+                                &last,
+                            );
+                    }
+                    // push the injected text back into the manager so the live
+                    // context carries it, then persist.
+                    let provider_messages = self.session.messages_for_provider();
+                    let compaction = self.registry.compaction();
+                    if let Ok(mut manager) = compaction.try_write() {
+                        if let Some(state) = self.session.compaction.as_ref() {
+                            manager.restore_persisted_state_with(state, &provider_messages);
+                        }
+                    }
+                    self.persist_session_best_effort("compaction injection");
+                }
+            }
             let opt = |value: &Option<u64>| value.map(|v| v.to_string()).unwrap_or_default();
             let opt_usize =
                 |value: &Option<usize>| value.map(|v| v.to_string()).unwrap_or_default();

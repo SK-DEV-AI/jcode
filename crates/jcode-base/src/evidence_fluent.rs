@@ -88,6 +88,11 @@ pub const COMPACTION_SUMMARY_GATE_VERSION: &str = "compaction-summary-gate-v1";
 /// span-relative floor in [`COMPACTION_SUMMARY_SPAN_DIVISOR`] does the real
 /// work.
 pub const MIN_COMPACTION_SUMMARY_CHARS: usize = 12;
+/// Hard ceiling for a model-written compaction summary (characters). Mirrors
+/// the `~9,000 characters` bar in `SUMMARY_PROMPT`. An oversized summary is
+/// refused so the compaction retries instead of storing a handoff that is a
+/// copy of the session.
+pub const MAX_COMPACTION_SUMMARY_CHARS: usize = 9_000;
 
 /// The span must be at least this many times larger than the summary floor.
 ///
@@ -491,6 +496,10 @@ pub enum CompactionSummaryVerdict {
     ///
     /// `chars` is the summary's length, `floor` the length it had to reach.
     TooShort { chars: usize, floor: usize },
+    /// The summary exceeded the hard size bar (default 9,000 chars) and was
+    /// refused so the compaction retries instead of storing an oversized
+    /// handoff.
+    TooLong { chars: usize, max: usize },
     /// The model pasted the compaction prompt back instead of answering.
     PromptEcho,
     /// The output looped.
@@ -611,6 +620,11 @@ pub fn accept_compaction_summary(
 
     let verdict = if chars < floor {
         CompactionSummaryVerdict::TooShort { chars, floor }
+    } else if chars > MAX_COMPACTION_SUMMARY_CHARS {
+        CompactionSummaryVerdict::TooLong {
+            chars,
+            max: MAX_COMPACTION_SUMMARY_CHARS,
+        }
     } else if prompt_echoed(trimmed) {
         CompactionSummaryVerdict::PromptEcho
     } else if duplicate_bigram_ratio(trimmed) >= LOOP_DUP_RATIO
@@ -650,6 +664,10 @@ impl std::fmt::Display for CompactionSummaryVerdict {
             CompactionSummaryVerdict::TooShort { chars, floor } => write!(
                 f,
                 "refused: {chars} chars, below the {floor}-char floor for this span"
+            ),
+            CompactionSummaryVerdict::TooLong { chars, max } => write!(
+                f,
+                "refused: {chars} chars, above the {max}-char ceiling for a summary"
             ),
             CompactionSummaryVerdict::PromptEcho => {
                 write!(f, "refused: echoed the compaction prompt instead of answering")
