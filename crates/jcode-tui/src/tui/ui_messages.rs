@@ -562,33 +562,32 @@ fn render_kv_cache_footer(msg: &DisplayMessage, width: u16) -> Option<Vec<Line<'
     let warn = content.starts_with("⚠️");
     let summary = kv_cache_footer_summary(body);
     let body = summary.as_deref().unwrap_or(body);
-    let prefix = "╰ ";
-    let max = (width as usize).saturating_sub(prefix.len() + 1).max(1);
-    let text = if unicode_width::UnicodeWidthStr::width(body) > max {
-        let mut out = String::new();
-        let mut used = 0;
-        for ch in body.chars() {
-            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-            if used + w + 1 > max {
-                break;
-            }
-            used += w;
-            out.push(ch);
-        }
-        out.push('…');
-        out
-    } else {
-        body.to_string()
-    };
+    // Never silently drop the cause. The footer used to truncate the whole
+    // summary to one line with a trailing "…", which cut off the very part
+    // that names WHY the cache missed. Wrap instead, so every clause
+    // (including the computed detail) stays visible. `╰ ` occupies two
+    // display columns; continuation lines are indented to match.
     let color = if warn {
         system_message_color()
     } else {
         dim_color()
     };
-    Some(vec![Line::from(vec![
-        Span::styled(prefix, Style::default().fg(dim_color())),
-        Span::styled(text, Style::default().fg(color)),
-    ])])
+    let text_width = (width as usize).saturating_sub(2).max(1);
+    let chunks = wrap_todo_detail(body, text_width);
+    let chunks = if chunks.is_empty() {
+        vec![String::new()]
+    } else {
+        chunks
+    };
+    let mut lines = Vec::with_capacity(chunks.len());
+    for (i, chunk) in chunks.into_iter().enumerate() {
+        let prefix = if i == 0 { "╰ " } else { "  " };
+        lines.push(Line::from(vec![
+            Span::styled(prefix, Style::default().fg(dim_color())),
+            Span::styled(chunk, Style::default().fg(color)),
+        ]));
+    }
+    Some(lines)
 }
 
 fn parse_kv_token_count(s: &str) -> Option<f64> {
@@ -5283,10 +5282,13 @@ mod kv_cache_footer_tests {
         let message = super::DisplayMessage::system(format!("ℹ️ {body}"));
         for width in [12_u16, 30, 80, 120] {
             let lines = super::render_kv_cache_footer(&message, width).unwrap();
-            assert_eq!(lines.len(), 1);
-            assert!(lines[0].width() <= usize::from(width));
+            assert!(!lines.is_empty());
+            for line in &lines {
+                assert!(line.width() <= usize::from(width), "line too wide at {width}: {line:?}");
+            }
+            let joined: String = lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(" ");
             if width >= 80 {
-                assert!(lines[0].to_string().contains("prefix unchanged"));
+                assert!(joined.contains("prefix unchanged"));
             }
         }
         let unrelated = "KV cache miss [low read] turn 2: ~15K tokens resent (detail mentions [prefix unchanged]).";
@@ -5314,5 +5316,23 @@ mod kv_cache_footer_tests {
         let s = super::kv_cache_footer_summary(body).expect("summary");
         assert!(s.contains("+4651 chars"), "{s}");
         assert!(s.contains("static system prompt"), "{s}");
+    }
+
+    #[test]
+    fn footer_keeps_cause_visible_at_narrow_widths() {
+        let body = "⚠️ KV cache miss [harness: system changed] turn 1 call 1: 32.7K cached / 32.7K expected tokens: ~0 tokens resent (static system prompt 24881 -> 25167 chars (+286 chars); tools, provider, model and the message prefix are unchanged, so the change is inside the system prompt). See KV_CACHE_USAGE in logs.";
+        let body = body.trim_start_matches("⚠️ ").to_string();
+        let message = super::DisplayMessage::system(format!("⚠️ {body}"));
+        for width in [80_u16, 60] {
+            let lines = super::render_kv_cache_footer(&message, width).unwrap();
+            let joined: String = lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n");
+            assert!(
+                joined.contains("inside the system prompt"),
+                "cause dropped at width {width}: {joined}"
+            );
+            for line in &lines {
+                assert!(line.width() <= usize::from(width), "line too wide at {width}: {line:?}");
+            }
+        }
     }
 }
