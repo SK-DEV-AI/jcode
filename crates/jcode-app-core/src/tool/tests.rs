@@ -1877,7 +1877,12 @@ async fn only_the_known_open_world_tools_are_ineligible_for_openai_strict_mode()
     /// before the #711/#713 eligibility changes, so this is pre-existing.
     // applet and swarm used to be ineligible only because of a root combiner;
     // root combiners are now flattened (OpenAI rejects them outright).
-    const KNOWN_OPEN_WORLD_TOOLS: &[&str] = &["batch", "browser"];
+    // `todo` is ineligible by design: its phases -> lanes -> items tree carries optional
+    // fields (stage, details, lane, waiting_on) and OpenAI strict mode requires every
+    // property to be required and every object closed, so expressing it strictly would
+    // mean making those fields mandatory. It therefore runs as an open-world tool, like
+    // `batch` (arbitrary tool_calls objects) and `browser` (free-form params).
+    const KNOWN_OPEN_WORLD_TOOLS: &[&str] = &["batch", "browser", "todo"];
 
     let provider: Arc<dyn Provider> = Arc::new(MockProvider);
     let registry = Registry::new(provider).await;
