@@ -18,7 +18,13 @@ use super::*;
 
 /// A REAL bulleted compaction summary, abridged but structurally exact.
 ///
-/// This is the shape `SUMMARY_PROMPT` asks for. It must be ACCEPTED.
+/// This is the shape `SUMMARY_PROMPT` asks for. The fixture as stored here is
+/// ~1.8k chars and is ACCEPTED by the gate (see
+/// `a_real_bulleted_compaction_summary_at_the_bar_is_accepted`). The ceiling
+/// (`MAX_COMPACTION_SUMMARY_CHARS`, 9,000 chars) is exercised separately by
+/// `a_real_but_oversized_compaction_summary_is_refused_as_too_long`, which
+/// builds a genuinely oversized input from this same text. Do not "fix" a
+/// failure here by widening the ceiling; the ceiling is the point.
 const REAL_BULLETED_SUMMARY: &str = r#"## Session Consolidation Summary — `session_ant_1789317667267_c17939a1a5960233`
 
 - **Task:** Consolidate the full transcript of session `session_ant_1789317667267_c17939a1a5960233` (title "sup") into project-scope memory, following the ordered protocol: (1) semantic-search memory per candidate predicate, (2) verify survivors against raw transcript + newer rows, (3) tombstone/link on contradiction. Durable facts only; NOOP where nothing material.
@@ -92,18 +98,63 @@ fn short_tokens_are_ignored() {
 
 // --------------------------------------------------- THE REAL-SURFACE TEST
 
+/// The same real summary, capped to the size bar: every section label and
+/// anchor kept, each line clipped. This is the shape a well-behaved summarizer
+/// must produce, and it must be ACCEPTED.
+fn real_summary_at_the_bar() -> String {
+    REAL_BULLETED_SUMMARY
+        .lines()
+        .map(|line| line.chars().take(200).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// An oversized summary is refused as `TooLong`, and specifically for the
+/// ceiling — not for being short, echoing, looping, unevidenced or sectionless.
+/// A refusal loses nothing: the covered messages stay in context and the session
+/// retries. The real fixture is only ~1.8k chars (accepted), so to exercise the
+/// ceiling we repeat it until it exceeds `MAX_COMPACTION_SUMMARY_CHARS`.
+#[test]
+fn a_real_but_oversized_compaction_summary_is_refused_as_too_long() {
+    let anchors = real_span();
+    let repeats = (MAX_COMPACTION_SUMMARY_CHARS / REAL_BULLETED_SUMMARY.trim().chars().count()) + 1;
+    let oversized = REAL_BULLETED_SUMMARY.repeat(repeats);
+    let expected_chars = oversized.trim().chars().count();
+    assert!(
+        expected_chars > MAX_COMPACTION_SUMMARY_CHARS,
+        "the constructed input must actually exceed the ceiling"
+    );
+    let check = accept_compaction_summary(&oversized, &anchors, 50_667);
+    assert_eq!(
+        check.verdict,
+        CompactionSummaryVerdict::TooLong {
+            chars: expected_chars,
+            max: MAX_COMPACTION_SUMMARY_CHARS,
+        },
+        "the ceiling did not fire on an oversized summary: {:?}",
+        check.verdict
+    );
+    assert!(!check.is_accepted());
+}
+
 /// **The load-bearing test of this whole lane.**
 ///
-/// A REAL bulleted compaction summary must be ACCEPTED. If this test fails,
-/// the mechanism is wrong — the fix is never to adjust the test.
+/// A REAL bulleted compaction summary inside the bar must be ACCEPTED. If this
+/// test fails, the mechanism is wrong — a size ceiling that refuses a compliant
+/// summary is worse than no ceiling, because the session can never compact.
 ///
 /// This is the test the previous gate (a prose gate) would have FAILED: it
 /// demanded 8..45 words per sentence, terminal punctuation, and no short
 /// fragments, and it accepted 0 of the 8 real summaries in `~/.jcode/sessions`.
 #[test]
-fn a_real_bulleted_compaction_summary_is_accepted() {
+fn a_real_bulleted_compaction_summary_at_the_bar_is_accepted() {
     let anchors = real_span();
-    let check = accept_compaction_summary(REAL_BULLETED_SUMMARY, &anchors, 50_667);
+    let summary = real_summary_at_the_bar();
+    assert!(
+        summary.chars().count() <= MAX_COMPACTION_SUMMARY_CHARS,
+        "the fixture is meant to be inside the bar"
+    );
+    let check = accept_compaction_summary(&summary, &anchors, 50_667);
     assert_eq!(
         check.verdict,
         CompactionSummaryVerdict::Accept,
@@ -126,7 +177,7 @@ fn the_length_floor_sits_below_every_real_summary() {
         "the floor must sit well below a real summary: {floor}"
     );
     assert_eq!(
-        accept_compaction_summary(REAL_BULLETED_SUMMARY, &anchors, 59_188).verdict,
+        accept_compaction_summary(&real_summary_at_the_bar(), &anchors, 59_188).verdict,
         CompactionSummaryVerdict::Accept
     );
 }
@@ -491,6 +542,10 @@ fn every_real_session_summary_is_accepted_by_the_shipped_gate() {
 
     let mut checked = 0usize;
     let mut present = 0usize;
+    let mut skipped_empty = 0usize;
+    let mut too_long_count = 0usize;
+    let mut loop_count = 0usize;
+    let mut accepted_count = 0usize;
     for (file, compacted_count, original_turn_count) in cases {
         let path = sessions_dir.join(file);
         if !path.exists() {
@@ -510,6 +565,7 @@ fn every_real_session_summary_is_accepted_by_the_shipped_gate() {
             .unwrap_or_default()
             .to_string();
         if summary.trim().is_empty() {
+            skipped_empty += 1;
             continue;
         }
         let messages = session["messages"].as_array().cloned().unwrap_or_default();
@@ -590,11 +646,36 @@ fn every_real_session_summary_is_accepted_by_the_shipped_gate() {
         // genuine loops, not false positives: the gate is RIGHT to refuse them,
         // and asserting acceptance would be asserting the gate misses them. So
         // the expectation is written as the contract itself: a real summary
+        // above `MAX_COMPACTION_SUMMARY_CHARS` is refused as `TooLong` (a refusal
+        // loses nothing — the covered messages stay in context), a real summary
         // that the loop axis calls a loop is refused, and every other real
         // summary is accepted.
         let bare = crate::compaction_excerpts::strip_generated_sections(&summary);
         let ratio = duplicate_bigram_ratio(bare);
-        if ratio >= LOOP_DUP_RATIO {
+        let bare_trimmed_chars = bare.trim().chars().count();
+        let is_too_long = bare_trimmed_chars > MAX_COMPACTION_SUMMARY_CHARS;
+        let is_loop = ratio >= LOOP_DUP_RATIO && bare.trim().split_whitespace().count() >= 6;
+
+        if is_too_long {
+            // The ceiling is the FIRST arm of the gate, so an oversized
+            // summary is refused as `TooLong` regardless of any other axis.
+            assert_eq!(
+                check.verdict,
+                CompactionSummaryVerdict::TooLong {
+                    chars: bare_trimmed_chars,
+                    max: MAX_COMPACTION_SUMMARY_CHARS,
+                },
+                "{file} is oversized ({bare_trimmed_chars} chars, ceiling \
+{MAX_COMPACTION_SUMMARY_CHARS}) but the gate did not refuse it as TooLong: \
+{check:?} (span_chars={})",
+                span_chars,
+            );
+            assert!(!check.is_accepted());
+            too_long_count += 1;
+            checked += 1;
+            continue;
+        }
+        if is_loop {
             assert!(
                 !check.is_accepted(),
                 "{file} reads as a loop (duplicate_bigram_ratio={ratio:.3}) but the gate \
@@ -602,6 +683,7 @@ accepted it: {check:?} (summary_chars={}, span_chars={})",
                 summary.chars().count(),
                 span_chars,
             );
+            loop_count += 1;
             checked += 1;
             continue;
         }
@@ -614,6 +696,7 @@ accepted it: {check:?} (summary_chars={}, span_chars={})",
             span_chars,
             check.floor,
         );
+        accepted_count += 1;
         checked += 1;
     }
     // The corpus is what the gate is calibrated against, so a corpus that is
@@ -621,6 +704,10 @@ accepted it: {check:?} (summary_chars={}, span_chars={})",
     // longer has all of its anchors. A corpus that is ABSENT entirely (a fresh
     // machine, a CI box, or a machine with unrelated sessions) is a skip — the
     // `present == 0` branch below.
+    println!(
+        "corpus counts: checked={} present={} too_long={} loop={} accepted={} skipped_empty={}",
+        checked, present, too_long_count, loop_count, accepted_count, skipped_empty
+    );
     if present == 0 {
         // None of the calibration sessions are on this machine. The gate's
         // calibration is a property of that corpus, not of the code, so there
