@@ -247,7 +247,22 @@ impl SessionPicker {
                 SessionStatus::Active => ("▶", rgb(100, 200, 100), "active".to_string()),
                 SessionStatus::Closed => ("✓", dim, format!("closed {}", time_ago)),
                 SessionStatus::Crashed { .. } => {
-                    ("💥", rgb(220, 100, 100), format!("crashed {}", time_ago))
+                    // Design §3 (auto-resume): distinct picker state for a
+                    // dead-lettered or in-progress resumed session.
+                    if let Some(record) = jcode_app_core::autoresume::load_record(&session.id) {
+                        use jcode_app_core::autoresume::AutoResumeStatus;
+                        match record.status {
+                            AutoResumeStatus::DeadLetter => {
+                                ("💥", rgb(180, 80, 80), format!("crashed - auto-resume failed {}", time_ago))
+                            }
+                            AutoResumeStatus::Armed | AutoResumeStatus::Running => {
+                                ("⏳", rgb(255, 193, 7), format!("resuming… {}", time_ago))
+                            }
+                            _ => ("💥", rgb(220, 100, 100), format!("crashed {}", time_ago)),
+                        }
+                    } else {
+                        ("💥", rgb(220, 100, 100), format!("crashed {}", time_ago))
+                    }
                 }
                 SessionStatus::Reloaded => ("🔄", user_clr, format!("reloaded {}", time_ago)),
                 SessionStatus::Compacted => {

@@ -48,9 +48,9 @@ pub const AUTO_RESUME_MIN_BACKOFF: std::time::Duration = std::time::Duration::fr
 
 /// Kill switch (design §3: "no flag = no ship").
 ///
-/// Default OFF in this slice: the design's §8 step 6 (boot stagger, 30-90s
-/// inter-resume jitter, foreground-turn preemption) is not landed yet, and
-/// design §8 itself says "default off until step 6 lands". The user turns it on
+/// Default OFF in this slice: boot stagger (jitter + foreground preemption)
+/// landed here, but the feature stays off until the user flips it on, so
+/// measurement can happen before any default change. The user turns it on
 /// deliberately.
 ///
 /// This module only ever READS the environment. It never writes
@@ -61,6 +61,20 @@ pub const AUTO_RESUME_KILL_SWITCH_ENV: &str = "JCODE_AUTO_RESUME";
 /// sleeping 60s. Unset in production; never consulted when unset.
 pub const AUTO_RESUME_BACKOFF_OVERRIDE_ENV: &str = "JCODE_AUTO_RESUME_BACKOFF_SECS";
 
+/// Design §6: jittered gap (30-90s) between consecutive resumed attempts, so
+/// a poison-input crash loop cannot lockstep with proxy rate-limit windows.
+pub const AUTO_RESUME_INTER_RESUME_JITTER_MIN_SECS: u64 = 30;
+pub const AUTO_RESUME_INTER_RESUME_JITTER_MAX_SECS: u64 = 90;
+
+/// A single jittered gap for the boot stagger. Randomised per call so
+/// consecutive resumes do not align with proxy rate-limit windows.
+pub fn inter_resume_jitter() -> std::time::Duration {
+    use rand::Rng;
+    let secs = rand::rng().random_range(
+        AUTO_RESUME_INTER_RESUME_JITTER_MIN_SECS..=AUTO_RESUME_INTER_RESUME_JITTER_MAX_SECS,
+    );
+    std::time::Duration::from_secs(secs)
+}
 fn resume_records_dir() -> Result<PathBuf> {
     Ok(crate::storage::jcode_dir()?.join("auto-resume"))
 }
@@ -526,7 +540,7 @@ pub fn evaluate_candidate(
 /// Whether the streaming-marker directory can be read at all. `false` is the
 /// fail-noisy branch from `crash::had_streaming_marker`, which design §5 forbids
 /// auto-spending on.
-fn streaming_marker_dir_readable() -> bool {
+pub fn streaming_marker_dir_readable() -> bool {
     match crate::storage::streaming_pids_dir() {
         Some(dir) => std::fs::read_dir(&dir).is_ok(),
         None => false,

@@ -271,6 +271,12 @@ pub(crate) async fn run_resume_attempt(
 ) -> bool {
     let session_id = record.session_id.clone();
 
+    // Design §6 user preemption: yield while any foreground user turn is
+    // active, so background spend never competes with a user paying attention.
+    while crate::turn_cancel_registry::has_any_active_turn() {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+
     // Re-check the budget at the last possible moment: the plan is computed at
     // boot, but the attempt fires later, and a resumed turn can itself die and
     // leave a record that must not be re-spent.
@@ -400,12 +406,19 @@ reason=agent is busy; another path already owns this session"
                 );
             }
         }
+        // Design §4: historian runs exactly once, after the resumed turn
+        // completes or dead-letters (suppressed on the crash path). Fire the
+        // session_end hook now so the historian consolidates the resumed
+        // transcript.
+        guard.fire_session_lifecycle_hook("session_end", "close");
         drop(offload_scope);
     });
     // The turn runs detached (it is a background spend path with its own
     // bookkeeping), so "started" means the task was spawned, not that it
     // finished.
-    let _ = handle;
+    let _ = handle.await;
+    // Design §6: jittered gap between consecutive resumes.
+    tokio::time::sleep(crate::autoresume::inter_resume_jitter()).await;
     true
 }
 

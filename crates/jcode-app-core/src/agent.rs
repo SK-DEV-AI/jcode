@@ -2004,7 +2004,18 @@ impl Agent {
         // session_end with a crash SOURCE tag so the historian consolidates
         // them; the script appends a mid-turn cut-off caveat when
         // JCODE_HOOK_SOURCE=crash. Same automation skip as the close path.
-        self.fire_session_lifecycle_hook("session_end", "crash");
+        // Design §4 (auto-resume): when auto-resume is armed for this crash
+        // (positive streaming marker), suppress the crash-time historian
+        // fire — the session did not "end", it died mid-turn. The historian
+        // runs exactly once, after the resumed turn completes/dead-letters
+        // (crash_resume fires session_end there). This avoids a double
+        // write into the same store from two writers.
+        let suppress_historian = crate::autoresume::auto_resume_enabled()
+            && crate::session::positive_streaming_marker(&self.session.id).is_positive()
+            && crate::autoresume::streaming_marker_dir_readable();
+        if !suppress_historian {
+            self.fire_session_lifecycle_hook("session_end", "crash");
+        }
         if self.session.hook_trigger.is_none() && self.session.parent_id.is_none() {
             Self::record_transcript_episodes(&self.session.messages, &self.session.id);
         }

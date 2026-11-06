@@ -153,10 +153,18 @@ impl Drop for ActiveTurnGuard {
     }
 }
 
+/// Whether ANY session currently has a running turn. Used by the auto-resume
+/// boot stagger to suspend background resumes while a foreground user turn is
+/// active (design §6 user preemption).
+pub fn has_any_active_turn() -> bool {
+    ACTIVE_TURNS
+        .lock()
+        .ok()
+        .is_some_and(|map| map.values().any(|turns| !turns.is_empty()))
+}
 /// Whether any turn is currently registered as running for `session_id`.
-///
+
 /// A cancel that arrives while the session is idle has nothing to stop, but
-/// the "no local task" path still fires the signal and only clears it on a
 /// 500ms timer, because it cannot tell an idle session from one whose turn is
 /// owned by another connection. Any message sent inside that window is aborted
 /// the instant it starts, which looks to the user like a message that vanished
