@@ -5,6 +5,12 @@ use crate::tool::ToolOutput;
 pub(super) const MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY: usize = 512 * 1024;
 
 pub(super) fn cap_tool_output_for_history(tool_name: &str, mut output: ToolOutput) -> ToolOutput {
+    // Content-aware compression for log-shaped tool output (bash first).
+    // Off by default (JCODE_TOOL_COMPRESS); byte-for-byte preservation of
+    // surviving lines; long linear files pass through untouched. Runs before
+    // the hard 512 KB cap so compression can shrink the payload first.
+    output.output = crate::compaction::maybe_compress_tool_output(tool_name, &output.output);
+
     if output.output.chars().count() <= MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY {
         return output;
     }
@@ -19,6 +25,8 @@ pub(super) fn cap_tool_output_for_history(tool_name: &str, mut output: ToolOutpu
 }
 
 pub(super) fn cap_sdk_tool_content_for_history(tool_name: &str, content: String) -> String {
+    let content = crate::compaction::maybe_compress_tool_output(tool_name, &content);
+
     if content.chars().count() <= MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY {
         return content;
     }
