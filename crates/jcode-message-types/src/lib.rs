@@ -644,12 +644,26 @@ impl ToolCall {
             return serde_json::Value::Object(serde_json::Map::new());
         }
 
-        // Keep explicit non-object arguments (`null`, numbers, arrays,
-        // strings) and unparseable JSON as-is. Coercing them to `{}` ran the
-        // tool with missing arguments and hid the malformed call from
-        // `validation_error`, so the model never got a schema correction and
-        // could repeat the same bad call indefinitely.
-        serde_json::from_str::<serde_json::Value>(trimmed).unwrap_or(serde_json::Value::Null)
+        // A complete JSON value keeps its existing semantics: objects stay
+        // objects, and explicit non-object arguments (`null`, numbers,
+        // arrays, strings) are preserved so `validation_error` can report
+        // the real kind to the model instead of a fabricated `{}`.
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            return value;
+        }
+
+        // A truncated JSON OBJECT (a non-empty object prefix that never
+        // closed, e.g. `{"command":"ls -la"` or `{"path":"/a","content":"…`)
+        // is recoverable: drop the incomplete trailing member (if any) and
+        // close the open containers, so the salvaged object reaches the
+        // existing repair path instead of being discarded as `null`.
+        if let Some(value) = salvage_truncated_object(trimmed) {
+            return value;
+        }
+
+        // Keep genuinely invalid input (arrays, scalars, non-JSON garbage)
+        // as `null` so it stays fail-closed.
+        serde_json::Value::Null
     }
 
     pub fn validation_error(&self) -> Option<String> {
@@ -680,6 +694,156 @@ impl ToolCall {
     pub fn refresh_intent_from_input(&mut self) {
         self.intent = Self::intent_from_input(&self.input);
     }
+}
+
+/// Best-effort recovery for a truncated JSON object: drop the incomplete
+/// trailing member (if any) and close the open containers. Returns `None`
+/// when nothing non-empty can be salvaged.
+fn salvage_truncated_object(input: &str) -> Option<serde_json::Value> {
+    let chars: Vec<char> = input.chars().collect();
+    if chars.is_empty() || chars[0] != '{' {
+        return None;
+    }
+
+    // Collect candidate cut positions (char indices, exclusive). A cut is only
+    // ever taken at a top-level comma (or at the end when the input ended
+    // outside a string), so a half-written trailing key/value is dropped
+    // rather than half-kept. Nested containers are closed by appending their
+    // missing closers.
+    let mut cuts: Vec<usize> = Vec::new();
+    cuts.push(chars.len());
+
+    // Top-level comma positions.
+    let mut depth: i32 = 0;
+    let mut in_string = false;
+    let mut escape = false;
+    let mut stack: Vec<char> = Vec::new(); // expected closers
+    for (idx, &c) in chars.iter().enumerate() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '{' => {
+                depth += 1;
+                stack.push('}');
+            }
+            '[' => {
+                depth += 1;
+                stack.push(']');
+            }
+            '}' | ']' => {
+                depth -= 1;
+                stack.pop();
+            }
+            ',' if depth == 1 => {
+                // comma at top level: cut before it
+                cuts.push(idx);
+            }
+            _ => {}
+        }
+    }
+
+    // If the whole input ended inside an unclosed string, the end cut is
+    // unusable; drop it (the comma cuts, if any, remain). The same applies when
+    // the input ended in the middle of a bare token: closing `{"limit":12`
+    // would silently keep a *partial* number, which is a plausible-but-wrong
+    // argument rather than a visibly missing one.
+    let last_trimmed = chars
+        .iter()
+        .rev()
+        .find(|c| !c.is_whitespace())
+        .copied()
+        .unwrap_or(' ');
+    let ended_mid_token = !matches!(last_trimmed, '"' | '}' | ']' | ',');
+    if in_string || ended_mid_token {
+        // remove the full-length cut
+        cuts.retain(|&c| c != chars.len());
+    }
+
+    // Dedup and sort descending so the longest salvage is tried first.
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts.reverse();
+
+    for &cut in &cuts {
+        // Build prefix chars[..cut], dropping a trailing comma if present.
+        let mut prefix: Vec<char> = chars[..cut].to_vec();
+        // trim trailing whitespace
+        while let Some(&last) = prefix.last() {
+            if last.is_whitespace() {
+                prefix.pop();
+            } else {
+                break;
+            }
+        }
+        // drop trailing comma
+        if prefix.last() == Some(&',') {
+            prefix.pop();
+            while let Some(&last) = prefix.last() {
+                if last.is_whitespace() {
+                    prefix.pop();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Recompute string state and open stack for this prefix.
+        let mut in_str = false;
+        let mut esc = false;
+        let mut st: Vec<char> = Vec::new();
+        let mut ok = true;
+        for &c in &prefix {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if c == '\\' {
+                    esc = true;
+                } else if c == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match c {
+                '"' => in_str = true,
+                '{' => st.push('}'),
+                '[' => st.push(']'),
+                '}' | ']' => {
+                    ok = st.pop().is_some();
+                    if !ok {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !ok || in_str {
+            continue;
+        }
+
+        // Close all open containers.
+        let mut candidate: String = prefix.iter().collect();
+        for c in st.iter().rev() {
+            candidate.push(*c);
+        }
+
+        match serde_json::from_str::<serde_json::Value>(&candidate) {
+            Ok(serde_json::Value::Object(map)) if !map.is_empty() => {
+                return Some(serde_json::Value::Object(map));
+            }
+            _ => {}
+        }
+    }
+
+    None
 }
 
 fn json_value_kind(value: &serde_json::Value) -> &'static str {
@@ -1106,6 +1270,90 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod streamed_input_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn truncated_object_is_salvaged() {
+        assert_eq!(
+            ToolCall::parse_streamed_input_to_object(r#"{"command":"ls -la""#),
+            json!({"command": "ls -la"})
+        );
+    }
+
+    #[test]
+    fn truncated_object_with_incomplete_string_value_drops_trailing_member() {
+        assert_eq!(
+            ToolCall::parse_streamed_input_to_object(r#"{"path":"/a","content":"…"#),
+            json!({"path": "/a"})
+        );
+    }
+
+    #[test]
+    fn nested_truncated_object_is_salvaged() {
+        assert_eq!(
+            ToolCall::parse_streamed_input_to_object(r#"{"a":{"b":"c""#),
+            json!({"a": {"b": "c"}})
+        );
+    }
+
+    #[test]
+    fn complete_object_is_unchanged() {
+        assert_eq!(
+            ToolCall::parse_streamed_input_to_object(r#"{"x":1,"y":"z"}"#),
+            json!({"x": 1, "y": "z"})
+        );
+    }
+
+    #[test]
+    fn array_and_garbage_stay_null() {
+        assert_eq!(
+            ToolCall::parse_streamed_input_to_object("["),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            ToolCall::parse_streamed_input_to_object("not json at all"),
+            serde_json::Value::Null
+        );
+        // existing test: single brace stays null
+        assert_eq!(
+            ToolCall::parse_streamed_input_to_object("{"),
+            serde_json::Value::Null
+        );
+    }
+
+    /// A cut taken mid bare token would keep a *partial* value: closing
+    /// `{"limit":12` to `{"limit":12}` guesses at a number the model never
+    /// finished writing, and a plausible-but-wrong argument is worse than a
+    /// visibly missing one. Only a closed string/container or a trailing comma
+    /// allows the end cut.
+    #[test]
+    fn truncated_bare_token_is_not_salvaged() {
+        for input in [
+            r#"{"limit":12"#,
+            r#"{"a":tr"#,
+            r#"{"a":-1."#,
+        ] {
+            assert_eq!(
+                ToolCall::parse_streamed_input_to_object(input),
+                serde_json::Value::Null,
+                "{input} must not be closed into a partial value"
+            );
+        }
+    }
+
+    /// The same input stays salvageable when an earlier member is complete and
+    /// the cut lands on the comma before the truncated bare token.
+    #[test]
+    fn truncated_bare_token_after_complete_member_keeps_the_complete_part() {
+        assert_eq!(
+            ToolCall::parse_streamed_input_to_object(r#"{"path":"/a","limit":12"#),
+            json!({"path": "/a"})
+        );
+    }
+}
 #[cfg(test)]
 mod tool_use_block_tests {
     use super::*;
