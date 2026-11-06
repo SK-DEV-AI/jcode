@@ -58,9 +58,13 @@ pub fn record(source: &'static str, detail: impl Into<String>) {
 
 /// Most recent documented invalidation recorded at or after `since`.
 ///
-/// `since` should be the completion time of the previous request (the
-/// baseline): an invalidation recorded between the last request and the
-/// current one is what explains a miss on the current one.
+/// `since` should be the start time of the previous request (the baseline's
+/// `started_at`): an invalidation recorded during that request falls at or
+/// after its start even though the request only completes later, so using the
+/// completion time as the floor drops it (the journal timing gap). Using the
+/// start time keeps entries recorded during the previous request visible to
+/// the next request's miss classification without pulling in entries from
+/// earlier requests.
 pub fn most_recent_since(since: Instant) -> Option<DocumentedInvalidation> {
     let journal = JOURNAL
         .lock()

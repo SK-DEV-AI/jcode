@@ -617,6 +617,17 @@ fn kv_cache_footer_summary(body: &str) -> Option<String> {
         .split_once('~')
         .and_then(|(_, rest)| rest.split_once(" tokens"))
         .map(|(n, _)| n.trim().to_string());
+    // The computed detail sits inside the final parenthesis, e.g.
+    // "(static system prompt 24651 -> 24937 chars (+286 chars))". Take
+    // everything between the opening "resent (" and the LAST ")" so a detail
+    // that itself carries parentheses survives intact. The compact footer is
+    // the only place a user sees why a miss happened, so the delta belongs in
+    // it, not only in the logs.
+    let detail = body
+        .split_once("resent (")
+        .and_then(|(_, rest)| rest.rsplit_once(')'))
+        .map(|(d, _)| d.trim().to_string())
+        .filter(|d| !d.is_empty());
     let hit = body.split_once(" cached / ").and_then(|(before, after)| {
         let cached = parse_kv_token_count(before.rsplit(' ').next()?)?;
         let expected = parse_kv_token_count(after.split(' ').next()?)?;
@@ -627,6 +638,9 @@ fn kv_cache_footer_summary(body: &str) -> Option<String> {
         None => kind.to_string(),
     };
     let mut parts = vec![lead, reason];
+    if let Some(detail) = detail {
+        parts.push(detail);
+    }
     if body
         .split_once(']')
         .is_some_and(|(_, tail)| tail.trim_start().starts_with("[prefix unchanged]"))
@@ -5264,7 +5278,7 @@ mod kv_cache_footer_tests {
         let body = "KV cache miss [low read] [prefix unchanged] turn 2 call 3: 4.35K cached / 20K expected tokens: ~15.6K tokens resent (cause unconfirmed).";
         assert_eq!(
             super::kv_cache_footer_summary(body).as_deref(),
-            Some("15.6K KV cache miss · low read · prefix unchanged · 22% hit")
+            Some("15.6K KV cache miss · low read · cause unconfirmed · prefix unchanged · 22% hit")
         );
         let message = super::DisplayMessage::system(format!("ℹ️ {body}"));
         for width in [12_u16, 30, 80, 120] {
@@ -5279,7 +5293,7 @@ mod kv_cache_footer_tests {
         assert!(
             !super::kv_cache_footer_summary(unrelated)
                 .unwrap()
-                .contains("prefix unchanged")
+                .contains(" · prefix unchanged")
         );
     }
 
@@ -5290,7 +5304,15 @@ mod kv_cache_footer_tests {
         );
         assert_eq!(
             s.as_deref(),
-            Some("19.0K KV cache miss · provider switch · 60% hit")
+            Some("19.0K KV cache miss · provider switch · x · 60% hit")
         );
+    }
+
+    #[test]
+    fn footer_includes_computed_detail_delta() {
+        let body = "KV cache miss [system_changed] turn 3 call 2: 28.6K cached / 47.6K expected tokens: ~19.0K tokens resent (static system prompt 20000 -> 24651 chars (+4651 chars)). See KV_CACHE_USAGE in logs.";
+        let s = super::kv_cache_footer_summary(body).expect("summary");
+        assert!(s.contains("+4651 chars"), "{s}");
+        assert!(s.contains("static system prompt"), "{s}");
     }
 }

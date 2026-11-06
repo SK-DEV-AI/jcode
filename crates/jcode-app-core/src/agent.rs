@@ -521,6 +521,19 @@ impl Agent {
             .prompt_profile_snapshot
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Cause #2: a re-capture at a session boundary (new/restored session,
+        // working-dir change) picks up cross-process DB writes with no journal
+        // entry. Document it when the captured text actually changed so the
+        // next miss can be attributed instead of reported as a harness bug.
+        // Record before stamping captured_at so the entry is not immediately
+        // swallowed by the new boundary.
+        let previous = state.text.clone();
+        if previous.is_some() && previous != text {
+            jcode_base::cache_invalidation::record(
+                "memory profile",
+                "profile block changed on re-capture (session boundary)",
+            );
+        }
         *state = PromptProfileSnapshot {
             text,
             captured_at: Instant::now(),

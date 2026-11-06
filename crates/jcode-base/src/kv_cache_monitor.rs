@@ -446,6 +446,11 @@ struct Baseline {
     signature: RequestSignature,
     reusable_cache_tokens: u64,
     completed_at: Instant,
+    /// When the request that produced this baseline started. Used as the
+    /// journal comparison floor (see classify): invalidations recorded during
+    /// that request fall at or after this instant even though `completed_at`
+    /// is stamped only at finish, so they are not dropped by the timing gap.
+    started_at: Instant,
     /// UTC day on which the baseline request was sent (its cache was written).
     utc_day: i64,
 }
@@ -525,6 +530,7 @@ impl KvCacheMonitor {
                 signature: pending.signature,
                 reusable_cache_tokens,
                 completed_at: Instant::now(),
+                started_at: pending.started_at,
                 utc_day: pending.utc_day,
             });
         }
@@ -554,7 +560,7 @@ fn classify(
     } else {
         reason
             .harness_caused()
-            .then(|| crate::cache_invalidation::most_recent_since(baseline.completed_at))
+            .then(|| crate::cache_invalidation::most_recent_since(baseline.started_at))
             .flatten()
             .map(|cause| cause.source.to_string())
     };
@@ -1176,5 +1182,51 @@ mod tests {
         assert_eq!(utc_day_of(UNIX_EPOCH + Duration::from_secs(86_399)), 0);
         assert_eq!(utc_day_of(UNIX_EPOCH + Duration::from_secs(86_400)), 1);
         assert_eq!(utc_day_of(UNIX_EPOCH - Duration::from_secs(1)), -1);
+    }
+
+    #[test]
+    fn documented_cause_recorded_during_baseline_request_is_attributed() {
+        // Cause #1: an invalidation recorded during request N (before it
+        // completes) must still explain a miss on request N+1. With the
+        // old completed_at floor the entry's Instant precedes baseline
+        // completion and is dropped.
+        crate::cache_invalidation::clear_for_tests();
+        let mut monitor = KvCacheMonitor::new();
+        monitor.begin_request(route(), sig(&[10, 11]));
+        crate::cache_invalidation::record("memory profile", "row toggled during baseline");
+        assert_eq!(monitor.finish_request(50_000, Some(50_000)), None);
+        let mut changed = sig(&[10, 11, 12]);
+        changed.system_static_hash += 1;
+        monitor.begin_request(route(), changed);
+        let miss = monitor.finish_request(52_000, Some(0)).expect("miss");
+        assert_eq!(miss.reason, MissReason::SystemChanged);
+        assert_eq!(
+            miss.documented_cause.as_deref(),
+            Some("memory profile"),
+            "cause recorded during the baseline request must attach"
+        );
+        crate::cache_invalidation::clear_for_tests();
+    }
+
+    #[test]
+    fn documented_cause_from_before_baseline_start_is_not_attributed() {
+        // Guard against over-attribution: an entry recorded before the
+        // baseline request started belongs to an earlier request and must
+        // not explain this miss.
+        crate::cache_invalidation::clear_for_tests();
+        crate::cache_invalidation::record("memory profile", "stale entry");
+        let mut monitor = KvCacheMonitor::new();
+        monitor.begin_request(route(), sig(&[10, 11]));
+        assert_eq!(monitor.finish_request(50_000, Some(50_000)), None);
+        let mut changed = sig(&[10, 11, 12]);
+        changed.system_static_hash += 1;
+        monitor.begin_request(route(), changed);
+        let miss = monitor.finish_request(52_000, Some(0)).expect("miss");
+        assert_eq!(miss.reason, MissReason::SystemChanged);
+        assert_eq!(
+            miss.documented_cause, None,
+            "entry recorded before the baseline started must not attach"
+        );
+        crate::cache_invalidation::clear_for_tests();
     }
 }
