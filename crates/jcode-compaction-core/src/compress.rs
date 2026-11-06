@@ -136,12 +136,18 @@ pub const COMPRESS_MIN_REPEAT_COUNT: usize = 5;
 /// the `JCODE_PLAN_REINJECT` precedent: the change is only provably safe
 /// behind an explicit opt-in until measured.
 pub fn tool_compress_enabled() -> bool {
-    match std::env::var("JCODE_TOOL_COMPRESS") {
-        Ok(value) => matches!(
+    enabled_from_env_value(std::env::var("JCODE_TOOL_COMPRESS").ok().as_deref())
+}
+
+/// Pure env parsing and the only place the accepted spellings live, so they are
+/// testable without touching the process environment.
+pub fn enabled_from_env_value(value: Option<&str>) -> bool {
+    match value {
+        Some(value) => matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
         ),
-        Err(_) => false,
+        None => false,
     }
 }
 
@@ -167,7 +173,14 @@ pub fn is_repetition_heavy(content: &str) -> bool {
 
 /// Whether this particular tool result should be compressed.
 pub fn should_compress(tool_name: &str, content: &str) -> bool {
-    if !tool_compress_enabled() {
+    should_compress_when_enabled(tool_name, content, tool_compress_enabled())
+}
+
+/// The gate with the enable switch passed in, so tests can exercise both
+/// branches without mutating the process env (env mutation from parallel tests
+/// races and made the enabled branch fail intermittently, observed 2026-11-06).
+pub fn should_compress_when_enabled(tool_name: &str, content: &str, enabled: bool) -> bool {
+    if !enabled {
         return false;
     }
     if !is_compressible_tool(tool_name) {
@@ -185,7 +198,16 @@ pub fn should_compress(tool_name: &str, content: &str) -> bool {
 /// Compress `content` only when eligible; otherwise return it unchanged.
 /// Single call site helper for tool-result paths.
 pub fn maybe_compress_tool_output(tool_name: &str, content: &str) -> String {
-    if should_compress(tool_name, content) {
+    maybe_compress_tool_output_when_enabled(tool_name, content, tool_compress_enabled())
+}
+
+/// `maybe_compress_tool_output` with the enable switch passed in (tests).
+pub fn maybe_compress_tool_output_when_enabled(
+    tool_name: &str,
+    content: &str,
+    enabled: bool,
+) -> String {
+    if should_compress_when_enabled(tool_name, content, enabled) {
         compress_tool_result(content)
     } else {
         content.to_string()
@@ -367,22 +389,40 @@ mod tests {
 
     #[test]
     fn maybe_compress_passthrough_when_disabled() {
-        let _prev = std::env::var("JCODE_TOOL_COMPRESS").ok();
-        unsafe { std::env::remove_var("JCODE_TOOL_COMPRESS"); }
         let line = "INFO ok";
         let src = (0..200).map(|_| line).collect::<Vec<_>>().join("\n");
-        let out = maybe_compress_tool_output("bash", &src);
+        let out = maybe_compress_tool_output_when_enabled("bash", &src, false);
         assert_eq!(out, src);
-        if let Some(v) = _prev { unsafe { std::env::set_var("JCODE_TOOL_COMPRESS", v); } }
     }
 
     #[test]
     fn maybe_compress_compresses_when_enabled() {
-        unsafe { std::env::set_var("JCODE_TOOL_COMPRESS", "1"); }
         let line = "INFO 2026-11-01T00:00:00Z worker: processing batch ok";
         let src = (0..200).map(|_| line).collect::<Vec<_>>().join("\n");
-        let out = maybe_compress_tool_output("bash", &src);
+        let out = maybe_compress_tool_output_when_enabled("bash", &src, true);
         assert!(out.len() < src.len(), "expected shrink; src={} out={}", src.len(), out.len());
-        unsafe { std::env::remove_var("JCODE_TOOL_COMPRESS"); }
+    }
+
+    #[test]
+    fn enabled_from_env_value_accepts_the_documented_spellings() {
+        for on in ["1", "true", "TRUE", " yes ", "on"] {
+            assert!(enabled_from_env_value(Some(on)), "{on} must enable");
+        }
+        for off in ["", "0", "false", "off", "no", "2"] {
+            assert!(!enabled_from_env_value(Some(off)), "{off} must not enable");
+        }
+        assert!(!enabled_from_env_value(None), "unset must be off");
+    }
+
+    #[test]
+    fn emptying_the_env_switch_is_the_default_off_path() {
+        // The public entry point must be a no-op on this machine's default
+        // (unset switch), which is what every non-opted-in session sees.
+        if std::env::var("JCODE_TOOL_COMPRESS").is_ok() {
+            return;
+        }
+        let line = "INFO ok";
+        let src = (0..200).map(|_| line).collect::<Vec<_>>().join("\n");
+        assert_eq!(maybe_compress_tool_output("bash", &src), src);
     }
 }
