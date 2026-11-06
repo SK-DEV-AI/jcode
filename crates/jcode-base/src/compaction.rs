@@ -100,6 +100,9 @@ struct CompactionResult {
     /// The character count of that same span — the denominator for the
     /// summary's length floor.
     span_chars: usize,
+    /// Whether a corrective retry was attempted because the first draft was
+    /// `TooLong`. Carried so the apply site can count retries.
+    retried: bool,
 }
 
 struct CompactionOutcomeLog<'a> {
@@ -253,6 +256,9 @@ pub struct CompactionManager {
     /// counter makes the refusals COUNTABLE, so "the gate fired" is a fact
     /// rather than a suspicion.
     summary_refusals: usize,
+    /// How many corrective retries were attempted because a first draft was
+    /// `TooLong`.
+    summary_retries: usize,
 
     /// The effective token count at the moment of the last refusal.
     ///
@@ -334,6 +340,7 @@ impl CompactionManager {
             applied_summarizer: None,
             applied_trigger: None,
             summary_refusals: 0,
+            summary_retries: 0,
             summary_refusal_marker: None,
             constraints_reinstated: 0,
             mode,
@@ -1093,6 +1100,11 @@ impl CompactionManager {
     /// How many compaction summaries the gate has refused.
     pub fn summary_refusal_count(&self) -> usize {
         self.summary_refusals
+    }
+
+    /// How many corrective retries were attempted.
+    pub fn summary_retry_count(&self) -> usize {
+        self.summary_retries
     }
 
     /// How many standing constraints a new summary dropped and the
@@ -1902,6 +1914,9 @@ impl CompactionManager {
                     &result.evidence_anchors,
                     result.span_chars,
                 );
+                if result.retried {
+                    self.summary_retries = self.summary_retries.saturating_add(1);
+                }
                 if !check.is_accepted() {
                     self.refuse_compaction_summary(&check, &result, &trigger, pre_tokens);
                     self.pending_cutoff = 0;
@@ -2080,6 +2095,7 @@ impl CompactionManager {
                     summarizer,
                     evidence_anchors,
                     span_chars,
+                    retried: false,
                 })
             }));
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -2624,6 +2640,31 @@ of {} clipped candidate(s); {} cited item(s) left out of the budget",
     result
 }
 
+async fn corrective_retry_summary(
+    provider: Arc<dyn Provider>,
+    too_long: &str,
+    measured_chars: usize,
+    max_chars: usize,
+) -> Option<String> {
+    let prompt = format!(
+        "Your previous compaction summary was {measured_chars} characters, above the hard limit \
+of {max_chars} characters. Rewrite it as a shorter summary that does not exceed {max_chars} \
+characters total. Preserve every must-keep fact: every user constraint verbatim, every failed \
+attempt with its cause, every relevant file path and identifier, decisions and rationale, and \
+next steps. Drop narration and restated history first; never drop constraints, failed attempts, \
+or file paths. Output the summary only: no preamble, no closing remark, no code fence.\n\n\
+Previous (too long) summary:\n{too_long}"
+    );
+    let (summary, _usage) = provider
+        .complete_simple_with_usage(&prompt, "You are a helpful assistant that summarizes conversations.")
+        .await
+        .ok()?;
+    if summary.trim().is_empty() {
+        return None;
+    }
+    Some(summary)
+}
+
 async fn generate_compaction_artifact(
     provider: Arc<dyn Provider>,
     messages: Vec<Message>,
@@ -2664,20 +2705,37 @@ async fn generate_compaction_artifact(
         .summary_command
         .as_ref()
         .is_some_and(|command| !command.trim().is_empty())
-        && let Some(summary_text) =
+        && let Some(first_text) =
             run_summary_command(&messages, existing_summary.as_ref(), mode_label).await
     {
+        let first_check = crate::evidence_fluent::accept_compaction_summary(
+            &first_text,
+            &raw_anchors,
+            raw_chars,
+        );
+        let (summary_text, retried) = if let crate::evidence_fluent::CompactionSummaryVerdict::TooLong {
+            chars,
+            max,
+        } = first_check.verdict
+        {
+            match corrective_retry_summary(provider.clone(), &first_text, chars, max).await {
+                Some(new_text) => (new_text, true),
+                None => (first_text, true),
+            }
+        } else {
+            (first_text, false)
+        };
         return Ok(attach_verbatim_excerpts(
             CompactionResult {
-            summary_text,
-            openai_encrypted_content: None,
-            covers_up_to_turn: messages.len(),
-            duration_ms: start.elapsed().as_millis() as u64,
-            summarized_messages: messages.len(),
-            summarizer: "custom",
-            // The custom command received the RAW messages as JSON.
-            evidence_anchors: raw_anchors,
-            span_chars: raw_chars,
+                summary_text,
+                openai_encrypted_content: None,
+                covers_up_to_turn: messages.len(),
+                duration_ms: start.elapsed().as_millis() as u64,
+                summarized_messages: messages.len(),
+                summarizer: "custom",
+                evidence_anchors: raw_anchors,
+                span_chars: raw_chars,
+                retried,
             },
             &messages,
         ));
@@ -2712,17 +2770,40 @@ async fn generate_compaction_artifact(
                 encrypted_content.len(),
             ));
         } else if native.openai_encrypted_content.is_some() || native.summary_text.is_some() {
+            let first_text = native.summary_text.clone().unwrap_or_default();
+            let first_check = crate::evidence_fluent::accept_compaction_summary(
+                &first_text,
+                &raw_anchors,
+                raw_chars,
+            );
+            let mut encrypted = native.openai_encrypted_content.clone();
+            let (summary_text, retried) = if let crate::evidence_fluent::CompactionSummaryVerdict::TooLong {
+                chars,
+                max,
+            } = first_check.verdict
+            {
+                match corrective_retry_summary(provider.clone(), &first_text, chars, max).await {
+                    Some(new_text) => (new_text, true),
+                    None => (first_text, true),
+                }
+            } else {
+                (first_text, false)
+            };
+            // A corrective retry produces text only; drop encrypted content then.
+            if retried {
+                encrypted = None;
+            }
             return Ok(attach_verbatim_excerpts(
                 CompactionResult {
-                summary_text: native.summary_text.unwrap_or_default(),
-                openai_encrypted_content: native.openai_encrypted_content,
-                covers_up_to_turn: messages.len(),
-                duration_ms: start.elapsed().as_millis() as u64,
-                summarized_messages: messages.len(),
-                summarizer: "native",
-                // The native path received the RAW messages.
-                evidence_anchors: raw_anchors,
-                span_chars: raw_chars,
+                    summary_text,
+                    openai_encrypted_content: encrypted,
+                    covers_up_to_turn: messages.len(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    summarized_messages: messages.len(),
+                    summarizer: "native",
+                    evidence_anchors: raw_anchors,
+                    span_chars: raw_chars,
+                    retried,
                 },
                 &messages,
             ));
@@ -2759,7 +2840,7 @@ messages; the full transcript remains on disk)"
     }
 
     // Generate summary using simple completion
-    let (summary, usage) = provider
+    let (first_summary, usage) = provider
         .complete_simple_with_usage(
             &prompt,
             "You are a helpful assistant that summarizes conversations.",
@@ -2780,6 +2861,24 @@ messages; the full transcript remains on disk)"
         usage,
     );
 
+    let first_check = crate::evidence_fluent::accept_compaction_summary(
+        &first_summary,
+        &builtin_anchors,
+        builtin_chars,
+    );
+    let (summary, retried) = if let crate::evidence_fluent::CompactionSummaryVerdict::TooLong {
+        chars,
+        max,
+    } = first_check.verdict
+    {
+        match corrective_retry_summary(provider.clone(), &first_summary, chars, max).await {
+            Some(new_text) => (new_text, true),
+            None => (first_summary, true),
+        }
+    } else {
+        (first_summary, false)
+    };
+
     Ok(attach_verbatim_excerpts(
         CompactionResult {
         summary_text: summary,
@@ -2790,6 +2889,7 @@ messages; the full transcript remains on disk)"
         summarizer: "builtin",
         evidence_anchors: builtin_anchors,
         span_chars: builtin_chars,
+        retried,
         },
         &messages,
     ))
