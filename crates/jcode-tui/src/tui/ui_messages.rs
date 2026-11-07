@@ -560,6 +560,20 @@ fn render_kv_cache_footer(msg: &DisplayMessage, width: u16) -> Option<Vec<Line<'
         return None;
     }
     let warn = content.starts_with("⚠️");
+    // Severity is derived from the numbers, not from the fact that a miss
+    // happened (coordinator + lane `cache-notice-style`, 2026-11-07). Grey made a
+    // 16%-hit miss with an UNCHANGED prefix look exactly like a harmless 97%-hit
+    // one, which is why the user asked whether the styling was a bug. It is not a
+    // bug: only harness-caused misses were ever emphasised. But "the prefix did
+    // not move and most of it was not served from cache" means something
+    // underneath us changed (provider routing, eviction, cache-boundary
+    // differences) and the cause is unconfirmed, so it now carries the same
+    // emphasis as a harness bug. A miss explained by a prefix change stays dim.
+    let prefix_unchanged = body
+        .split_once(']')
+        .is_some_and(|(_, tail)| tail.trim_start().starts_with("[prefix unchanged]"));
+    let unexplained_loss =
+        !warn && prefix_unchanged && kv_cache_hit_percent(body).is_some_and(|hit| hit < 50.0);
     let summary = kv_cache_footer_summary(body);
     let body = summary.as_deref().unwrap_or(body);
     // Never silently drop the cause. The footer used to truncate the whole
@@ -567,7 +581,7 @@ fn render_kv_cache_footer(msg: &DisplayMessage, width: u16) -> Option<Vec<Line<'
     // that names WHY the cache missed. Wrap instead, so every clause
     // (including the computed detail) stays visible. `╰ ` occupies two
     // display columns; continuation lines are indented to match.
-    let color = if warn {
+    let color = if warn || unexplained_loss {
         system_message_color()
     } else {
         dim_color()
@@ -600,6 +614,16 @@ fn parse_kv_token_count(s: &str) -> Option<f64> {
     num.replace(',', "").parse::<f64>().ok().map(|n| n * mult)
 }
 
+/// Hit percentage implied by `<cached>K cached / <expected>K expected tokens`, or
+/// None when the notice does not carry both counts.
+fn kv_cache_hit_percent(body: &str) -> Option<f64> {
+    body.split_once(" cached / ").and_then(|(before, after)| {
+        let cached = parse_kv_token_count(before.rsplit(' ').next()?)?;
+        let expected = parse_kv_token_count(after.split(' ').next()?)?;
+        (expected > 0.0).then(|| ((cached / expected) * 100.0).round().clamp(0.0, 100.0))
+    })
+}
+
 /// `19K KV cache miss · provider switch · 60% hit` from the full
 /// notice text. Returns None when the notice is not in a recognized shape.
 fn kv_cache_footer_summary(body: &str) -> Option<String> {
@@ -627,11 +651,7 @@ fn kv_cache_footer_summary(body: &str) -> Option<String> {
         .and_then(|(_, rest)| rest.rsplit_once(')'))
         .map(|(d, _)| d.trim().to_string())
         .filter(|d| !d.is_empty());
-    let hit = body.split_once(" cached / ").and_then(|(before, after)| {
-        let cached = parse_kv_token_count(before.rsplit(' ').next()?)?;
-        let expected = parse_kv_token_count(after.split(' ').next()?)?;
-        (expected > 0.0).then(|| ((cached / expected) * 100.0).round().clamp(0.0, 100.0))
-    });
+    let hit = kv_cache_hit_percent(body);
     let lead = match missed {
         Some(missed) => format!("{missed} {kind}"),
         None => kind.to_string(),
@@ -5272,6 +5292,35 @@ mod tests;
 
 #[cfg(test)]
 mod kv_cache_footer_tests {
+    #[test]
+    fn unexplained_loss_is_emphasised_and_explained_loss_stays_dim() {
+        // The user's real notice: 16% hit, prefix UNCHANGED, cause unconfirmed.
+        let severe = super::DisplayMessage::system(
+            "ℹ️ KV cache miss [low read] [prefix unchanged] turn 2 call 3: 23.9K cached / 148K expected tokens: ~124K tokens resent (cause unconfirmed).",
+        );
+        let mild = super::DisplayMessage::system(
+            "ℹ️ KV cache miss [low read] [prefix unchanged] turn 2 call 3: 144K cached / 148K expected tokens: ~4K tokens resent (cause unconfirmed).",
+        );
+        let severe_lines = super::render_kv_cache_footer(&severe, 120).unwrap();
+        let mild_lines = super::render_kv_cache_footer(&mild, 120).unwrap();
+        let severe_fg = severe_lines[0].spans[1].style.fg;
+        let mild_fg = mild_lines[0].spans[1].style.fg;
+        assert_eq!(severe_fg, Some(super::system_message_color()));
+        assert_eq!(mild_fg, Some(super::dim_color()));
+        assert_ne!(severe_fg, mild_fg, "16% hit must not look like 97% hit");
+        // A miss EXPLAINED by a prefix change carries no tag and stays dim even
+        // when the hit rate is low.
+        let explained = super::DisplayMessage::system(
+            "ℹ️ KV cache miss [system changed] turn 1 call 1: 4.3K cached / 148K expected tokens: ~143K tokens resent (static system prompt 24651 -> 24937 chars (+286 chars)).",
+        );
+        assert_eq!(
+            super::render_kv_cache_footer(&explained, 120).unwrap()[0].spans[1]
+                .style
+                .fg,
+            Some(super::dim_color())
+        );
+    }
+
     #[test]
     fn preserves_prefix_evidence_tag_and_keeps_footer_width_bounded() {
         let body = "KV cache miss [low read] [prefix unchanged] turn 2 call 3: 4.35K cached / 20K expected tokens: ~15.6K tokens resent (cause unconfirmed).";
