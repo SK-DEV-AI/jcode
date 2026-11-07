@@ -147,7 +147,26 @@ impl Tool for ApplyPatchTool {
                     }
                     let existed = resolved.exists();
                     let old = tokio::fs::read_to_string(&resolved).await.ok();
+                    // Compare-and-swap: if this session previously read the file,
+                    // the on-disk content must still match that read.
+                    if existed
+                        && let Some(on_disk) = old.as_ref()
+                    {
+                        let on_disk_hash = super::file_tracker::content_hash(on_disk);
+                        if let Some(recorded) =
+                            super::file_tracker::last_read(&ctx.session_id, &resolved)
+                        {
+                            if recorded.hash != on_disk_hash {
+                                let diff = generate_diff_summary(&recorded.content, on_disk);
+                                return Err(anyhow::anyhow!(
+                                    "apply_patch refused: {} changed since you last read it (compare-and-swap).\n  your read hash: {}\n  on-disk hash:  {}\n  changes since your read:\n{}\nRe-read the file with the read tool, then retry the patch.",
+                                    path, recorded.hash, on_disk_hash, diff
+                                ));
+                            }
+                        }
+                    }
                     tokio::fs::write(&resolved, contents).await?;
+                    super::file_tracker::record_write(&ctx.session_id, resolved.clone(), contents);
                     super::edit_stats::record(
                         &ctx,
                         old.as_deref().unwrap_or(""),
@@ -191,6 +210,7 @@ impl Tool for ApplyPatchTool {
                     let old = tokio::fs::read_to_string(&resolved).await.ok();
                     let old_contents = old.as_deref().unwrap_or("");
                     if tokio::fs::remove_file(&resolved).await.is_ok() {
+                        super::file_tracker::record_changed(&ctx.session_id, resolved.clone());
                         super::edit_stats::record(&ctx, old_contents, "", old.is_none()).await;
                         let diff = generate_diff_summary(old_contents, "");
                         publish_file_touch(
@@ -227,8 +247,42 @@ impl Tool for ApplyPatchTool {
                                 }
                                 let dest_existed = dest_resolved.exists();
                                 let dest_old = tokio::fs::read_to_string(&dest_resolved).await.ok();
+                                // CAS check on destination if it existed.
+                                if dest_existed
+                                    && let Some(on_disk) = dest_old.as_ref()
+                                {
+                                    let on_disk_hash = super::file_tracker::content_hash(on_disk);
+                                    if let Some(recorded) =
+                                        super::file_tracker::last_read(&ctx.session_id, &dest_resolved)
+                                    {
+                                        if recorded.hash != on_disk_hash {
+                                            let diff = generate_diff_summary(&recorded.content, on_disk);
+                                            return Err(anyhow::anyhow!(
+                                                "apply_patch refused: {} changed since you last read it (compare-and-swap).\n  your read hash: {}\n  on-disk hash:  {}\n  changes since your read:\n{}\nRe-read the file with the read tool, then retry the patch.",
+                                                dest, recorded.hash, on_disk_hash, diff
+                                            ));
+                                        }
+                                    }
+                                }
+                                // CAS check on source.
+                                {
+                                    let on_disk_hash = super::file_tracker::content_hash(&old_contents);
+                                    if let Some(recorded) =
+                                        super::file_tracker::last_read(&ctx.session_id, &resolved)
+                                    {
+                                        if recorded.hash != on_disk_hash {
+                                            let diff = generate_diff_summary(&recorded.content, &old_contents);
+                                            return Err(anyhow::anyhow!(
+                                                "apply_patch refused: {} changed since you last read it (compare-and-swap).\n  your read hash: {}\n  on-disk hash:  {}\n  changes since your read:\n{}\nRe-read the file with the read tool, then retry the patch.",
+                                                path, recorded.hash, on_disk_hash, diff
+                                            ));
+                                        }
+                                    }
+                                }
                                 tokio::fs::write(&dest_resolved, &new_contents).await?;
+                                super::file_tracker::record_write(&ctx.session_id, dest_resolved.clone(), &new_contents);
                                 if tokio::fs::remove_file(&resolved).await.is_ok() {
+                                    super::file_tracker::record_changed(&ctx.session_id, resolved.clone());
                                     super::edit_stats::record(
                                         &ctx,
                                         &old_contents,
@@ -289,7 +343,23 @@ impl Tool for ApplyPatchTool {
                                     ));
                                 }
                             } else {
+                                // CAS check on source before in-place write.
+                                {
+                                    let on_disk_hash = super::file_tracker::content_hash(&old_contents);
+                                    if let Some(recorded) =
+                                        super::file_tracker::last_read(&ctx.session_id, &resolved)
+                                    {
+                                        if recorded.hash != on_disk_hash {
+                                            let diff = generate_diff_summary(&recorded.content, &old_contents);
+                                            return Err(anyhow::anyhow!(
+                                                "apply_patch refused: {} changed since you last read it (compare-and-swap).\n  your read hash: {}\n  on-disk hash:  {}\n  changes since your read:\n{}\nRe-read the file with the read tool, then retry the patch.",
+                                                path, recorded.hash, on_disk_hash, diff
+                                            ));
+                                        }
+                                    }
+                                }
                                 tokio::fs::write(&resolved, &new_contents).await?;
+                                super::file_tracker::record_write(&ctx.session_id, resolved.clone(), &new_contents);
                                 super::edit_stats::record(
                                     &ctx,
                                     &old_contents,
