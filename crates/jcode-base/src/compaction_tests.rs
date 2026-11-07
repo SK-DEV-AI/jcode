@@ -1974,9 +1974,12 @@ fn a_real_bulleted_summary_is_stored_and_applied() {
     manager.check_and_apply_compaction_with(&messages);
 
     let state = manager.persisted_state().expect("state applied");
+    // Trailing whitespace is normalised by `strip_generated_sections` (it trims the
+    // base before appending sections); everything else must be byte-identical.
     assert_eq!(
-        state.summary_text, REAL_BULLETED_SUMMARY,
-        "an accepted summary must be stored verbatim"
+        state.summary_text,
+        REAL_BULLETED_SUMMARY.trim_end(),
+        "an accepted summary must be stored verbatim apart from trailing whitespace"
     );
     assert_eq!(manager.compacted_count, 6, "the compacted count must advance");
     assert_eq!(manager.summary_refusal_count(), 0);

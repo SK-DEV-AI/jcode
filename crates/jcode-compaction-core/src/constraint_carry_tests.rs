@@ -29,7 +29,7 @@ fn a_dropped_constraint_is_reinstated_verbatim() {
 - **Task:** wire the carry-forward
 - **Current state:** compiling
 ";
-    let (merged, reinstated) = reinstate_missing_constraints(Some(PREVIOUS), new_summary);
+    let (merged, reinstated, _dropped) = reinstate_missing_constraints(Some(PREVIOUS), new_summary);
     assert_eq!(reinstated.len(), 1, "exactly one rule went missing");
     assert_eq!(reinstated[0], "do not restart the daemon; ask me first");
     assert!(
@@ -51,7 +51,7 @@ fn a_softened_constraint_counts_as_missing() {
 - try to avoid restarting the daemon
 - keep replies short
 ";
-    let (merged, reinstated) = reinstate_missing_constraints(Some(PREVIOUS), new_summary);
+    let (merged, reinstated, dropped) = reinstate_missing_constraints(Some(PREVIOUS), new_summary);
     assert_eq!(
         reinstated.len(),
         1,
@@ -72,7 +72,7 @@ fn a_vanished_constraint_section_is_recreated_at_the_top() {
 - **Task:** something else entirely
 - **Current state:** compiling
 ";
-    let (merged, reinstated) = reinstate_missing_constraints(Some(PREVIOUS), new_summary);
+    let (merged, reinstated, dropped) = reinstate_missing_constraints(Some(PREVIOUS), new_summary);
     assert_eq!(reinstated.len(), 3, "all three rules were lost");
     let first = merged.lines().next().unwrap_or_default();
     assert!(
@@ -91,14 +91,14 @@ fn a_vanished_constraint_section_is_recreated_at_the_top() {
 #[test]
 fn a_complete_merge_is_returned_unchanged() {
     let new_summary = PREVIOUS.replace("compiling", "compiled");
-    let (merged, reinstated) = reinstate_missing_constraints(Some(PREVIOUS), &new_summary);
+    let (merged, reinstated, dropped) = reinstate_missing_constraints(Some(PREVIOUS), &new_summary);
     assert!(reinstated.is_empty(), "nothing was dropped");
     assert_eq!(merged, new_summary, "an unchanged summary stays byte-identical");
 }
 
 #[test]
 fn no_previous_summary_is_a_no_op() {
-    let (merged, reinstated) = reinstate_missing_constraints(None, "## Summary\n\n- **Task:** x\n");
+    let (merged, reinstated, dropped) = reinstate_missing_constraints(None, "## Summary\n\n- **Task:** x\n");
     assert!(reinstated.is_empty());
     assert_eq!(merged, "## Summary\n\n- **Task:** x\n");
 }
@@ -107,10 +107,39 @@ fn no_previous_summary_is_a_no_op() {
 fn a_previous_summary_with_no_constraints_is_a_no_op() {
     let previous = "## Summary\n\n- **Task:** x\n- **User constraints (verbatim):** none\n";
     let new_summary = "## Summary\n\n- **Task:** y\n";
-    let (merged, reinstated) = reinstate_missing_constraints(Some(previous), new_summary);
+    let (merged, reinstated, dropped) = reinstate_missing_constraints(Some(previous), new_summary);
     assert!(
         reinstated.is_empty(),
         "an explicitly empty constraint section carries nothing forward"
     );
     assert_eq!(merged, new_summary);
+}
+
+
+#[test]
+fn overflow_demotes_to_pointer_and_reports_dropped() {
+    let big = "never do X ".repeat(600); // > 6000 chars
+    let previous = format!("## Summary\n\n- **User constraints (standing):**\n- {big}\n- never commit secrets\n");
+    let new_summary = "## Summary\n\n- **User constraints (standing):** none\n- **Task:** t\n";
+    let (merged, reinstated, dropped) = super::reinstate_missing_constraints(Some(&previous), new_summary);
+    assert!(!reinstated.is_empty(), "conservative: keep at least something");
+    assert!(dropped > 0 || merged.chars().count() <= super::CONSTRAINTS_SECTION_MAX_CHARS + 500);
+    assert!(merged.to_lowercase().contains("further standing constraints") || dropped == 0);
+}
+
+#[test]
+fn standing_rule_preferred_over_quoted_task_turn_under_budget_pressure() {
+    // Budget 6000 chars total for selected constraints. Make quoted turns large so
+    // only standing rules fit; selection prefers standing rules, output keeps original order.
+    let mut previous = String::from("## Summary\n\n- **User constraints (standing):**\n");
+    previous.push_str("- \"okay please continue and also do the thing\"\n");
+    previous.push_str("- never commit secrets to git\n");
+    for i in 0..80 {
+        previous.push_str(&format!("- \"okay continue task {i} please do a long quoted user request that is historical context {}\"\n", "x".repeat(60)));
+    }
+    let new_summary = "## Summary\n\n- **User constraints (standing):** none\n- **Task:** t\n";
+    let (merged, reinstated, dropped) = super::reinstate_missing_constraints(Some(&previous), new_summary);
+    assert!(reinstated.iter().any(|r| r.contains("never commit secrets to git")), "standing rule must survive: {merged}");
+    assert!(dropped > 0, "budget pressure should drop quoted turns");
+    assert!(!merged.contains("okay continue task 0 please") || reinstated.iter().all(|r| !r.contains("okay continue task 0")));
 }

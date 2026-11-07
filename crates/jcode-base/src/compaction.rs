@@ -2008,31 +2008,50 @@ impl CompactionManager {
                     ));
                 }
 
-                // T14 P1 backstop (2026-10-25): the prompt TELLS the model to
-                // merge the previous summary and never soften a constraint, but
-                // that instruction is the only thing enforcing it — a dropped
-                // rule is invisible to the gate (the summary is still long,
-                // evidential and unlooped). Re-instate any constraint bullet the
-                // new summary lost, verbatim, before storing. This can only ADD
-                // back a rule that was already recorded, so it cannot invent
-                // policy.
+                // T14 P1 backstop (2026-10-25): deterministic constraint carry-forward.
+                // Audit fixes 1-3 (2026-11-07): cap/tier constraints, attach bounded
+                // excerpts/re-entry under one shared budget, then check the STORED
+                // payload ceiling and warn (ceiling is a target, not a cliff).
                 let previous_text = self.active_summary.as_ref().map(|s| s.text.clone());
-                let (merged_text, reinstated) = jcode_compaction_core::reinstate_missing_constraints(
-                    previous_text.as_deref(),
-                    &result.summary_text,
-                );
-                if !reinstated.is_empty() {
-                    self.constraints_reinstated = self
-                        .constraints_reinstated
-                        .saturating_add(reinstated.len());
+                let (merged_text, reinstated, constraints_dropped) =
+                    jcode_compaction_core::reinstate_missing_constraints(
+                        previous_text.as_deref(),
+                        &result.summary_text,
+                    );
+                self.constraints_reinstated = self
+                    .constraints_reinstated
+                    .saturating_add(reinstated.len());
+                if !reinstated.is_empty() || constraints_dropped > 0 {
                     crate::logging::warn(&format!(
-                        "[compaction] The new summary dropped {} standing constraint(s); re-instated them verbatim: {}",
+                        "[compaction] constraints_reinstated={}, constraints_dropped={}; reinstated: {}",
                         reinstated.len(),
+                        constraints_dropped,
                         crate::logging::truncate_for_log(&reinstated.join(" | "), 400),
                     ));
                 }
+
+                let active = self.active_messages(all_messages);
+                let span = &active[..self.pending_cutoff.min(active.len())];
+                let stored = crate::compaction_excerpts::attach_bounded_sections(
+                    merged_text,
+                    span,
+                    previous_text.as_deref(),
+                );
+                let ceiling = crate::evidence_fluent::compaction_summary_ceiling_with(
+                    crate::config::config().compaction.summary_max_chars,
+                );
+                let payload_chars = stored.text.chars().count();
+                if payload_chars > ceiling {
+                    self.summary_over_ceiling = self.summary_over_ceiling.saturating_add(1);
+                    crate::logging::warn(&format!(
+                        "[compaction] stored payload over ceiling (target, stored anyway): payload_chars={}, ceiling={}, over_by={}, model_chars={}, constraints_chars={}, excerpts_chars={}, reentry_chars={}, handoff_chars={}",
+                        payload_chars, ceiling, payload_chars.saturating_sub(ceiling),
+                        stored.model_chars, stored.constraints_chars, stored.excerpts_chars,
+                        stored.reentry_chars, stored.handoff_chars,
+                    ));
+                }
                 let summary = Summary {
-                    text: merged_text,
+                    text: stored.text,
                     openai_encrypted_content: result.openai_encrypted_content,
                     covers_up_to_turn: result.covers_up_to_turn,
                     original_turn_count: self.pending_cutoff,
@@ -2798,8 +2817,7 @@ async fn generate_compaction_artifact(
         } else {
             (first_text, false)
         };
-        return Ok(attach_verbatim_excerpts(
-            CompactionResult {
+        return Ok(CompactionResult {
                 summary_text,
                 openai_encrypted_content: None,
                 covers_up_to_turn: messages.len(),
@@ -2810,8 +2828,7 @@ async fn generate_compaction_artifact(
                 span_chars: raw_chars,
                 retried,
             },
-            &messages,
-        ));
+            );
     }
 
     if let Ok(native) = provider
@@ -2953,8 +2970,7 @@ messages; the full transcript remains on disk)"
         (first_summary, false)
     };
 
-    Ok(attach_verbatim_excerpts(
-        CompactionResult {
+    Ok(CompactionResult {
         summary_text: summary,
         openai_encrypted_content: None,
         covers_up_to_turn: messages.len(),
@@ -2965,8 +2981,7 @@ messages; the full transcript remains on disk)"
         span_chars: builtin_chars,
         retried,
         },
-        &messages,
-    ))
+    )
 }
 
 /// Attempt the configured external summary command, if any.

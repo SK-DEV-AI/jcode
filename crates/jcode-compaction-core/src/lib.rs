@@ -144,10 +144,11 @@ prose. Quote file paths, symbol names, command lines, and error strings EXACTLY 
 appeared — never paraphrase an identifier. Prefer a path plus a symbol name over a line
 number: line numbers go stale, names do not.
 
-- **User constraints (verbatim):** Every standing instruction, preference, and
-  prohibition — copied WORD FOR WORD, including every "do not do X" rule and every
-  scope limit. Never merge two rules into one and never soften one. These must
-  survive compaction unchanged; do not summarize them away.
+- **User constraints (standing):** Standing instructions only — rules that apply
+  to future turns (never/always/do not/preferences/scope limits). Copy each rule
+  WORD FOR WORD; never merge or soften rules. Do NOT include task asks, completed
+  work, or quoted user turns. Exclude: "please do X now", "continue", "what about…",
+  requests for a specific deliverable, and status/history already captured elsewhere.
 - **Task:** What we're working on and why (1-2 sentences).
 - **System state:** Working directory, branch or worktree, commit/ref where it
   matters, and the last command that changed anything with its result. Write
@@ -229,7 +230,7 @@ a handoff that long must still be state, not a retelling. NEVER exceed
 large or small. A state document's size is governed by how much state there is,
 not by how much input there was, so do NOT scale the sections up with the span:
 24000 characters is the whole budget, full stop. Per-section budgets
-(hard, characters, model-written sections only): User constraints (verbatim)
+(hard, characters, model-written sections only): User constraints (standing)
 <= 3000; Task <= 600; System state <= 800; Current state <= 1600;
 Decisions <= 2400; Discoveries <= 2400; Failed attempts <= 2400;
 Information gaps <= 1200; Blocked <= 800; Next steps <= 1600;
@@ -244,8 +245,9 @@ needed later.
 
 Before you finish, re-read your draft against this list and fix it rather than
 mentioning the problem:
-- Every "do not", "never", "always", scope limit, and preference the user stated
-  is present and still word for word. A softened rule is a lost rule.
+- Every standing "do not", "never", "always", scope limit, and preference
+  is present and still word for word. Task asks/completed work/quoted user turns
+  are NOT in User constraints. A softened rule is a lost rule.
 - Every failed attempt is still there with its cause. Dropping one guarantees it
   gets retried.
 - Every path, symbol, flag and error string matches the transcript exactly.
@@ -295,10 +297,11 @@ prose. Quote file paths, symbol names, command lines, and error strings EXACTLY 
 appeared — never paraphrase an identifier. Prefer a path plus a symbol name over a line
 number: line numbers go stale, names do not.
 
-- **User constraints (verbatim):** Every standing instruction, preference, and
-  prohibition — copied WORD FOR WORD, including every "do not do X" rule and every
-  scope limit. Never merge two rules into one and never soften one. These must
-  survive compaction unchanged; do not summarize them away.
+- **User constraints (standing):** Standing instructions only — rules that apply
+  to future turns (never/always/do not/preferences/scope limits). Copy each rule
+  WORD FOR WORD; never merge or soften rules. Do NOT include task asks, completed
+  work, or quoted user turns. Exclude: "please do X now", "continue", "what about…",
+  requests for a specific deliverable, and status/history already captured elsewhere.
 - **Task:** What we're working on and why (1-2 sentences).
 - **System state:** Working directory, branch or worktree, commit/ref where it
   matters, and the last command that changed anything with its result. Write
@@ -380,7 +383,7 @@ a handoff that long must still be state, not a retelling. NEVER exceed
 large or small. A state document's size is governed by how much state there is,
 not by how much input there was, so do NOT scale the sections up with the span:
 {max_chars} characters is the whole budget, full stop. Per-section budgets
-(hard, characters, model-written sections only): User constraints (verbatim)
+(hard, characters, model-written sections only): User constraints (standing)
 <= {uc}; Task <= {task}; System state <= {sys}; Current state <= {cur};
 Decisions <= {dec}; Discoveries <= {disc}; Failed attempts <= {fail};
 Information gaps <= {gaps}; Blocked <= {blocked}; Next steps <= {next};
@@ -395,8 +398,9 @@ needed later.
 
 Before you finish, re-read your draft against this list and fix it rather than
 mentioning the problem:
-- Every "do not", "never", "always", scope limit, and preference the user stated
-  is present and still word for word. A softened rule is a lost rule.
+- Every standing "do not", "never", "always", scope limit, and preference
+  is present and still word for word. Task asks/completed work/quoted user turns
+  are NOT in User constraints. A softened rule is a lost rule.
 - Every failed attempt is still there with its cause. Dropping one guarantees it
   gets retried.
 - Every path, symbol, flag and error string matches the transcript exactly.
@@ -2089,7 +2093,7 @@ the code. It previously described the cut in terms the reader could not check."
         // adherence is biased toward earlier positions. "System state" was added
         // because cwd/branch/ref are the cheapest re-anchors after a compact.
         for section in [
-            "**User constraints (verbatim):**",
+            "**User constraints (standing):**",
             "**Task:**",
             "**System state:**",
             "**Current state:**",
@@ -2111,7 +2115,7 @@ the code. It previously described the cut in terms the reader could not check."
         }
         // The first section listed must be the constraints: position is the point.
         let first = SUMMARY_PROMPT
-            .find("**User constraints (verbatim):**")
+            .find("**User constraints (standing):**")
             .expect("constraints section");
         let task = SUMMARY_PROMPT.find("**Task:**").expect("task section");
         assert!(
@@ -3900,7 +3904,7 @@ mod image_rejection_tests {
 #[cfg(test)]
 mod span_boundary_tests;
 
-// ── deterministic constraint carry-forward (T14 P1, 2026-10-25) ─────────────
+// ── deterministic constraint carry-forward (T14 P1, 2026-10-25; tiered/capped 2026-11-07) ─
 //
 // The prompt asks the model to merge the previous summary and never to soften a
 // constraint, and that instruction is the only thing enforcing it: the merge is
@@ -3914,13 +3918,16 @@ mod span_boundary_tests;
 // bullets with the new one and re-appends any that went missing, verbatim. It
 // never removes anything and never rewrites the model's text: it can only add
 // back a rule that was already recorded, which is the one direction that cannot
-// invent policy.
+// invent policy. Audit fix 1/3 (2026-11-07): the carry-forward is capped/tiered
+// so historical task asks and completed-work quotes cannot grow monotonically.
 
 /// Heading text (without bullets/markup) that names the constraint section.
 const CONSTRAINTS_HEADING: &str = "user constraints";
+const CONSTRAINTS_OVERFLOW_POINTER: &str =
+    "(further standing constraints from prior summaries, see the session file)";
 
 /// Split a summary into (leading heading line, constraint bullets) for the
-/// "User constraints (verbatim)" block. Returns the bullets normalized to their
+/// "User constraints (verbatim/standing)" block. Returns the bullets normalized to their
 /// text without the `- ` marker, trimmed.
 fn constraint_bullets(summary: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -3930,11 +3937,12 @@ fn constraint_bullets(summary: &str) -> Vec<String> {
         let lower = trimmed.to_lowercase();
         if lower.contains(CONSTRAINTS_HEADING) && (lower.starts_with("- **") || lower.contains("**")) {
             in_section = true;
-            // A constraint written on the heading line itself
-            // (`- **User constraints (verbatim):** do not X`) counts too.
             if let Some(rest) = trimmed.split(":**").nth(1) {
                 let rest = rest.trim();
-                if !rest.is_empty() && !rest.eq_ignore_ascii_case("none") {
+                if !rest.is_empty()
+                    && !rest.eq_ignore_ascii_case("none")
+                    && !rest.to_lowercase().contains("further standing constraints")
+                {
                     out.push(rest.to_string());
                 }
             }
@@ -3943,7 +3951,6 @@ fn constraint_bullets(summary: &str) -> Vec<String> {
         if !in_section {
             continue;
         }
-        // The next bolded bullet heading ends this section.
         if trimmed.starts_with("- **") || trimmed.starts_with("* **") {
             in_section = false;
             continue;
@@ -3954,7 +3961,10 @@ fn constraint_bullets(summary: &str) -> Vec<String> {
         }
         if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
             let rest = rest.trim();
-            if !rest.is_empty() && !rest.eq_ignore_ascii_case("none") {
+            if !rest.is_empty()
+                && !rest.eq_ignore_ascii_case("none")
+                && !rest.to_lowercase().contains("further standing constraints")
+            {
                 out.push(rest.to_string());
             }
         }
@@ -3967,7 +3977,6 @@ fn constraint_bullets(summary: &str) -> Vec<String> {
 /// is identified by its content rather than by a loose substring presence test.
 fn constraint_content_hash(bullet: &str) -> u64 {
     let normalised: String = bullet.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    // FNV-1a 64-bit, deterministic across runs.
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in normalised.as_bytes() {
         hash ^= *byte as u64;
@@ -3976,55 +3985,118 @@ fn constraint_content_hash(bullet: &str) -> u64 {
     hash
 }
 
+fn looks_like_standing_rule(bullet: &str) -> bool {
+    let lower = bullet.to_ascii_lowercase();
+    // Rule markers only. Words like "no" are deliberately absent: they match plain
+    // prose ("no need", "there is no") and would make the classifier a no-op.
+    let markers = [
+        "never ", "always ", "do not ", "don't ", "dont ", "must ", "must not",
+        "only ", "avoid ", "forbid", "required", "require ", "prefer ",
+        "rule", "preference", "scope limit", "hard constraint", "ask before",
+        "ask first", "cannot ", "can't ", "stop and", "report and stop",
+        "standing instruction", "standing rule", "keep it", "every time", "instead of",
+    ];
+    if markers.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    // Short imperative bullets (without quote-y task phrasing) are usually rules.
+    let quoted_user_turn = lower.starts_with('"')
+        || lower.starts_with('“')
+        || lower.contains("okay ")
+        || lower.contains("continue and")
+        || lower.contains("what bout")
+        || lower.contains("can you")
+        || lower.contains("please ");
+    !quoted_user_turn && lower.chars().count() <= 180
+}
+
 /// Re-append any previous constraint the new summary dropped.
 ///
-/// Returns the (possibly rewritten) summary and the constraints that had to be
-/// re-instated, so the caller can log and count them. When nothing is missing
-/// the input string is returned unchanged and the vec is empty.
+/// Returns `(summary, reinstated, dropped)`:
+/// - `reinstated`: bullets kept verbatim (budget-bounded)
+/// - `dropped`: count of missing bullets demoted to the overflow pointer
 ///
-/// De-duplication is by content hash: stacked duplicate constraints in the
-/// previous summary collapse to one, and a constraint is considered present in
-/// the new summary only when an identical (whitespace-normalised) bullet exists
-/// in its constraint section — a rephrased/softened rule does NOT count, so the
-/// original verbatim rule is re-instated alongside it.
+/// Bullets already present in the new summary (content-hash match) are not
+/// reinstated. Missing bullets are selected by preferring standing rules over
+/// quoted/task-like turns, preferring most recent within each class, then
+/// re-inserted in original document order. Overflow becomes a single pointer.
 pub fn reinstate_missing_constraints(
     previous_summary: Option<&str>,
     new_summary: &str,
-) -> (String, Vec<String>) {
+) -> (String, Vec<String>, usize) {
     let Some(previous) = previous_summary else {
-        return (new_summary.to_string(), Vec::new());
+        return (new_summary.to_string(), Vec::new(), 0);
     };
     let old_bullets = constraint_bullets(previous);
     if old_bullets.is_empty() {
-        return (new_summary.to_string(), Vec::new());
+        return (new_summary.to_string(), Vec::new(), 0);
     }
-    // De-dup the carried-forward bullets by content hash so a stacked
-    // duplicate in the previous summary is only re-instated once.
     let mut seen_hashes: HashSet<u64> = HashSet::new();
-    let mut unique_old: Vec<String> = Vec::new();
-    for bullet in &old_bullets {
+    let mut unique_old: Vec<(usize, String, u64, bool)> = Vec::new();
+    for (idx, bullet) in old_bullets.iter().enumerate() {
         let h = constraint_content_hash(bullet);
         if seen_hashes.insert(h) {
-            unique_old.push(bullet.clone());
+            unique_old.push((idx, bullet.clone(), h, looks_like_standing_rule(bullet)));
         }
     }
-    // Content hashes of the new summary's constraint bullets.
     let new_hashes: HashSet<u64> = constraint_bullets(new_summary)
         .iter()
         .map(|b| constraint_content_hash(b))
         .collect();
-    let missing: Vec<String> = unique_old
-        .iter()
-        .filter(|bullet| !new_hashes.contains(&constraint_content_hash(bullet)))
-        .cloned()
+    let missing: Vec<(usize, String, bool)> = unique_old
+        .into_iter()
+        .filter(|(_, _, h, _)| !new_hashes.contains(h))
+        .map(|(idx, text, _, standing)| (idx, text, standing))
         .collect();
     if missing.is_empty() {
-        return (new_summary.to_string(), Vec::new());
+        return (new_summary.to_string(), Vec::new(), 0);
     }
 
-    // Insert right after the new summary's constraint heading when it has one;
-    // otherwise add a block at the very top, because a constraint section that
-    // vanished entirely must be recreated rather than appended to the tail.
+    // Select under budget: standing rules first, then others; most recent
+    // within each class. Then restore original order for stable, readable output.
+    let mut standing: Vec<(usize, String)> = missing
+        .iter()
+        .filter(|(_, _, s)| *s)
+        .map(|(i, t, _)| (*i, t.clone()))
+        .collect();
+    let mut other: Vec<(usize, String)> = missing
+        .iter()
+        .filter(|(_, _, s)| !*s)
+        .map(|(i, t, _)| (*i, t.clone()))
+        .collect();
+    standing.sort_by(|a, b| b.0.cmp(&a.0));
+    other.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut selected: Vec<(usize, String)> = Vec::new();
+    let mut used_chars: usize = 0;
+    // The overflow pointer line costs ~90 chars; kept out of the loop budget and
+    // allowed to run the section a few characters over when bullets are dropped.
+    for (idx, text) in standing.into_iter().chain(other.into_iter()) {
+        let line_chars = text.chars().count().saturating_add(4);
+        // The first surviving bullet is always kept: reinstating nothing at all is
+        // worse than overshooting the cap by one rule. Every later bullet must fit.
+        if !selected.is_empty() && used_chars + line_chars > CONSTRAINTS_SECTION_MAX_CHARS {
+            continue;
+        }
+        used_chars = used_chars.saturating_add(line_chars);
+        selected.push((idx, text));
+    }
+    selected.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let dropped = missing.len().saturating_sub(selected.len());
+    if selected.is_empty() && dropped == 0 {
+        return (new_summary.to_string(), Vec::new(), 0);
+    }
+    let reinstated: Vec<String> = selected.into_iter().map(|(_, t)| t).collect();
+
+    let mut insert_lines: Vec<String> = reinstated
+        .iter()
+        .map(|b| format!("- {b}"))
+        .collect();
+    if dropped > 0 {
+        insert_lines.push(format!("- ({dropped} {CONSTRAINTS_OVERFLOW_POINTER})"));
+    }
+
     let mut out = String::with_capacity(new_summary.len() + 256);
     let mut inserted = false;
     for line in new_summary.lines() {
@@ -4033,9 +4105,8 @@ pub fn reinstate_missing_constraints(
         if !inserted {
             let lower = line.trim().to_lowercase();
             if lower.contains(CONSTRAINTS_HEADING) && lower.contains("**") {
-                for bullet in &missing {
-                    out.push_str("- ");
-                    out.push_str(bullet);
+                for l in &insert_lines {
+                    out.push_str(l);
                     out.push('\n');
                 }
                 inserted = true;
@@ -4043,34 +4114,59 @@ pub fn reinstate_missing_constraints(
         }
     }
     if !inserted {
-        let mut block = String::from("- **User constraints (verbatim):**\n");
-        for bullet in &missing {
-            block.push_str("- ");
-            block.push_str(bullet);
+        let mut block = String::from("- **User constraints (standing, carried forward):**\n");
+        for l in &insert_lines {
+            block.push_str(l);
             block.push('\n');
         }
         out = format!("{block}{out}");
     }
-    (out, missing)
+    (out, reinstated, dropped)
 }
 
 /// Cap (chars) for the verbatim "What I was about to do" injection.
-pub const LAST_ASSISTANT_MESSAGE_CAP: usize = 4_000;
+/// Lowered from 4000 as part of the shared appended-sections budget (audit fix 3).
+pub const LAST_ASSISTANT_MESSAGE_CAP: usize = 2_000;
+
+/// Total budget (chars) for harness-appended sections on the stored compaction
+/// payload: constraints, excerpts, re-entry index, and handoff. Spent in that
+/// priority order; each section also has its own cap. Nothing rolls over.
+pub const APPENDED_SECTIONS_BUDGET_CHARS: usize = 16_000;
+/// Maximum chars for reinstated/carry-forward constraints (priority 1).
+pub const CONSTRAINTS_SECTION_MAX_CHARS: usize = 6_000;
+/// Maximum chars for verbatim excerpts (priority 2). May be lower than the
+/// excerpt builder's own total when the shared budget is tight.
+pub const EXCERPTS_SECTION_MAX_CHARS: usize = 8_000;
+/// Maximum chars for the deterministic re-entry index (priority 3).
+pub const REENTRY_SECTION_MAX_CHARS: usize = 1_800;
+/// Maximum chars for the handoff/last-assistant section (priority 4).
+pub const HANDOFF_SECTION_MAX_CHARS: usize = 2_000;
 
 /// Cheap 80% alternative (SELF-COMPACT-DESIGN.md): append the agent's final
 /// assistant message verbatim as a `## What I was about to do` section, unless
 /// such a section is already present. Deterministic, no model call. Can only
 /// add context; never removes or rewrites anything.
 pub fn inject_last_assistant_message(summary: &str, last_assistant: &str) -> String {
+    inject_last_assistant_message_with_budget(summary, last_assistant, LAST_ASSISTANT_MESSAGE_CAP)
+}
+
+pub fn inject_last_assistant_message_with_budget(
+    summary: &str,
+    last_assistant: &str,
+    budget_chars: usize,
+) -> String {
     let trimmed_msg = last_assistant.trim();
-    if trimmed_msg.is_empty() {
+    if trimmed_msg.is_empty() || budget_chars < 80 {
         return summary.to_string();
     }
-    // Don't duplicate if already present.
     if summary.to_lowercase().contains("what i was about to do") {
         return summary.to_string();
     }
-    let capped: String = trimmed_msg.chars().take(LAST_ASSISTANT_MESSAGE_CAP).collect();
+    let cap = budget_chars.min(LAST_ASSISTANT_MESSAGE_CAP);
+    let capped: String = trimmed_msg.chars().take(cap).collect();
+    if capped.trim().is_empty() {
+        return summary.to_string();
+    }
     let mut out = String::with_capacity(summary.len() + capped.len() + 64);
     out.push_str(summary.trim_end());
     out.push_str("\n\n## What I was about to do\n\n");
