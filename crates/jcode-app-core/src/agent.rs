@@ -609,15 +609,11 @@ impl Agent {
     ) -> Self {
         let t = Instant::now();
         provider.set_session_id(&session.id);
-        // Spawned child sessions (swarm workers, subagents, hook agents) get the
-        // worker context cap instead of the operator's interactive ceiling. Do
-        // this before any budget is derived; `reset()` preserves the flag, so
-        // the later `seed_compaction_from_session` cannot undo it.
-        if session.parent_id.is_some() {
-            if let Ok(mut compaction) = registry.compaction().try_write() {
-                compaction.set_swarm_worker(true);
-            }
-        }
+        // Swarm-worker status is derived from `session.parent_id` where the
+        // budget is actually seeded (see `seed_compaction_from_session`), not
+        // here: doing it here via a fallible `try_write` could silently lose
+        // the flag and leave the manager in interactive mode forever. The
+        // seed path holds the lock and sets the flag authoritatively.
         let skills = SkillRegistry::shared_snapshot();
         let skills_ms = t.elapsed().as_millis();
         let tool_config = &crate::config::config().tools;
@@ -889,6 +885,12 @@ impl Agent {
             }
         };
         manager.reset();
+        // Derive the worker role from the session being seeded, not from
+        // whatever flag the shared manager happened to carry. This is the path
+        // that runs on create, attach, resume, and concurrency activation, so
+        // it is the single authoritative place the role gets set. Doing it
+        // after reset() (which preserves the prior flag) overrides stale state.
+        manager.set_swarm_worker(self.session.parent_id.is_some());
         let budget = self.provider.context_window();
         manager.set_budget(budget);
         if let Some(state) = self.session.compaction.as_ref() {
@@ -1109,6 +1111,7 @@ impl Agent {
         self.session.compaction = Some(state.clone());
         let mut post_tokens = None;
         if let Ok(mut manager) = compaction.try_write() {
+            manager.set_swarm_worker(self.session.parent_id.is_some());
             manager.set_budget(self.provider.context_window());
             manager.restore_persisted_stored_state_with(&state, &self.session.messages);
             post_tokens =
