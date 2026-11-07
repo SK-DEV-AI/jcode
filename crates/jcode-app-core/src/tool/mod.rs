@@ -470,18 +470,22 @@ impl Registry {
                 "macos_computer_use",
                 computer::ComputerTool::new,
             );
-            Self::insert_tool_timed(
-                &mut m,
-                &mut timings,
-                "webfetch",
-                webfetch::WebFetchTool::new,
-            );
-            Self::insert_tool_timed(
-                &mut m,
-                &mut timings,
-                "websearch",
-                websearch::WebSearchTool::new,
-            );
+            if !crate::config::config().tools.disabled.iter().any(|d| d == "webfetch") {
+                Self::insert_tool_timed(
+                    &mut m,
+                    &mut timings,
+                    "webfetch",
+                    webfetch::WebFetchTool::new,
+                );
+            }
+            if !crate::config::config().tools.disabled.iter().any(|d| d == "websearch") {
+                Self::insert_tool_timed(
+                    &mut m,
+                    &mut timings,
+                    "websearch",
+                    websearch::WebSearchTool::new,
+                );
+            }
             Self::insert_tool_timed(
                 &mut m,
                 &mut timings,
@@ -535,9 +539,11 @@ impl Registry {
                 init_start.elapsed().as_millis(),
                 nonzero.join(", ")
             ));
+            for disabled in &crate::config::config().tools.disabled {
+                m.remove(disabled);
+            }
             m
         });
-        // Clone the Arc entries (cheap refcount bumps, not deep copies)
         let mut tools = base.clone();
         // SkillTool needs the skills registry reference (shared across sessions)
         Self::insert_tool(
