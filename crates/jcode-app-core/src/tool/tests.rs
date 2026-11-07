@@ -718,6 +718,10 @@ async fn tool_descriptions_stay_under_token_cap() {
     // applet carries the whole view-node vocabulary inline, since the model has
     // no other way to learn which node types and props the host renders.
     // codemode documents its sandbox API; compile_remote a credit/consent notice.
+    // bash carries search-scoping + tool-routing policy deliberately: across 2,235
+    // real sessions bash grep was used 24,829 times vs 807 rg and 768 agentgrep, so
+    // per-turn routing guidance here is worth far more than its ~95 tokens. Pinned
+    // by bash_tests::bash_definition_prefers_repository_search_tools.
     const EXEMPT: &[&str] = &[
         "integration_tools",
         "swarm",
@@ -727,6 +731,7 @@ async fn tool_descriptions_stay_under_token_cap() {
         "applet",
         "codemode",
         "compile_remote",
+        "bash",
     ];
 
     let provider: Arc<dyn Provider> = Arc::new(MockProvider);

@@ -15,14 +15,14 @@ fn bash_definition_prefers_repository_search_tools() {
     assert!(
         definition
             .description
-            .contains("prefer agentgrep or rg over grep -r")
+            .contains("Scope searches to the relevant directory")
     );
     assert!(
         definition
             .description
-            .contains("hidden and ignored files by default, not all untracked files")
+            .contains("rg and agentgrep skip hidden and gitignored paths by default by design")
     );
-    assert!(definition.description.contains("--hidden --no-ignore"));
+    assert!(definition.description.contains("--hidden/--no-ignore"));
 }
 
 #[test]

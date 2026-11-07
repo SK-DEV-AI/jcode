@@ -32,7 +32,7 @@ const STDIN_INITIAL_DELAY_MS: u64 = 300;
 const STDIN_RESPONSE_TIMEOUT_MS: u64 = 1500;
 const PROGRESS_MARKER_PREFIX: &str = "JCODE_PROGRESS ";
 const CHECKPOINT_MARKER_PREFIX: &str = "JCODE_CHECKPOINT ";
-const BASH_TOOL_DESCRIPTION: &str = "Run a bash command. For repository searches, prefer agentgrep or rg over grep -r. rg skips hidden and ignored files by default, not all untracked files. Use --hidden --no-ignore when those files must be searched.";
+const BASH_TOOL_DESCRIPTION: &str = "Run a bash command. Scope searches to the relevant directory (never unscoped over $HOME or /): unscoped search scans ~1.3 GB of sessions + 731 MB of logs. rg and agentgrep skip hidden and gitignored paths by default by design; add --hidden/--no-ignore for those, do not switch tools. Choose by need: literal text -> agentgrep, regex -> rg, code shape -> ast-grep, file name -> fd.";
 const WINDOWS_SHELL_TOOL_DESCRIPTION: &str =
     "Run a Windows cmd.exe command (compatibility name `bash`). Use cmd.exe syntax, not Bash.";
 
