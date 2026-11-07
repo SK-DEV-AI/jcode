@@ -923,21 +923,28 @@ async fn spawn_execute_rejects_missing_label_before_sending_request() {
 }
 
 #[test]
-fn description_includes_swarm_prompt_guidance() {
+fn description_does_not_embed_swarm_prompt_body() {
     let tool = CommunicateTool::new();
     let description = tool.description();
     assert!(
         description.starts_with("Coordinate agents"),
         "description should lead with the short coordination summary"
     );
+    // The full protocol must NOT be in the tool description (it charged ~8k
+    // tokens per request on every session). A pointer to the on-disk file is
+    // all that ships.
     assert!(
-        description.contains("Swarm prompt"),
-        "description should embed the swarm prompt section"
+        !description.contains("first routing version"),
+        "description must not embed swarm-prompt.md body"
+    );
+    assert!(
+        description.contains("swarm-prompt.md"),
+        "description must point at the on-disk protocol file"
     );
 }
 
 #[test]
-fn existing_tool_keeps_prompt_while_new_tool_loads_edit() {
+fn description_does_not_change_with_swarm_prompt_edits() {
     let project = tempfile::tempdir().unwrap();
     let prompt_dir = project.path().join(".jcode");
     std::fs::create_dir_all(&prompt_dir).unwrap();
@@ -948,13 +955,11 @@ fn existing_tool_keeps_prompt_while_new_tool_loads_edit() {
     std::fs::write(&prompt_path, "second routing version").unwrap();
     let newly_created = CommunicateTool::new_for_working_dir(Some(project.path()));
 
-    assert!(existing.description().contains("first routing version"));
+    // Neither description embeds the file body, so edits do not affect it.
+    assert!(!existing.description().contains("first routing version"));
     assert!(!existing.description().contains("second routing version"));
-    assert!(
-        newly_created
-            .description()
-            .contains("second routing version")
-    );
+    assert!(!newly_created.description().contains("first routing version"));
+    assert!(!newly_created.description().contains("second routing version"));
 }
 
 #[test]

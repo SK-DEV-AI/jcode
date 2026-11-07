@@ -485,7 +485,47 @@ async fn test_force_compact_applies_summary() {
     }
 }
 
-// ── ensure_context_fits tests ──────────────────────────────
+/// Regression: when context is critical AND a background compaction is already
+/// in flight, `ensure_context_fits` must NOT block the UI thread or drop
+/// messages. It must signal the caller (BackgroundStarted) that compaction is
+/// in flight so the turn can be retried when the summary lands.
+#[tokio::test]
+async fn test_critical_with_inflight_compaction_signals_retry_without_drop() {
+    let mut manager = CompactionManager::new().with_budget(1_000);
+    let mut messages = Vec::new();
+    for i in 0..30 {
+        messages.push(make_text_message(
+            Role::User,
+            &format!("turn {} content {}", i, "z".repeat(60)),
+        ));
+        manager.notify_message_added();
+    }
+
+    // Start a background reactive compaction (below critical).
+    manager.update_observed_input_tokens(850);
+    let provider: Arc<dyn Provider> = Arc::new(MockSummaryProvider);
+    manager.maybe_start_compaction_with(&messages, provider.clone());
+    assert!(manager.is_compacting(), "background compaction should be in flight");
+
+    // Pressure spikes to critical while the background task is still pending.
+    manager.update_observed_input_tokens(960);
+    let compacted_before = manager.compacted_count;
+
+    let action = manager.ensure_context_fits(&messages, provider);
+    assert!(
+        matches!(action, CompactionAction::BackgroundStarted { .. }),
+        "must signal retry (BackgroundStarted) when critical + in flight, got {:?}",
+        action
+    );
+    assert!(
+        manager.is_compacting(),
+        "compaction must remain in flight (not aborted)"
+    );
+    assert_eq!(
+        manager.compacted_count, compacted_before,
+        "must NOT drop messages in the critical+in-flight path"
+    );
+}
 
 #[tokio::test]
 async fn test_guard_below_80_does_nothing() {

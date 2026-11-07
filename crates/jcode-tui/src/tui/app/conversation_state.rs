@@ -287,27 +287,28 @@ impl App {
             .unwrap_or(false)
     }
 
-    pub(super) fn messages_for_provider(&mut self) -> (Vec<Message>, Option<CompactionEvent>) {
+    pub(super) fn messages_for_provider(&mut self) -> (Vec<Message>, Option<CompactionEvent>, crate::compaction::CompactionAction) {
         self.ensure_provider_messages_hydrated();
 
         if self.is_remote {
-            return (self.messages.clone(), None);
+            return (self.messages.clone(), None, crate::compaction::CompactionAction::None);
         }
         let base_messages = self.materialized_provider_messages();
         if !self.provider.supports_compaction() && self.session.compaction.is_none() {
-            return (base_messages, None);
+            return (base_messages, None, crate::compaction::CompactionAction::None);
         }
         let compaction = self.registry.compaction();
         match compaction.try_write() {
             Ok(mut manager) => {
                 let discarded_oversized_native =
                     manager.discard_oversized_openai_native_compaction();
+                let mut action = crate::compaction::CompactionAction::None;
                 if self.provider.uses_jcode_compaction() {
-                    let action = manager.ensure_context_fits(&base_messages, self.provider.clone());
-                    match action {
+                    action = manager.ensure_context_fits(&base_messages, self.provider.clone());
+                    match &action {
                         crate::compaction::CompactionAction::BackgroundStarted { trigger } => {
                             self.push_display_message(DisplayMessage::system(
-                                Self::format_compaction_started_message(&trigger),
+                                Self::format_compaction_started_message(trigger),
                             ));
                             self.set_status_notice("Compacting context");
                         }
@@ -320,9 +321,9 @@ impl App {
                 if event.is_some() || discarded_oversized_native {
                     self.sync_session_compaction_state_from_manager(&manager);
                 }
-                (messages, event)
+                (messages, event, action)
             }
-            Err(_) => (base_messages, None),
+            Err(_) => (base_messages, None, crate::compaction::CompactionAction::None),
         }
     }
 

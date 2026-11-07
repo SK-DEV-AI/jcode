@@ -6578,9 +6578,13 @@ fn fp11_tier_union_surfaces_user_global_in_auto_inject_fallback() {
             let _scope = RecallScopeGuard::set(None);
             let manager = MemoryManager::new().with_project_dir("/fp11-auto-inject");
             let user_id = manager
-                .remember_global(
-                    MemoryEntry::new(MemoryCategory::Fact, "fp11 user standard beacon")
-                        .with_provenance(Provenance::User),
+                .remember_global_verified_user_origin(
+                    d8_verified_user_fact(
+                        "fp11 user standard beacon",
+                        "fp11-auto-inject-session",
+                        "fp11-auto-inject-repo",
+                    ),
+                    crate::memory::MemoryUserOriginProof::new("test:verified-user-origin"),
                 )
                 .expect("remember global user");
             manager
@@ -6863,13 +6867,14 @@ fn fp11_dense_collector_tier_union() {
         // rows are dense-eligible. Orthogonal vectors keep the write-time
         // update/contradiction scans from marking either row.
         let user_id = manager
-            .remember_global(
-                MemoryEntry::new(
-                    MemoryCategory::Fact,
+            .remember_global_verified_user_origin(
+                d8_verified_user_fact(
                     "fp11 dense user standard zephyr beacon",
+                    "fp11-dense-session",
+                    "fp11-dense-repo",
                 )
-                .with_provenance(Provenance::User)
                 .with_embedding(vec![1.0, 0.0]),
+                crate::memory::MemoryUserOriginProof::new("test:verified-user-origin"),
             )
             .expect("remember global user");
         let distilled_id = manager

@@ -490,7 +490,10 @@ impl Agent {
             .as_deref()
             .map(std::path::Path::new);
         self.agents_md_snapshot = crate::prompt::load_agents_md_files_from_dir(working_dir);
-        self.prompt_files_snapshot = crate::prompt::PromptFileSnapshot::capture(working_dir);
+        self.prompt_files_snapshot = crate::prompt::PromptFileSnapshot::capture_with_swarm_prompt(
+            working_dir,
+            self.session.parent_id.is_some(),
+        );
         self.refresh_prompt_skills_snapshot();
         self.refresh_prompt_profile_snapshot();
     }
@@ -620,7 +623,10 @@ impl Agent {
         let working_dir = session.working_dir.as_deref().map(std::path::Path::new);
         let t = Instant::now();
         let agents_md_snapshot = crate::prompt::load_agents_md_files_from_dir(working_dir);
-        let prompt_files_snapshot = crate::prompt::PromptFileSnapshot::capture(working_dir);
+        let prompt_files_snapshot = crate::prompt::PromptFileSnapshot::capture_with_swarm_prompt(
+            working_dir,
+            session.parent_id.is_some(),
+        );
         let agents_md_ms = t.elapsed().as_millis();
         let initial_provider_model = provider.model();
         let tool_policy_registration = crate::tool::register_session_tool_policy(
@@ -1539,6 +1545,23 @@ impl Agent {
                                             ),
                                         ],
                                     );
+                                    // This path has no event loop to retry a turn
+                                    // through, so it waits for the in-flight
+                                    // summary and applies it instead of sending an
+                                    // oversized request. It never drops messages.
+                                    // The TUI does the opposite: it returns the
+                                    // signal and re-runs the turn.
+                                    if manager.is_compacting()
+                                        && manager.context_usage_with(all_messages)
+                                            >= crate::compaction::CRITICAL_THRESHOLD
+                                    {
+                                        let applied = manager
+                                            .await_pending_compaction(all_messages);
+                                        logging::info(&format!(
+                                            "Compaction in flight at critical threshold: waited for the summary, applied={}",
+                                            applied
+                                        ));
+                                    }
                                 }
                                 crate::compaction::CompactionAction::HardCompacted(dropped) => {
                                     logging::warn(&format!(

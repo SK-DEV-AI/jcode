@@ -47,8 +47,17 @@ pub use jcode_compaction_core::{
     compress::COMPRESS_MIN_LINES, compress::COMPRESS_MIN_REPEAT_COUNT,
 };
 
-const HARD_THRESHOLD_PENDING_WAIT_MS: u64 = 15_000;
+/// Poll interval for the bounded waits that watch an in-flight compaction.
 const HARD_THRESHOLD_PENDING_POLL_MS: u64 = 50;
+
+/// How long [`CompactionManager::await_pending_compaction`] may wait for an
+/// in-flight summary before letting the caller send anyway.
+///
+/// Only the headless `Agent` path uses that wait: it has no event loop to retry
+/// a turn through, so waiting is how it avoids sending an oversized request.
+/// The TUI does not wait at all; it retries the turn
+/// (`crates/jcode-tui/src/tui/app/turn.rs`).
+const AWAIT_PENDING_COMPACTION_TIMEOUT_MS: u64 = 15_000;
 
 /// Trigger label recorded for a budget-shrink rescue compaction, so the
 /// rescued pass is distinguishable from ordinary reactive/proactive work in
@@ -113,12 +122,6 @@ struct CompactionOutcomeLog<'a> {
     messages_dropped: Option<usize>,
     duration_ms: u64,
     all_messages: &'a [Message],
-}
-
-struct HardThresholdWait {
-    waited_ms: u64,
-    applied: bool,
-    timed_out: bool,
 }
 
 /// Rolling character-count estimate for the active (non-compacted) message
@@ -1302,52 +1305,41 @@ impl CompactionManager {
         let usage = self.context_usage_with(all_messages);
         if usage >= CRITICAL_THRESHOLD {
             if self.pending_task.is_some() {
-                crate::logging::warn(&format!(
-                    "[compaction] Context at {:.1}% with background compaction in flight — waiting up to {}ms before hard compact",
-                    usage * 100.0,
-                    HARD_THRESHOLD_PENDING_WAIT_MS,
-                ));
-                let waited = self.wait_for_pending_compaction_at_hard_threshold(all_messages);
-                let post_wait_usage = self.context_usage_with(all_messages);
-                crate::logging::info(&format!(
-                    "[compaction] Hard-threshold wait complete: waited_ms={}, applied={}, timed_out={}, usage_now={:.1}%",
-                    waited.waited_ms,
-                    waited.applied,
-                    waited.timed_out,
-                    post_wait_usage * 100.0,
-                ));
-                if post_wait_usage < CRITICAL_THRESHOLD {
-                    // We may still be above the soft threshold. Let the normal
-                    // path below decide whether another async compaction should
-                    // start, but avoid dropping context now that the hard
-                    // threshold has been cleared.
+                // Non-blocking: a single poll. If the in-flight summary has
+                // finished, apply it now. Otherwise signal the caller that
+                // compaction is in flight and the turn must be retried when the
+                // summary lands — instead of blocking the UI thread or dropping
+                // messages while a summary is still being generated. The TUI
+                // event loop is the consumer of that signal (`turn.rs`
+                // retry_after_compaction); anything else that ignores it sees
+                // only "compaction in flight" and must not treat it as a drop.
+                if self
+                    .pending_task
+                    .as_ref()
+                    .map(|task| task.is_finished())
+                    .unwrap_or(false)
+                {
+                    self.check_and_apply_compaction_with(all_messages);
+                }
+                let post_poll_usage = self.context_usage_with(all_messages);
+                if post_poll_usage < CRITICAL_THRESHOLD {
+                    // The in-flight summary cleared the critical threshold.
+                    // Fall through to the soft path below so a fresh background
+                    // compaction can start if still warranted; no drop needed.
                 } else {
+                    // Still critical and (or) still in flight: tell the caller to
+                    // retry this turn once the summary lands. No messages are
+                    // dropped here.
                     crate::logging::warn(&format!(
-                        "[compaction] Context still at {:.1}% after waiting for in-flight compaction; escalating to hard compact",
-                        post_wait_usage * 100.0,
+                        "[compaction] Context at {:.1}% with background compaction in flight — signalling retry (compaction in flight) instead of blocking or dropping",
+                        post_poll_usage * 100.0,
                     ));
-                    if let Some(action) =
-                        self.rescue_then_drop_at_critical(all_messages, provider.clone())
-                    {
-                        return action;
-                    }
-                    match self.hard_compact_with(all_messages) {
-                        Ok(dropped) => {
-                            let post_usage = self.context_usage_with(all_messages);
-                            crate::logging::info(&format!(
-                                "[compaction] Hard compact dropped {} messages, context now at {:.1}%",
-                                dropped,
-                                post_usage * 100.0,
-                            ));
-                            return CompactionAction::HardCompacted(dropped);
-                        }
-                        Err(reason) => {
-                            crate::logging::error(&format!(
-                                "[compaction] Hard compact failed at critical threshold: {}",
-                                reason
-                            ));
-                        }
-                    }
+                    return CompactionAction::BackgroundStarted {
+                        trigger: self
+                            .pending_trigger
+                            .clone()
+                            .unwrap_or_else(|| "compaction_in_flight".to_string()),
+                    };
                 }
             } else {
                 crate::logging::warn(&format!(
@@ -1396,22 +1388,24 @@ impl CompactionManager {
         }
     }
 
-    fn wait_for_pending_compaction_at_hard_threshold(
-        &mut self,
-        all_messages: &[Message],
-    ) -> HardThresholdWait {
-        // KEPT BLOCKING ON PURPOSE (coordinator, 2026-11-07): a lane replaced this
-        // wait with a single non-blocking poll, but the caller then escalates
-        // straight to `rescue_then_drop_at_critical`/`hard_compact_with` when the
-        // in-flight summary is not finished within microseconds, i.e. it would DROP
-        // messages while a summary is still being generated. That is worse than a
-        // freeze. The freeze goes away only when the caller can return "compaction in
-        // flight, retry this turn" up to the event loop; until then the bounded wait
-        // stays.
+    /// Block (polling) until the in-flight compaction lands, applying the
+    /// summary the moment it finishes, and report whether one was applied.
+    ///
+    /// Deliberately NOT called from [`Self::ensure_context_fits`]: that fn now
+    /// returns [`CompactionAction::BackgroundStarted`] so the TUI can retry the
+    /// turn once the summary lands (`crates/jcode-tui/src/tui/app/turn.rs`,
+    /// `retry_after_compaction`) instead of freezing the UI thread.
+    ///
+    /// The headless `Agent` path has no event loop to retry through, so it calls
+    /// this when it sees `BackgroundStarted` while still critical: waiting here
+    /// is what keeps a request from being sent oversized (413 / prompt-too-long)
+    /// and, unlike the old `hard_compact_with` escalation, it never drops
+    /// messages.
+    pub fn await_pending_compaction(&mut self, all_messages: &[Message]) -> bool {
         let start = Instant::now();
-        let timeout = std::time::Duration::from_millis(HARD_THRESHOLD_PENDING_WAIT_MS);
+        let timeout =
+            std::time::Duration::from_millis(AWAIT_PENDING_COMPACTION_TIMEOUT_MS);
         let poll = std::time::Duration::from_millis(HARD_THRESHOLD_PENDING_POLL_MS);
-
         while start.elapsed() < timeout {
             if self
                 .pending_task
@@ -1420,34 +1414,11 @@ impl CompactionManager {
                 .unwrap_or(false)
             {
                 self.check_and_apply_compaction_with(all_messages);
-                return HardThresholdWait {
-                    waited_ms: start.elapsed().as_millis() as u64,
-                    applied: self.last_compaction.is_some(),
-                    timed_out: false,
-                };
+                return self.last_compaction.is_some();
             }
             std::thread::sleep(poll);
         }
-
-        if self
-            .pending_task
-            .as_ref()
-            .map(|task| task.is_finished())
-            .unwrap_or(false)
-        {
-            self.check_and_apply_compaction_with(all_messages);
-            return HardThresholdWait {
-                waited_ms: start.elapsed().as_millis() as u64,
-                applied: self.last_compaction.is_some(),
-                timed_out: false,
-            };
-        }
-
-        HardThresholdWait {
-            waited_ms: start.elapsed().as_millis() as u64,
-            applied: false,
-            timed_out: true,
-        }
+        false
     }
 
     /// Summarize a transcript stranded by a budget shrink, so the user keeps a

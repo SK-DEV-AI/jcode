@@ -1435,7 +1435,7 @@ impl App {
     /// it in one place means they can no longer drift apart (e.g. one path
     /// forgetting to clear `streaming_cache_creation_tokens`). Callers that hold
     /// the compaction manager lock must `drop` it before calling this.
-    fn reset_state_for_compaction_retry(&mut self) {
+pub(super) fn reset_state_for_compaction_retry(&mut self) {
         self.provider_session_id = None;
         self.session.provider_session_id = None;
         self.context_warning_shown = false;

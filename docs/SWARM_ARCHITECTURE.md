@@ -6,7 +6,10 @@ Swarm mode (`/effort swarm`) does not change the system prompt. It appends
 "Use swarms to get things done in parallel." to each user message and runs the
 root at the configured `agents.swarm_root_effort`. The former deep task-graph
 mode (`swarm-deep`, critique/verify gates, `task_graph`/`expand_node`/
-`complete_node`/`inject_gap`) has been removed.
+`complete_node`/`inject_gap`) has been removed: `is_swarm_effort` in
+`crates/jcode-base/src/prompt.rs` accepts only `"swarm"` (case-insensitive) and
+rejects `"swarm-deep"`; `Config` rejects `swarm_deep_root_effort` as a
+deprecated key (`crates/jcode-base/src/config_tests.rs`).
 
 This document captures the swarm coordination design. It describes how agents
 coordinate, plan, communicate, and integrate work with optional git worktrees.

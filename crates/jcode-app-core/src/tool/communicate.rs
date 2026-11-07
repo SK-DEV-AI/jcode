@@ -1662,14 +1662,15 @@ impl CommunicateTool {
     fn new_for_working_dir(working_dir: Option<&std::path::Path>) -> Self {
         const BASE_DESCRIPTION: &str =
             "Coordinate agents: spawn workers with a prompt, message them, and manage swarm plans.";
-        let swarm_prompt = crate::prompt::load_swarm_prompt(working_dir);
-        let description = if swarm_prompt.is_empty() {
-            BASE_DESCRIPTION.to_string()
-        } else {
-            format!(
-                "{BASE_DESCRIPTION}\n\nSwarm prompt (user-tunable via ~/.jcode/swarm-prompt.md):\n{swarm_prompt}"
-            )
-        };
+        // The full routing/ownership protocol used to be embedded here verbatim
+        // (loaded from swarm-prompt.md), which charged ~8k tokens per request on
+        // every session whether or not it ever swarmed. It now lives on disk and
+        // is read on demand; workers may opt into it natively via the
+        // swarm-prompt system-prompt slot (PromptFileSnapshot::capture_with_swarm_prompt).
+        let _ = working_dir;
+        let description = format!(
+            "{BASE_DESCRIPTION}\n\nSwarm routing protocol (full text): read ~/.jcode/swarm-prompt.md (project override: ./.jcode/swarm-prompt.md) before your first swarm tool call."
+        );
         Self { description }
     }
 }

@@ -1,32 +1,44 @@
 # Memory architecture
 
-Updated: 2026-09-19
+Updated: 2026-11-07 (rewritten: embeddings + BM25 + RRF + Jev; prior version claimed Jev-only)
 
-## Recall: Jev Decisions, not embeddings or a sidecar LLM
+## Recall: embeddings + BM25 + RRF prefilter, then Jev typed decisions
 
-Jcode keeps persistent memories locally and sends bounded batches directly to
-[Jev](https://docs.typesafe.ai/introduction) for typed relevance decisions. Jev
-returns a probability for each candidate. It is neither a vector database nor a
+Jcode recalls memories in two stages. First a local prefilter ranks the active
+memories in the requested project/global scope with a hybrid of dense cosine
+similarity (local ONNX embeddings) and sparse BM25 lexical scoring, fused with
+Reciprocal Rank Fusion. Then bounded candidate batches are sent to
+[Jev](https://docs.typesafe.ai/introduction) for typed relevance decisions; Jev
+returns a probability for each candidate. Jev is neither a vector database nor a
 text generator.
 
 ```mermaid
 flowchart LR
-    U[Focused user context] --> J[Jev typed relevance decisions]
-    P[(Local project memories)] --> J
-    G[(Local global memories)] --> J
+    U[Focused user context] --> E[Local embed query]
+    E --> F[Hybrid prefilter: dense cosine + BM25, RRF fusion]
+    P[(Local project memories)] --> F
+    G[(Local global memories)] --> F
+    F --> J[Jev typed relevance decisions]
     J --> V[Validate answers and probability threshold]
     V --> Q[Scoped pending context]
     Q --> A[Next fresh user turn]
 ```
 
-There is **no embedding model, BM25 candidate prefilter, generative reranker,
-consensus sidecar, or old-pipeline fallback in recall**. Every active memory in
-the requested project/global scope is eligible, regardless of age or whether it
-has an embedding. Legacy embedding fields are preserved on disk but ignored.
+Embeddings are live, not ignored: the local ONNX model `all-MiniLM-L6-v2` (384
+dim) is the default backend (`crates/jcode-base/src/embedding_backend.rs`:
+`LocalOnnxBackend`, `active_model_id()`). Dense similarity is gated on model id
+(`effective_embedding_model()` in `crates/jcode-base/src/memory_types.rs`;
+`LEGACY_EMBEDDING_MODEL = "minilm-l6-v2"`), so switching backends never
+silently mixes vector spaces. BM25 tokenization, fusion weights and RRF k live in
+`crates/jcode-base/src/memory.rs` (`hybrid_fuse`, `rrf_k`, `rrf_dense_weight`,
+`bm25_token_stream` import). Default builds require the `embeddings` Cargo
+feature (`--features embeddings` is mandatory for the memory tests; see
+`docs/REMAINING.md` §2 "Harness precondition for embeddings"). Startup warmup
+and automatic backfill are part of that stack.
 
-Default builds no longer include the ONNX/tokenizer embedding stack. The
-`embeddings` Cargo feature remains opt-in for historical benchmarks/debugging.
-Startup warmup and automatic embedding backfill have been removed.
+Every active memory in the requested project/global scope is eligible for the
+prefilter, regardless of age. Legacy embedding fields on disk are preserved and
+re-used when their model id matches the active backend.
 
 ## Provider access
 
@@ -107,7 +119,9 @@ The existing graph JSON format remains compatible:
 - `~/.jcode/memory/projects/<working-directory-hash>.json`
 
 Tags, relationships, categories, trust, sources, and superseded/inactive entries
-are retained. Writes no longer create embeddings. Exact duplicate content within
+are retained. Writes create or refresh the embedding when the active backend is
+available (`remember_in_graph`/`ensure_embedding`); embedding-less rows remain
+reachable via the BM25 half of the hybrid prefilter. Exact duplicate content within
 the same category/scope reinforces the existing memory. Code spelling,
 punctuation, and case are not collapsed for storage deduplication. Project writes
 without a working directory fail rather than silently losing data.
@@ -130,8 +144,10 @@ Jev does not generate prose summaries. The main agent can still write concise
 facts, preferences, entities, and corrections through the memory tool. Optional
 periodic/session-end extraction may use the existing text-generating sidecar,
 controlled by `memory_sidecar_enabled` and `memory_model`. It is not needed to
-recall existing memories and can be disabled entirely. The old
-`memory_rerank_*` and `memory_embedding_*` settings do not affect Jev recall.
+recall existing memories and can be disabled entirely. `memory_rerank_*` knobs
+affect the Jev decision thresholds/batching only; `memory_embedding_*` and
+`memory_rrf_*` knobs affect the local prefilter (backend selection, fusion
+weights).
 
 ## Privacy
 
@@ -148,7 +164,9 @@ remain useful without making remote requests.
 - `crates/jcode-base/src/jev.rs`: provider-specific credentials and bounded HTTP.
 - `crates/jcode-base/src/memory_jev.rs`: direct batched relevance selection.
 - `crates/jcode-base/src/memory_agent.rs`: asynchronous per-session coordinator.
-- `crates/jcode-base/src/memory.rs`: local storage and public compatibility APIs.
+- `crates/jcode-base/src/embedding_backend.rs`: pluggable embedding backends (local ONNX default).
+- `crates/jcode-base/src/memory_types.rs`: `MemoryEntry`, `effective_embedding_model`, `LEGACY_EMBEDDING_MODEL`.
+- `crates/jcode-base/src/memory.rs`: local storage, hybrid prefilter (`hybrid_fuse`, `hybrid_prefilter_rank`), RRF, BM25.
 - `crates/jcode-base/src/memory/pending.rs`: scope-bound pending injection.
 - `crates/jcode-app-core/src/tool/memory.rs`: public memory tool.
 

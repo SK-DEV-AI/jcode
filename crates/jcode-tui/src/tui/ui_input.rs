@@ -760,9 +760,9 @@ pub(super) fn draw_status(frame: &mut Frame, app: &dyn TuiState, area: Rect, pen
             ProcessingStatus::Idle => Line::from(""),
             ProcessingStatus::Sending => {
                 // If context is already past the critical threshold, the upcoming
-                // messages_for_provider() call will block (hard compact or the
-                // in-flight wait). Say so on this frame, which is the last one
-                // painted before the block, so the user sees "working" not "stuck".
+                // messages_for_provider() call will not send: it starts/awaits
+                // compaction and signals a retry. Say so on this frame so the user
+                // sees "compacting" not "stuck".
                 let compacting = app.context_critical_for_compaction();
                 let label = if compacting {
                     format!(" compacting context… {}", format_elapsed(elapsed))

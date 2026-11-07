@@ -51,14 +51,36 @@ pub struct PromptFileSnapshot {
     base_prompt: String,
     overlay: (Option<String>, usize),
     preferred_tools: (Option<String>, usize),
+    /// Optional full swarm routing protocol, captured only for swarm workers
+    /// (opt-in via [`PromptFileSnapshot::capture_with_swarm_prompt`]). Kept
+    /// out of non-worker sessions so they never pay for it in the prefix.
+    swarm_prompt: Option<String>,
 }
 
 impl PromptFileSnapshot {
     pub fn capture(working_dir: Option<&Path>) -> Self {
+        Self::capture_with_swarm_prompt(working_dir, false)
+    }
+
+    /// Capture a snapshot, optionally including the full swarm routing protocol
+    /// in the system prompt. Intended for spawned swarm workers (flagged by
+    /// `session.parent_id.is_some()` at construction time); non-worker sessions
+    /// pass `false` and pay nothing for the protocol in the prefix.
+    pub fn capture_with_swarm_prompt(working_dir: Option<&Path>, include_swarm_prompt: bool) -> Self {
         Self {
             base_prompt: load_base_system_prompt(working_dir),
             overlay: load_prompt_overlay_files_from_dir(working_dir),
             preferred_tools: load_preferred_tools_files_from_dir(working_dir),
+            swarm_prompt: if include_swarm_prompt {
+                let p = load_swarm_prompt(working_dir);
+                if p.is_empty() {
+                    None
+                } else {
+                    Some(p)
+                }
+            } else {
+                None
+            },
         }
     }
 }
@@ -272,6 +294,9 @@ pub struct ContextInfo {
     pub prompt_overlay_chars: usize,
     /// Preferred tools section size (chars)
     pub preferred_tools_chars: usize,
+    /// Swarm routing protocol section size (chars), only populated for swarm
+    /// workers that opted in via `capture_with_swarm_prompt`.
+    pub swarm_prompt_chars: usize,
     // === Dynamic (Conversation) ===
     /// Tool definitions sent to API (chars)
     pub tool_defs_chars: usize,
@@ -673,6 +698,12 @@ fn build_system_prompt_split_with_capabilities_and_agents_md(
     if let Some(content) = preferred_tools_content {
         info.preferred_tools_chars = preferred_tools_chars;
         static_parts.push(content);
+    }
+
+    // Add optional swarm routing protocol (opt-in, swarm workers only)
+    if let Some(swarm_prompt) = &files.swarm_prompt {
+        info.swarm_prompt_chars = swarm_prompt.len();
+        static_parts.push(swarm_prompt.clone());
     }
 
     // Add available skills list (fairly static)

@@ -90,6 +90,53 @@ async fn swarm_effort_does_not_touch_system_prompt() {
     assert!(!full.contains("Deep Task Graph"));
 }
 
+#[test]
+fn swarm_prompt_opt_in_slot_delivers_protocol_only_when_flagged() {
+    let _guard = crate::storage::lock_test_env();
+    let prev_home = std::env::var_os("JCODE_HOME");
+    let temp = tempfile::TempDir::new().unwrap();
+    crate::env::set_var("JCODE_HOME", temp.path());
+    std::fs::create_dir_all(temp.path()).unwrap();
+    std::fs::write(temp.path().join("swarm-prompt.md"), "UNIQUE_SWARM_PROTOCOL_MARKER_XYZ").unwrap();
+
+    let project_dir = tempfile::TempDir::new().unwrap();
+
+    // Non-worker session: protocol must NOT be in the system prompt or info.
+    let frozen_off = crate::prompt::PromptFileSnapshot::capture(Some(project_dir.path()));
+    let (split_off, info_off) = crate::prompt::build_system_prompt_split_with_frozen_files(
+        None,
+        &[],
+        false,
+        None,
+        Some(project_dir.path()),
+        (None, crate::prompt::ContextInfo::default()),
+        &frozen_off,
+    );
+    assert!(
+        !split_off.static_part.contains("UNIQUE_SWARM_PROTOCOL_MARKER_XYZ"),
+        "non-worker session must not pay for the swarm protocol in the prefix"
+    );
+    assert_eq!(info_off.swarm_prompt_chars, 0);
+
+    // Worker session (opt-in): protocol delivered natively in the system prompt.
+    let frozen_on =
+        crate::prompt::PromptFileSnapshot::capture_with_swarm_prompt(Some(project_dir.path()), true);
+    let (split_on, info_on) = crate::prompt::build_system_prompt_split_with_frozen_files(
+        None,
+        &[],
+        false,
+        None,
+        Some(project_dir.path()),
+        (None, crate::prompt::ContextInfo::default()),
+        &frozen_on,
+    );
+    assert!(
+        split_on.static_part.contains("UNIQUE_SWARM_PROTOCOL_MARKER_XYZ"),
+        "opt-in worker slot must deliver the protocol natively"
+    );
+    assert!(info_on.swarm_prompt_chars > 0);
+}
+
 #[tokio::test]
 async fn run_once_path_also_appends_reminder() {
     let _home = crate::auth::test_sandbox::AuthTestSandbox::new().unwrap();

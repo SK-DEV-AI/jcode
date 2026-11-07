@@ -1,9 +1,22 @@
 # Swarm as a Task DAG (Design)
 
-Status: Being implemented (supersedes the agent-first framing in
-`SWARM_ARCHITECTURE.md`). The DAG engine, deep/light modes, gates, growth
-mechanics, and comm migration steps 1-2 (artifact dataflow, subtree-scoped
-broadcast) are live; channel/shared-context deprecation (steps 3-4) is pending.
+Status: **Design only — not implemented.** This document is an aspirational design
+for a DAG engine (`task_graph`/`expand_node`/`complete_node`/`inject_gap` ops,
+deep/light modes, mandatory decomposition + critique/verify gates, growth
+mechanics). None of that engine exists in the code today: `crates/jcode-plan/src/`
+contains only `lib.rs` and `mermaid.rs` (no `dag` module); the swarm tool surface
+(`crates/jcode-app-core/src/tool/communicate.rs` `ADVERTISED_SWARM_ACTIONS`) lists
+`launch/spawn/message/report/...` with no graph ops; `grep` for `expand_node`/
+`complete_node` as functions returns no matches. The swarm that actually ships is
+the agent-first model described in `SWARM_ARCHITECTURE.md` (one-level fan-out,
+shared `VersionedPlan`, subtree-scoped broadcast). What IS live from this doc's
+ideas: the per-swarm member cap `MAX_SWARM_MEMBERS = 1000`
+(`crates/jcode-app-core/src/server/swarm.rs`, enforced in
+`ensure_spawn_coordinator_swarm` in `comm_session.rs`) and subtree-scoped
+broadcast/shared-context (migration step 2, `client_comm_message.rs`). Migration
+step 1 (artifact dataflow / typed `HandoffArtifact`) is not implemented either.
+The design content below is retained because it is useful as a target, but it
+must not be read as a description of shipped behaviour.
 
 This document captures the planned reframe of the swarm module from an
 agent-centric model into a **task DAG (directed acyclic graph)**. The DAG becomes

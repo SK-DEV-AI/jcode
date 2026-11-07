@@ -139,9 +139,55 @@ impl App {
                 return Ok(());
             }
 
-            let (provider_messages, compaction_event) = self.messages_for_provider();
+            let (provider_messages, compaction_event, compaction_action) = self.messages_for_provider();
             if let Some(event) = compaction_event {
                 self.handle_compaction_event(event);
+            }
+            // If compaction is in flight and the context is still critical, retry
+            // this turn once the summary lands instead of proceeding with the
+            // oversized context (which would risk a 413 / prompt-too-long).
+            let retry_after_compaction = matches!(
+                compaction_action,
+                crate::compaction::CompactionAction::BackgroundStarted { .. }
+            ) && self.context_critical_for_compaction();
+
+            if retry_after_compaction {
+                // Wait for the in-flight summary to land, then re-run this
+                // turn on the compacted context instead of proceeding with
+                // the oversized one. Non-blocking: polls + bus events, no
+                // UI-thread sleep beyond 200ms ticks.
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_secs(60);
+                self.status = ProcessingStatus::RunningTool("Compacting context".to_string());
+                let mut bus_rx = crate::bus::Bus::global().subscribe();
+                loop {
+                    if std::time::Instant::now() >= deadline {
+                        self.push_display_message(DisplayMessage::error(
+                            "Auto-compaction timed out.".to_string(),
+                        ));
+                        self.set_status_notice("Compaction failed");
+                        break;
+                    }
+                    if self.poll_compaction_completion() {
+                        break;
+                    }
+                    let still_compacting = self
+                        .registry
+                        .compaction()
+                        .try_read()
+                        .map(|m| m.is_compacting())
+                        .unwrap_or(false);
+                    if !still_compacting {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = bus_rx.recv() => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+                    }
+                }
+                self.messages.clear();
+                self.reset_state_for_compaction_retry();
+                continue 'turn_loop;
             }
             // T-N1: the send-view build above is where clearing journals.
             // Check now so a no-tool-call turn (question answered straight
