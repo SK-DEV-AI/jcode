@@ -2,24 +2,64 @@ use crate::message::{ContentBlock, ToolCall};
 use crate::terminal_println as println;
 use crate::tool::ToolOutput;
 
-pub(super) const MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY: usize = 512 * 1024;
+pub(super) const MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY: usize = 32 * 1024;
+
+/// `read` is an explicit request for file content: the agent asked for those
+/// bytes, and a silent mid-file seam costs it a re-read it cannot see coming.
+/// It keeps its own line/limit caps, so it gets a far larger ceiling than the
+/// log-shaped tools the 32 KiB cap is aimed at.
+const MAX_READ_OUTPUT_CHARS_FOR_HISTORY: usize = 256 * 1024;
+
+fn max_chars_for_tool(tool_name: &str) -> usize {
+    match tool_name {
+        "read" => MAX_READ_OUTPUT_CHARS_FOR_HISTORY,
+        _ => MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY,
+    }
+}
+
+fn truncate_tool_output_head_tail(content: &str, max_chars: usize) -> (String, usize) {
+    let original_chars = content.chars().count();
+    if original_chars <= max_chars {
+        return (content.to_string(), 0);
+    }
+
+    const MARKER: &str = "\n\n[... {} chars elided ...]\n\n";
+    let marker_overhead = MARKER.len().saturating_sub(2) + 12; // rough room for number
+    let budget = max_chars.saturating_sub(marker_overhead);
+    let head_chars = (budget / 2).max(1);
+    let tail_chars = budget.saturating_sub(head_chars).max(1);
+
+    let head: String = content.chars().take(head_chars).collect();
+    let tail: String = content
+        .chars()
+        .rev()
+        .take(tail_chars)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let elided = original_chars.saturating_sub(head_chars + tail_chars);
+    let marker = format!("\n\n[... {} chars elided ...]\n\n", elided);
+    (format!("{}{}{}", head, marker, tail), elided)
+}
 
 pub(super) fn cap_tool_output_for_history(tool_name: &str, mut output: ToolOutput) -> ToolOutput {
     // Content-aware compression for log-shaped tool output (bash first).
     // Off by default (JCODE_TOOL_COMPRESS); byte-for-byte preservation of
     // surviving lines; long linear files pass through untouched. Runs before
-    // the hard 512 KB cap so compression can shrink the payload first.
+    // the hard cap so compression can shrink the payload first.
     output.output = crate::compaction::maybe_compress_tool_output(tool_name, &output.output);
 
-    if output.output.chars().count() <= MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY {
+    let cap = max_chars_for_tool(tool_name);
+    let original_chars = output.output.chars().count();
+    if original_chars <= cap {
         return output;
     }
 
-    let original_chars = output.output.chars().count();
-    let kept = crate::util::truncate_str(&output.output, MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY);
+    let (kept, elided) = truncate_tool_output_head_tail(&output.output, cap);
     output.output = format!(
-        "{}\n\n[Tool output truncated by jcode: tool `{}` produced {} chars; kept first {} chars to protect the remote protocol, session history, and prompt cache. Redirect large logs to a file and read targeted sections.]",
-        kept, tool_name, original_chars, MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY,
+        "{}\n\n[Tool output truncated by jcode: tool `{}` produced {} chars; kept head+tail ({} chars total, {} chars elided at seam) to protect the remote protocol, session history, and prompt cache. Redirect large logs to a file and read targeted sections.]",
+        kept, tool_name, original_chars, kept.chars().count(), elided,
     );
     output
 }
@@ -27,14 +67,15 @@ pub(super) fn cap_tool_output_for_history(tool_name: &str, mut output: ToolOutpu
 pub(super) fn cap_sdk_tool_content_for_history(tool_name: &str, content: String) -> String {
     let content = crate::compaction::maybe_compress_tool_output(tool_name, &content);
 
-    if content.chars().count() <= MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY {
+    let cap = max_chars_for_tool(tool_name);
+    let original_chars = content.chars().count();
+    if original_chars <= cap {
         return content;
     }
-    let original_chars = content.chars().count();
-    let kept = crate::util::truncate_str(&content, MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY);
+    let (kept, elided) = truncate_tool_output_head_tail(&content, cap);
     format!(
-        "{}\n\n[Tool output truncated by jcode: tool `{}` produced {} chars; kept first {} chars to protect the remote protocol, session history, and prompt cache. Redirect large logs to a file and read targeted sections.]",
-        kept, tool_name, original_chars, MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY,
+        "{}\n\n[Tool output truncated by jcode: tool `{}` produced {} chars; kept head+tail ({} chars total, {} chars elided at seam) to protect the remote protocol, session history, and prompt cache. Redirect large logs to a file and read targeted sections.]",
+        kept, tool_name, original_chars, kept.chars().count(), elided,
     )
 }
 
@@ -197,23 +238,40 @@ mod tests {
     }
 
     #[test]
-    fn cap_tool_output_adds_visible_truncation_notice() {
-        let output = ToolOutput::new("x".repeat(MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY + 10));
-        let capped = cap_tool_output_for_history("bash", output);
-        assert!(capped.output.len() < MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY + 1_000);
+    fn cap_tool_output_leaves_exact_cap_unchanged() {
+        let output = ToolOutput::new("x".repeat(MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY));
+        let capped = cap_tool_output_for_history("bash", output.clone());
+        assert_eq!(capped.output, output.output);
+    }
+
+    #[test]
+    fn cap_tool_output_adds_visible_head_tail_truncation_notice() {
+        let content = format!(
+            "{}{}{}",
+            "HEAD".repeat(100),
+            "M".repeat(MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY),
+            "TAIL".repeat(100)
+        );
+        let capped = cap_tool_output_for_history("bash", ToolOutput::new(content.clone()));
+        assert!(capped.output.len() < content.len());
         assert!(capped.output.contains("Tool output truncated by jcode"));
         assert!(capped.output.contains("tool `bash` produced"));
+        assert!(capped.output.contains("kept head+tail"));
+        assert!(capped.output.contains("chars elided"));
         assert!(capped.output.contains("Redirect large logs to a file"));
+        assert!(capped.output.starts_with("HEAD"));
+        assert!(capped.output.contains("TAILTAIL"));
     }
 
     #[test]
     fn cap_sdk_tool_content_adds_same_notice() {
-        let capped = cap_sdk_tool_content_for_history(
-            "custom",
-            "y".repeat(MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY + 10),
-        );
+        let content = format!("A{}Z", "x".repeat(MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY + 100));
+        let capped = cap_sdk_tool_content_for_history("custom", content);
         assert!(capped.contains("Tool output truncated by jcode"));
         assert!(capped.contains("tool `custom` produced"));
+        assert!(capped.contains("kept head+tail"));
+        assert!(capped.starts_with('A'));
+        assert!(capped.contains('Z'));
     }
 }
 
