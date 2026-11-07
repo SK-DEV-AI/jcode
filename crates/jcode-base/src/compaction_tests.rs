@@ -2777,3 +2777,22 @@ fn a_dropped_constraint_is_reinstated_before_the_summary_is_stored() {
         "the rule must survive a summary that omitted it: {stored}"
     );
 }
+
+#[test]
+fn left_impl_empty_summary_stores_fallback_not_refused() {
+    let _lock = crate::storage::lock_test_env();
+    let messages = gate_span(10);
+    let mut manager = CompactionManager::new().with_budget(1_000_000);
+    manager.inject_completed_result_for_test(6, "reactive", "", "custom", &messages[..6]);
+    manager.check_and_apply_compaction_with(&messages);
+    assert!(
+        manager.persisted_state().is_some(),
+        "empty summary must store a fallback, not refuse"
+    );
+    assert_eq!(
+        manager.summary_refusal_count(),
+        0,
+        "empty summary must not be refused"
+    );
+    assert!(manager.compacted_count > 0, "messages must be compacted");
+}

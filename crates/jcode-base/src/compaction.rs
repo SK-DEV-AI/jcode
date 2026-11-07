@@ -1095,6 +1095,11 @@ impl CompactionManager {
             ))
             .force_attribution(),
         );
+
+        // Persist the refused text so a human can grep it later. The ordinary
+        // log only carries counts (a 36 KB body in every warn is not
+        // acceptable); the full body goes to a dedicated, bounded/rotated file.
+        persist_refused_compaction_summary(check, result, trigger, kept, self.summary_refusals);
     }
 
     /// How many compaction summaries the gate has refused.
@@ -1395,6 +1400,14 @@ impl CompactionManager {
         &mut self,
         all_messages: &[Message],
     ) -> HardThresholdWait {
+        // KEPT BLOCKING ON PURPOSE (coordinator, 2026-11-07): a lane replaced this
+        // wait with a single non-blocking poll, but the caller then escalates
+        // straight to `rescue_then_drop_at_critical`/`hard_compact_with` when the
+        // in-flight summary is not finished within microseconds, i.e. it would DROP
+        // messages while a summary is still being generated. That is worse than a
+        // freeze. The freeze goes away only when the caller can return "compaction in
+        // flight, retry this turn" up to the event loop; until then the bounded wait
+        // stays.
         let start = Instant::now();
         let timeout = std::time::Duration::from_millis(HARD_THRESHOLD_PENDING_WAIT_MS);
         let poll = std::time::Duration::from_millis(HARD_THRESHOLD_PENDING_POLL_MS);
@@ -1861,8 +1874,8 @@ impl CompactionManager {
 
         // Get result
         match futures::executor::block_on(task) {
-            Ok(Ok(result)) => {
-                let trigger = self
+            Ok(Ok(mut result)) => {
+                let mut trigger = self
                     .pending_trigger
                     .clone()
                     .unwrap_or_else(|| self.mode_trigger_label().to_string());
@@ -1918,11 +1931,62 @@ impl CompactionManager {
                     self.summary_retries = self.summary_retries.saturating_add(1);
                 }
                 if !check.is_accepted() {
-                    self.refuse_compaction_summary(&check, &result, &trigger, pre_tokens);
-                    self.pending_cutoff = 0;
-                    self.pending_trigger = None;
-                    return;
+                    // Empty / unusable summary: do NOT let this fall through to an
+                    // unsummarised hard drop. Build a mechanical fallback summary
+                    // that preserves the prior summary (constraints) and records
+                    // plainly that the model produced nothing, then store it.
+                    let is_empty_failure = result.summary_text.trim().is_empty();
+                    if is_empty_failure {
+                        let original_text = result.summary_text.clone();
+                        let active = self.active_messages(all_messages);
+                        let span = &active[..self.pending_cutoff.min(active.len())];
+                        let fallback_text = build_empty_summary_fallback(
+                            self.active_summary.as_ref().map(|s| s.text.as_str()),
+                            &result,
+                            span,
+                            self.token_budget,
+                            pre_tokens,
+                        );
+                        crate::logging::warn(&format!(
+                            "[compaction] Summariser produced an empty/unusable summary ({}); falling back to a mechanical summary ({} chars) so no messages are dropped unrecorded.",
+                            check.verdict,
+                            fallback_text.chars().count(),
+                        ));
+                        // Set the trigger so the UI surfaces the fallback distinctly.
+                        self.pending_trigger = Some("fallback".to_string());
+                        trigger = "fallback".to_string();
+                        result.summary_text = fallback_text;
+                        let new_check = crate::evidence_fluent::accept_compaction_summary(
+                            &result.summary_text,
+                            &result.evidence_anchors,
+                            result.span_chars,
+                        );
+                        if !new_check.is_accepted() {
+                            // Fallback did not pass the gate either: refuse normally.
+                            let original_result = CompactionResult {
+                                summary_text: original_text.clone(),
+                                openai_encrypted_content: result.openai_encrypted_content.clone(),
+                                covers_up_to_turn: result.covers_up_to_turn,
+                                duration_ms: result.duration_ms,
+                                summarized_messages: result.summarized_messages,
+                                summarizer: result.summarizer,
+                                evidence_anchors: result.evidence_anchors.clone(),
+                                span_chars: result.span_chars,
+                                retried: result.retried,
+                            };
+                            self.refuse_compaction_summary(&check, &original_result, &trigger, pre_tokens);
+                            self.pending_cutoff = 0;
+                            self.pending_trigger = None;
+                            return;
+                        }
+                    } else {
+                        self.refuse_compaction_summary(&check, &result, &trigger, pre_tokens);
+                        self.pending_cutoff = 0;
+                        self.pending_trigger = None;
+                        return;
+                    }
                 }
+                // grounding advisory etc continues...
                 // The grounding report is ADVISORY — it never refuses. It is
                 // logged so a human can see invented tokens when they happen.
                 if !check.grounding.fabricated.is_empty() {
@@ -3144,6 +3208,135 @@ pub async fn build_transfer_compaction_state(
         summarizer: Some(result.summarizer.to_string()),
         mode: None,
     }))
+}
+
+/// Build a mechanical fallback summary when the model produced nothing usable.
+///
+/// Preserves the prior summary (constraints) verbatim and records plainly
+/// that the model produced no summary, plus emergency hints from the span,
+/// so no compaction ends with messages gone and nothing recording what
+/// they contained.
+fn build_empty_summary_fallback(
+    previous: Option<&str>,
+    result: &CompactionResult,
+    span: &[Message],
+    token_budget: usize,
+    pre_tokens: u64,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(prev) = previous
+        && !prev.trim().is_empty()
+    {
+        parts.push(prev.to_string());
+    }
+    parts.push("## Summary".to_string());
+    parts.push("- **Task:** (summariser produced no usable summary)".to_string());
+    parts.push(
+        "- **Current state:** mechanical fallback recorded; the prior summary and \
+         tool/file hints below are preserved. Treat this compaction as lossy."
+            .to_string(),
+    );
+    parts.push("- **Decisions:** see prior summary above (if any).".to_string());
+    parts.push("- **Discoveries:** see prior summary above (if any).".to_string());
+    parts.push("- **Failed attempts:** summariser returned an empty or unusable response.".to_string());
+    parts.push(
+        "- **Next steps:** re-read relevant files before acting; do not trust this compaction as complete."
+            .to_string(),
+    );
+    parts.push(format!(
+        "**[No summary produced]**: the summariser ({}) returned an empty or unusable response. \
+         Span: {} chars over {} messages.",
+        result.summarizer, result.span_chars, result.summarized_messages
+    ));
+    let emergency = build_emergency_summary_text(None, result.summarized_messages, pre_tokens, token_budget, span);
+    if !emergency.trim().is_empty() {
+        parts.push(emergency);
+    }
+    parts.join("\n\n")
+}
+
+/// Persist a refused compaction summary's full text to a dedicated,
+/// bounded/rotated file so it can be grepped later, without bloating the
+/// ordinary log.
+///
+/// File: `<logs_dir>/refused-compaction-summaries.log`. Rotated to `.1`
+/// when it exceeds ~1 MB; oldest half truncated if a single append still
+/// overflows. A pointer (path + char count) is also written to the ordinary
+/// log so a coordinator knows where to look.
+fn persist_refused_compaction_summary(
+    check: &crate::evidence_fluent::CompactionSummaryCheck,
+    result: &CompactionResult,
+    trigger: &str,
+    messages_kept: usize,
+    refusals: usize,
+) {
+    const MAX_BYTES: u64 = 1_000_000;
+    const KEEP_BYTES: u64 = 500_000;
+
+    let Ok(dir) = crate::storage::logs_dir() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("refused-compaction-summaries.log");
+
+    // Rotate when the file has grown too large.
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() > MAX_BYTES
+    {
+        let rotated = dir.join("refused-compaction-summaries.log.1");
+        let _ = std::fs::remove_file(&rotated);
+        let _ = std::fs::rename(&path, &rotated);
+    }
+
+    {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let ts = chrono::Utc::now().to_rfc3339();
+            let _ = writeln!(f, "===== refused compaction summary @ {} =====", ts);
+            let _ = writeln!(
+                f,
+                "verdict={} summarizer={} trigger={} summary_chars={} span_chars={} floor={} messages_kept={} refusals={}",
+                check.verdict,
+                result.summarizer,
+                trigger,
+                result.summary_text.chars().count(),
+                result.span_chars,
+                check.floor,
+                messages_kept,
+                refusals,
+            );
+            let _ = writeln!(f, "----- body ({} chars) -----", result.summary_text.chars().count());
+            let _ = f.write_all(result.summary_text.as_bytes());
+            let _ = writeln!(f);
+            let _ = writeln!(f, "===== end =====");
+            let _ = f.flush();
+        }
+    }
+
+    // Bound a single oversized append.
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() > MAX_BYTES
+        && let Ok(data) = std::fs::read(&path)
+    {
+        let keep = KEEP_BYTES as usize;
+        let start = data.len().saturating_sub(keep);
+        let mut s = start;
+        while s < data.len() && data[s] != b'\n' {
+            s += 1;
+        }
+        let s = if s < data.len() { s + 1 } else { start };
+        let _ = std::fs::write(&path, &data[s..]);
+    }
+
+    crate::logging::warn(&format!(
+        "[compaction] Refused summary text persisted to {} ({} chars). Grep for 'refused compaction summary'.",
+        path.display(),
+        result.summary_text.chars().count(),
+    ));
 }
 
 #[cfg(test)]
