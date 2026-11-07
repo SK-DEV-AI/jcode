@@ -80,10 +80,21 @@ use std::collections::BTreeSet;
 /// Version tag for the gate. Bump when the rules change, so a recorded
 /// verdict can never be silently re-interpreted under new rules.
 ///
-/// v2 (2026-11-06): the length ceiling became span-RELATIVE
-/// ([`compaction_summary_ceiling`]) because the flat 9,000-char bar of v1 refused
-/// this session's own real summaries.
-pub const COMPACTION_SUMMARY_GATE_VERSION: &str = "compaction-summary-gate-v2";
+/// v3 (2026-11-08): the ceiling became a CONFIGURED flat number that is a
+/// TARGET, not a cliff. It is `compaction.summary_max_chars` (default 24,000)
+/// instead of v2's span-relative `max(9,000, 30% of span)`, and a summary that
+/// is still over it after the one corrective retry is STORED with an
+/// `over_by` warn line rather than refused. Rationale, all measured on this
+/// machine (`~/.jcode/logs/jcode-*.log`, `summary_chars=`): 206 real summaries,
+/// p25 36,174, median 45,230, max 68,080 chars — so v2's span-relative ceiling
+/// ratified 45-62k-char summaries (~12-15k tokens re-sent on every turn after a
+/// compaction), and a flat 9,000 wall (v1, and this gate's first v3 draft) is
+/// not a number real summaries ever come near: v1 refused them until four live
+/// compactions in one session fell onto `critical_rescue` and a raw message
+/// DROP (`jcode-2026-11-06.log`). A ceiling that cannot be met either refuses
+/// real summaries or silently does nothing; 24,000 halves the per-turn tax
+/// while staying inside the range a real summary actually needs.
+pub const COMPACTION_SUMMARY_GATE_VERSION: &str = "compaction-summary-gate-v3";
 
 /// Minimum characters a summary must carry, whatever the span size.
 ///
@@ -92,36 +103,43 @@ pub const COMPACTION_SUMMARY_GATE_VERSION: &str = "compaction-summary-gate-v2";
 /// span-relative floor in [`COMPACTION_SUMMARY_SPAN_DIVISOR`] does the real
 /// work.
 pub const MIN_COMPACTION_SUMMARY_CHARS: usize = 12;
-/// Hard ceiling for a model-written compaction summary (characters), used as the
-/// ABSOLUTE BACKSTOP. Mirrors the `~9,000 characters` bar in `SUMMARY_PROMPT`.
+/// Default ceiling for a model-written compaction summary (characters).
 ///
-/// This alone is NOT the ceiling: a real 204,271-char span summarises to 25,751
-/// chars and a 224,913-char span to 36,174 chars — 6-8x smaller than what they
-/// replace, which is exactly what the mechanism exists for — and refusing those
-/// sent four live compactions in one session onto `critical_rescue` and a raw
-/// message DROP (log `jcode-2026-11-06.log`). The operative limit is
-/// [`compaction_summary_ceiling`], which only refuses a summary that is not a
-/// real reduction of its span.
-pub const MAX_COMPACTION_SUMMARY_CHARS: usize = 9_000;
+/// The size contract the prompt names and the gate measures. NOT span-relative:
+/// a state document's size is governed by how much state there is, not by how
+/// much input there was, and v2's `max(9,000, 30% of span)` grew the summary
+/// with the span until 45-62k chars (~12-15k tokens) were re-sent on every turn
+/// after a compaction.
+///
+/// It is a TARGET, not a cliff. A draft over the ceiling gets one corrective
+/// retry in `compaction.rs`; if the retry is still over, the summary is STORED
+/// with an `over_by` warn line and counted in `summary_over_ceiling`, because
+/// refusing ends in the v1 failure: compaction never lands, the context keeps
+/// growing, and the critical threshold hard-compacts and drops messages.
+/// Configurable at `compaction.summary_max_chars` so a genuinely huge session
+/// can raise it without a rebuild.
+pub const MAX_COMPACTION_SUMMARY_CHARS: usize = 24_000;
 
-/// A summary may use at most this % of the character count of the span it
-/// replaces.
+/// The default length ceiling for a summary (24,000 characters).
 ///
-/// Calibrated against the eight real summaries in `~/.jcode/sessions` and two
-/// live ones measured 2026-11-06: they ran 1.74% .. 18.26% of their span. 30%
-/// therefore sits ~1.6x above the worst observed real summary and still refuses
-/// a "summary" that is a copy of the session.
-pub const MAX_COMPACTION_SUMMARY_SPAN_PERCENT: usize = 30;
+/// Callers that can read config should prefer
+/// [`compaction_summary_ceiling_with`] with
+/// `config.compaction.summary_max_chars`, which is what the engine does.
+pub fn compaction_summary_ceiling() -> usize {
+    MAX_COMPACTION_SUMMARY_CHARS
+}
 
-/// The length ceiling for a summary of a `span_chars`-character span: the
-/// absolute backstop or a fixed fraction of the span, whichever is LARGER.
+/// The length ceiling for a summary with an explicit configured maximum.
 ///
-/// Larger, not smaller, because each limit guards a different failure: the
-/// backstop stops a tiny span being summarised into a novel, and the fraction
-/// stops a span being copied. Taking the minimum would re-introduce the bug this
-/// function exists to fix.
-pub fn compaction_summary_ceiling(span_chars: usize) -> usize {
-    MAX_COMPACTION_SUMMARY_CHARS.max(span_chars * MAX_COMPACTION_SUMMARY_SPAN_PERCENT / 100)
+/// `0` means "unset, use the default", so a config file that omits the key (or
+/// a caller that passes 0) can never produce a zero ceiling that refuses every
+/// summary.
+pub fn compaction_summary_ceiling_with(max_chars: usize) -> usize {
+    if max_chars == 0 {
+        MAX_COMPACTION_SUMMARY_CHARS
+    } else {
+        max_chars
+    }
 }
 
 /// The span must be at least this many times larger than the summary floor.
@@ -526,12 +544,15 @@ pub enum CompactionSummaryVerdict {
     ///
     /// `chars` is the summary's length, `floor` the length it had to reach.
     TooShort { chars: usize, floor: usize },
-    /// The summary exceeded the span-relative ceiling and was refused so the
-    /// compaction retries instead of storing a handoff that is a copy of the
-    /// session.
+    /// The summary exceeded the ceiling. The engine answers this with one
+    /// corrective retry, and STORES the retry's output even if it is still over
+    /// (see `MAX_COMPACTION_SUMMARY_CHARS`): the ceiling is a target, and a
+    /// refusal that cannot be met would defer compaction until the critical
+    /// threshold and drop messages.
     ///
-    /// `max` is the ceiling that applied: `max(9,000 chars, 30% of the span)`
-    /// from [`compaction_summary_ceiling`], not a flat bar.
+    /// `max` is the ceiling that applied: [`MAX_COMPACTION_SUMMARY_CHARS`]
+    /// (24,000 chars by default, configurable, not span-relative) from
+    /// [`compaction_summary_ceiling`].
     TooLong { chars: usize, max: usize },
     /// The model pasted the compaction prompt back instead of answering.
     PromptEcho,
@@ -646,9 +667,19 @@ pub fn accept_compaction_summary(
     evidence: &EvidenceAnchors,
     span_chars: usize,
 ) -> CompactionSummaryCheck {
+    accept_compaction_summary_with(summary, evidence, span_chars, MAX_COMPACTION_SUMMARY_CHARS)
+}
+
+/// Like [`accept_compaction_summary`] but with an explicit configured ceiling.
+pub fn accept_compaction_summary_with(
+    summary: &str,
+    evidence: &EvidenceAnchors,
+    span_chars: usize,
+    max_chars: usize,
+) -> CompactionSummaryCheck {
     let summary = crate::compaction_excerpts::strip_generated_sections(summary);
     let floor = summary_length_floor(span_chars);
-    let ceiling = compaction_summary_ceiling(span_chars);
+    let ceiling = compaction_summary_ceiling_with(max_chars);
     let trimmed = summary.trim();
     let chars = trimmed.chars().count();
 

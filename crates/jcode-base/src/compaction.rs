@@ -262,6 +262,9 @@ pub struct CompactionManager {
     /// How many corrective retries were attempted because a first draft was
     /// `TooLong`.
     summary_retries: usize,
+    /// How many summaries were stored despite still exceeding the ceiling
+    /// after the corrective retry (the ceiling is a TARGET, not a cliff).
+    summary_over_ceiling: usize,
 
     /// The effective token count at the moment of the last refusal.
     ///
@@ -344,6 +347,7 @@ impl CompactionManager {
             applied_trigger: None,
             summary_refusals: 0,
             summary_retries: 0,
+            summary_over_ceiling: 0,
             summary_refusal_marker: None,
             constraints_reinstated: 0,
             mode,
@@ -1108,6 +1112,12 @@ impl CompactionManager {
     /// How many compaction summaries the gate has refused.
     pub fn summary_refusal_count(&self) -> usize {
         self.summary_refusals
+    }
+
+    /// How many summaries were stored despite still exceeding the ceiling
+    /// after the corrective retry.
+    pub fn summary_over_ceiling_count(&self) -> usize {
+        self.summary_over_ceiling
     }
 
     /// How many corrective retries were attempted.
@@ -1893,10 +1903,11 @@ impl CompactionManager {
                 // context does not shrink — but nothing is lost, and the
                 // emergency path (which is already loud) still handles a
                 // genuine overflow.
-                let check = crate::evidence_fluent::accept_compaction_summary(
+                let check = crate::evidence_fluent::accept_compaction_summary_with(
                     &result.summary_text,
                     &result.evidence_anchors,
                     result.span_chars,
+                    crate::config::config().compaction.summary_max_chars,
                 );
                 if result.retried {
                     self.summary_retries = self.summary_retries.saturating_add(1);
@@ -1927,10 +1938,11 @@ impl CompactionManager {
                         self.pending_trigger = Some("fallback".to_string());
                         trigger = "fallback".to_string();
                         result.summary_text = fallback_text;
-                        let new_check = crate::evidence_fluent::accept_compaction_summary(
+                        let new_check = crate::evidence_fluent::accept_compaction_summary_with(
                             &result.summary_text,
                             &result.evidence_anchors,
                             result.span_chars,
+                            crate::config::config().compaction.summary_max_chars,
                         );
                         if !new_check.is_accepted() {
                             // Fallback did not pass the gate either: refuse normally.
@@ -1950,6 +1962,34 @@ impl CompactionManager {
                             self.pending_trigger = None;
                             return;
                         }
+                    } else if result.retried
+                        && matches!(
+                            check.verdict,
+                            crate::evidence_fluent::CompactionSummaryVerdict::TooLong { .. }
+                        )
+                    {
+                        // The ceiling is a TARGET, not a cliff (user order
+                        // 2026-11-07): after the corrective retry has been
+                        // attempted once, a summary that is still over the
+                        // ceiling is STORED rather than refused, so compaction
+                        // still lands instead of deferring until the context
+                        // grows and eventually hard-compacting (the v1 failure
+                        // that dropped messages). The overage is counted and
+                        // logged loudly.
+                        let (chars, max) = match check.verdict {
+                            crate::evidence_fluent::CompactionSummaryVerdict::TooLong { chars, max } => {
+                                (chars, max)
+                            }
+                            _ => (result.summary_text.chars().count(), 0),
+                        };
+                        self.summary_over_ceiling = self.summary_over_ceiling.saturating_add(1);
+                        crate::logging::warn(&format!(
+                            "[compaction] Summary still over ceiling after corrective retry: storing anyway. summary_chars={}, ceiling={}, over_by={}, over_ceiling_count={}",
+                            chars,
+                            max,
+                            chars.saturating_sub(max),
+                            self.summary_over_ceiling,
+                        ));
                     } else {
                         self.refuse_compaction_summary(&check, &result, &trigger, pre_tokens);
                         self.pending_cutoff = 0;
@@ -2624,15 +2664,12 @@ fn builtin_evidence(
     messages: &[Message],
     existing_summary: Option<&Summary>,
     max_prompt_chars: usize,
+    summary_max_chars: usize,
 ) -> (crate::evidence_fluent::EvidenceAnchors, usize) {
+    let summary_prompt_text = jcode_compaction_core::summary_prompt(summary_max_chars);
     let (prompt, _dropped) =
-        build_compaction_prompt_with_drop(messages, existing_summary, max_prompt_chars);
-    // The prompt is `conversation_text + "\n\n---\n\n" + SUMMARY_PROMPT`. The
-    // tail is known exactly (both the divider's format and `SUMMARY_PROMPT`
-    // are fixed), so the conversation text is recovered by stripping it. If
-    // the format ever changes, the fallback keeps the whole prompt — which
-    // is safe, because `SUMMARY_PROMPT` carries no concrete tokens.
-    let tail = format!("\n\n---\n\n{SUMMARY_PROMPT}");
+        build_compaction_prompt_with_drop(messages, existing_summary, max_prompt_chars, summary_max_chars);
+    let tail = format!("\n\n---\n\n{}", summary_prompt_text);
     let conversation_text = prompt.strip_suffix(&tail).unwrap_or(&prompt);
     (
         crate::evidence_fluent::EvidenceAnchors::from_text(conversation_text),
@@ -2743,10 +2780,11 @@ async fn generate_compaction_artifact(
         && let Some(first_text) =
             run_summary_command(&messages, existing_summary.as_ref(), mode_label).await
     {
-        let first_check = crate::evidence_fluent::accept_compaction_summary(
+        let first_check = crate::evidence_fluent::accept_compaction_summary_with(
             &first_text,
             &raw_anchors,
             raw_chars,
+            crate::config::config().compaction.summary_max_chars,
         );
         let (summary_text, retried) = if let crate::evidence_fluent::CompactionSummaryVerdict::TooLong {
             chars,
@@ -2806,10 +2844,11 @@ async fn generate_compaction_artifact(
             ));
         } else if native.openai_encrypted_content.is_some() || native.summary_text.is_some() {
             let first_text = native.summary_text.clone().unwrap_or_default();
-            let first_check = crate::evidence_fluent::accept_compaction_summary(
+            let first_check = crate::evidence_fluent::accept_compaction_summary_with(
                 &first_text,
                 &raw_anchors,
                 raw_chars,
+            crate::config::config().compaction.summary_max_chars,
             );
             let mut encrypted = native.openai_encrypted_content.clone();
             let (summary_text, retried) = if let crate::evidence_fluent::CompactionSummaryVerdict::TooLong {
@@ -2848,12 +2887,11 @@ async fn generate_compaction_artifact(
     // (Custom summarizer already attempted first, above; reaching here means
     // it is unconfigured or failed open.)
     let max_prompt_chars = provider.context_window().saturating_sub(4000) * CHARS_PER_TOKEN;
-    // The built-in path saw the RENDERED, budget-truncated prompt — so the
-    // evidence is that truncated span, not the whole one.
+    let summary_max_chars = crate::config::config().compaction.summary_max_chars;
     let (builtin_anchors, builtin_chars) =
-        builtin_evidence(&messages, existing_summary.as_ref(), max_prompt_chars);
+        builtin_evidence(&messages, existing_summary.as_ref(), max_prompt_chars, summary_max_chars);
     let (prompt, dropped_chars) =
-        build_compaction_prompt_with_drop(&messages, existing_summary.as_ref(), max_prompt_chars);
+        build_compaction_prompt_with_drop(&messages, existing_summary.as_ref(), max_prompt_chars, summary_max_chars);
     if dropped_chars > 0 {
         // Logged LOUDLY (2026-10-19): the truncation used to be SILENT — nothing
         // in the prompt or the logs said the span was incomplete, so a degraded
@@ -2896,10 +2934,11 @@ messages; the full transcript remains on disk)"
         usage,
     );
 
-    let first_check = crate::evidence_fluent::accept_compaction_summary(
+    let first_check = crate::evidence_fluent::accept_compaction_summary_with(
         &first_summary,
         &builtin_anchors,
         builtin_chars,
+        crate::config::config().compaction.summary_max_chars,
     );
     let (summary, retried) = if let crate::evidence_fluent::CompactionSummaryVerdict::TooLong {
         chars,
@@ -3137,10 +3176,11 @@ pub async fn build_transfer_compaction_state(
     // loses the transferred content outright. So the gate runs here too, and
     // a refusal FAILS THE TRANSFER LOUDLY rather than creating a session
     // whose entire content is a truncated summary.
-    let check = crate::evidence_fluent::accept_compaction_summary(
+    let check = crate::evidence_fluent::accept_compaction_summary_with(
         &result.summary_text,
         &result.evidence_anchors,
         result.span_chars,
+        crate::config::config().compaction.summary_max_chars,
     );
     if !check.is_accepted() {
         crate::logging::warn(&format!(

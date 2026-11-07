@@ -444,6 +444,19 @@ pub struct CompactionConfig {
     /// Max milliseconds to wait for the summary command before failing open
     /// to the built-in summarizer (default: 120000).
     pub summary_command_timeout_ms: u64,
+    /// Ceiling on the character length of a model-written compaction summary
+    /// (default: 24000). It is a TARGET, not a cliff: a draft over it gets one
+    /// corrective retry, and a retry still over it is stored anyway with an
+    /// `over_by` warning, so this knob can never stop compaction from landing.
+    /// The prompt and the gate both read this value, so they always agree.
+    /// Raise it for a genuinely huge session; zero means "use the default".
+    /// Evidence for the default: 206 real summaries measured on this machine ran
+    /// p25 36,174 / median 45,230 / max 68,080 chars, so v2's span-relative
+    /// ceiling ratified ~12-15k tokens of summary re-sent every turn, while a
+    /// flat 9,000 (gate v1) refused real summaries until compaction stopped
+    /// landing and the critical threshold dropped messages.
+    #[serde(default = "default_summary_max_chars")]
+    pub summary_max_chars: usize,
     /// Proactive tool-result clearing: when set to N, tool results older than
     /// the last N provider-bound messages are offloaded at send time to a
     /// session-scoped file (`<jcode_dir>/sessions/offloaded/...`), substituted
@@ -456,6 +469,10 @@ pub struct CompactionConfig {
     /// send view only, so a later compaction still summarizes the full
     /// history. Off when unset.
     pub clear_tool_results_older_than: Option<usize>,
+}
+
+fn default_summary_max_chars() -> usize {
+    24_000
 }
 
 impl Default for CompactionConfig {
@@ -478,6 +495,7 @@ impl Default for CompactionConfig {
             max_context_tokens_swarm: None,
             summary_command: None,
             summary_command_timeout_ms: 120_000,
+            summary_max_chars: 24_000,
             clear_tool_results_older_than: None,
         }
     }

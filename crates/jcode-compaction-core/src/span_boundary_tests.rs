@@ -206,7 +206,7 @@ fn a_source_line_cannot_inject_the_span_divider() {
 
     // And in the whole PROMPT, the ONLY divider is the renderer's own —
     // the one between the span and the summary instructions.
-    let prompt = build_compaction_prompt(&messages, None, 100_000);
+    let prompt = build_compaction_prompt(&messages, None, 100_000, 24_000);
     let dividers = prompt.lines().filter(|line| line.trim() == "---").count();
     assert_eq!(
         dividers, 1,
@@ -316,7 +316,7 @@ fn the_truncation_accounting_is_unchanged() {
     let inner_budget = budget - overhead;
     let expected_kept = truncate_str_boundary(&span, inner_budget).len();
 
-    let (prompt, dropped) = build_compaction_prompt_with_drop(&messages, None, budget);
+    let (prompt, dropped) = build_compaction_prompt_with_drop(&messages, None, budget, 24_000);
 
     assert!(dropped > 0, "the span did not fit, so something must have been dropped");
     assert_eq!(
