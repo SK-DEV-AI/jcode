@@ -1927,6 +1927,22 @@ impl Agent {
             );
         }
         self.fire_session_lifecycle_hook("session_end", "close");
+        // Swarm write safety: attribute the paths this session actually changed
+        // instead of relying on a hand-typed ownership list.
+        let changed = crate::tool::file_tracker::changed_paths(&self.session.id);
+        if !changed.is_empty() {
+            crate::logging::info(&format!(
+                "session {} changed paths ({}): {}",
+                self.session.id,
+                changed.len(),
+                changed
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        crate::tool::file_tracker::clear_session(&self.session.id);
         // R3 episode recorder: scan the closing transcript for high-signal
         // correction/preference patterns and persist episodes for future
         // rule proposals. Fail-open (records nothing on any error), zero
@@ -2055,6 +2071,20 @@ impl Agent {
         if !suppress_historian {
             self.fire_session_lifecycle_hook("session_end", "crash");
         }
+        let changed = crate::tool::file_tracker::changed_paths(&self.session.id);
+        if !changed.is_empty() {
+            crate::logging::info(&format!(
+                "session {} changed paths ({}): {}",
+                self.session.id,
+                changed.len(),
+                changed
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        crate::tool::file_tracker::clear_session(&self.session.id);
         if self.session.hook_trigger.is_none() && self.session.parent_id.is_none() {
             Self::record_transcript_episodes(&self.session.messages, &self.session.id);
         }

@@ -211,10 +211,34 @@ impl Tool for EditTool {
         }
 
         let _lock = super::file_lock::lock(&path).await;
+        let previous = super::file_tracker::last_read(&ctx.session_id, &path);
         let content = tokio::fs::read_to_string(&path).await?;
-        let (new_content, applied) = apply_edits(&content, &edits, &params.file_path)?;
+        // The baseline is only refreshed on a SUCCESSFUL edit (via `record_write`
+        // below). Refreshing it here would silently disarm the CAS on a failed
+        // edit: the tool has the current bytes, but the model does not, and a
+        // following `write` must still be refused for a file that moved under
+        // this session.
+        let (new_content, applied) = match apply_edits(&content, &edits, &params.file_path) {
+            Ok(result) => result,
+            Err(err) => {
+                // Consistent CAS messaging: if the file moved under us since this
+                // session last read it, report the same refusal shape as `write`.
+                if let Some(prev) = previous.as_ref() {
+                    let current_hash = super::file_tracker::content_hash(&content);
+                    if prev.hash != current_hash {
+                        let diff = generate_diff_summary(&prev.content, &content);
+                        return Err(anyhow::anyhow!(
+                            "edit refused: {} changed since you last read it (compare-and-swap).\n  your read hash: {}\n  on-disk hash:  {}\n  changes since your read:\n{}\nRe-read the file with the read tool, then retry the edit.",
+                            params.file_path, prev.hash, current_hash, diff
+                        ));
+                    }
+                }
+                return Err(err);
+            }
+        };
 
         tokio::fs::write(&path, &new_content).await?;
+        super::file_tracker::record_write(&ctx.session_id, path.clone(), &new_content);
         super::edit_stats::record(&ctx, &content, &new_content, false).await;
 
         let intent = params
@@ -700,5 +724,62 @@ mod tests {
         assert_eq!(end, 5, "Should clamp to last line");
         assert!(ctx.contains("line 3"), "Should include line 3");
         assert!(ctx.contains("line 5"), "Should include line 5");
+    }
+
+    fn cas_ctx(session: &str, dir: &std::path::Path) -> crate::tool::ToolContext {
+        crate::tool::ToolContext {
+            session_id: session.to_string(),
+            message_id: "m".to_string(),
+            tool_call_id: "t".to_string(),
+            working_dir: Some(dir.to_path_buf()),
+            stdin_request_tx: None,
+            graceful_shutdown_signal: None,
+            execution_mode: crate::tool::ToolExecutionMode::AgentTurn,
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_edit_leaves_the_write_cas_armed() {
+        use crate::tool::Tool as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "alpha\n").unwrap();
+
+        crate::tool::read::ReadTool::new()
+            .execute(
+                serde_json::json!({"file_path": "f.txt"}),
+                cas_ctx("s-edit-cas", dir.path()),
+            )
+            .await
+            .unwrap();
+
+        // A sibling moves the file, then this session's edit misses its anchor.
+        std::fs::write(&file, "beta\n").unwrap();
+        let edit = EditTool::new()
+            .execute(
+                serde_json::json!({
+                    "file_path": "f.txt",
+                    "old_string": "alpha",
+                    "new_string": "gamma"
+                }),
+                cas_ctx("s-edit-cas", dir.path()),
+            )
+            .await;
+        assert!(edit.is_err(), "edit must fail: the anchor is gone");
+
+        // The failed edit must NOT have refreshed the baseline: a following
+        // write is still a compare-and-swap against the pre-move content, so it
+        // must be refused rather than silently clobbering the sibling's change.
+        let err = crate::tool::write::WriteTool::new()
+            .execute(
+                serde_json::json!({"file_path": "f.txt", "content": "delta\n"}),
+                cas_ctx("s-edit-cas", dir.path()),
+            )
+            .await
+            .expect_err("write after a failed edit on a moved file must be refused");
+        assert!(
+            err.to_string().contains("compare-and-swap"),
+            "refusal must name the CAS: {err}"
+        );
     }
 }

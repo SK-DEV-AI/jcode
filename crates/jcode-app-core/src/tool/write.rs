@@ -76,8 +76,27 @@ impl Tool for WriteTool {
             None
         };
 
+        // Compare-and-swap: if this session previously read the file, the on-disk
+        // content must still match that read. Otherwise refuse instead of
+        // silently overwriting a sibling's change.
+        if existed
+            && let Some(on_disk) = old_content.as_ref()
+        {
+            let on_disk_hash = super::file_tracker::content_hash(on_disk);
+            if let Some(recorded) = super::file_tracker::last_read(&ctx.session_id, &path) {
+                if recorded.hash != on_disk_hash {
+                    let diff = generate_diff_summary(&recorded.content, on_disk);
+                    return Err(anyhow::anyhow!(
+                        "write refused: {} changed since you last read it (compare-and-swap).\n  your read hash: {}\n  on-disk hash:  {}\n  changes since your read:\n{}\nRe-read the file with the read tool, then retry the write.",
+                        params.file_path, recorded.hash, on_disk_hash, diff
+                    ));
+                }
+            }
+        }
+
         // Write the file
         tokio::fs::write(&path, &params.content).await?;
+        super::file_tracker::record_write(&ctx.session_id, path.clone(), &params.content);
         super::edit_stats::record(
             &ctx,
             old_content.as_deref().unwrap_or(""),
@@ -236,6 +255,121 @@ fn build_file_touch_preview(diff: &str) -> Option<String> {
     }
 
     Some(preview)
+}
+
+#[cfg(test)]
+mod cas_tests {
+    use super::*;
+    use crate::tool::{Tool, ToolContext};
+    use serde_json::json;
+    use std::path::PathBuf;
+    use tempfile::tempdir;
+
+    fn ctx(session: &str, dir: &std::path::Path) -> ToolContext {
+        ToolContext {
+            session_id: session.to_string(),
+            message_id: "m".to_string(),
+            tool_call_id: "t".to_string(),
+            working_dir: Some(dir.to_path_buf()),
+            stdin_request_tx: None,
+            graceful_shutdown_signal: None,
+            execution_mode: crate::tool::ToolExecutionMode::AgentTurn,
+        }
+    }
+
+    #[tokio::test]
+    async fn single_writer_zero_friction() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "hello").unwrap();
+
+        // A single session may write without a prior read (new/overwrite) with no refusal.
+        let tool = WriteTool::new();
+        let out = tool
+            .execute(
+                json!({"file_path": "f.txt", "content": "hello world"}),
+                ctx("s1", dir.path()),
+            )
+            .await;
+        assert!(out.is_ok(), "first write must succeed: {:?}", out.err());
+
+        // Read then write again (re-read implicit) must also succeed.
+        let read_tool = crate::tool::read::ReadTool::new();
+        let _ = read_tool
+            .execute(json!({"file_path": "f.txt"}), ctx("s1", dir.path()))
+            .await
+            .unwrap();
+        let out2 = tool
+            .execute(
+                json!({"file_path": "f.txt", "content": "hello again"}),
+                ctx("s1", dir.path()),
+            )
+            .await;
+        assert!(out2.is_ok(), "second write after read must succeed: {:?}", out2.err());
+    }
+
+    #[tokio::test]
+    async fn cas_refuses_stale_write() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "v1").unwrap();
+
+        // Session A reads the file, recording its hash.
+        let read_tool = crate::tool::read::ReadTool::new();
+        read_tool
+            .execute(json!({"file_path": "f.txt"}), ctx("A", dir.path()))
+            .await
+            .unwrap();
+
+        // A sibling changes the file on disk.
+        std::fs::write(&file, "v2 from sibling").unwrap();
+
+        // Session A's write must be refused with a CAS message.
+        let tool = WriteTool::new();
+        let result = tool
+            .execute(
+                json!({"file_path": "f.txt", "content": "A's new content"}),
+                ctx("A", dir.path()),
+            )
+            .await;
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("write refused") && err.contains("compare-and-swap"),
+            "expected CAS refusal, got: {err}"
+        );
+        // File must remain sibling's version.
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "v2 from sibling");
+    }
+
+    #[tokio::test]
+    async fn cas_allows_after_reread() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "v1").unwrap();
+
+        let read_tool = crate::tool::read::ReadTool::new();
+        read_tool
+            .execute(json!({"file_path": "f.txt"}), ctx("A", dir.path()))
+            .await
+            .unwrap();
+        std::fs::write(&file, "v2").unwrap();
+
+        // Re-read picks up the new version.
+        read_tool
+            .execute(json!({"file_path": "f.txt"}), ctx("A", dir.path()))
+            .await
+            .unwrap();
+
+        let tool = WriteTool::new();
+        let result = tool
+            .execute(
+                json!({"file_path": "f.txt", "content": "A's content"}),
+                ctx("A", dir.path()),
+            )
+            .await;
+        assert!(result.is_ok(), "write after re-read must succeed: {:?}", result.err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "A's content");
+    }
 }
 
 #[cfg(test)]

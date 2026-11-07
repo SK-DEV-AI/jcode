@@ -190,6 +190,9 @@ impl Tool for ReadTool {
         // Read file
         let content = tokio::fs::read_to_string(&path).await?;
 
+        // Record the content hash so `write` can compare-and-swap against it.
+        super::file_tracker::record_read(&ctx.session_id, path.clone(), &content);
+
         // Single-pass: count lines while building output
         let mut output = String::with_capacity(range.limit.min(2000) * 80);
         let mut total_lines = 0usize;

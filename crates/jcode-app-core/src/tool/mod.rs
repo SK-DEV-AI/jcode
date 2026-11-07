@@ -26,6 +26,7 @@ mod edit_stats;
 mod feedback;
 mod file_diff;
 pub(crate) mod file_lock;
+pub(crate) mod file_tracker;
 mod gmail;
 // The initiative tool is intentionally unregistered (4928a1c92) but kept for re-enable.
 pub mod applet;
