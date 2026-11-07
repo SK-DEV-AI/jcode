@@ -65,30 +65,18 @@ impl App {
 
     pub(super) fn format_compaction_started_message(trigger: &str) -> String {
         let strategy = Self::format_compaction_strategy_label(trigger);
-        format!("📦 Compacting context ({strategy})")
+        format!("📦 Compacting context ({strategy}) — session continues after")
     }
 
     pub(super) fn format_compaction_progress_notice(elapsed: std::time::Duration) -> String {
-        const BAR_WIDTH: usize = 12;
-        const PULSE_WIDTH: usize = 4;
-        let max_start = BAR_WIDTH.saturating_sub(PULSE_WIDTH);
-        let frame = (elapsed.as_millis() / 180) as usize;
-        let period = (max_start * 2).max(1);
-        let phase = frame % period;
-        let start = if phase <= max_start {
-            phase
-        } else {
-            period - phase
-        };
-        let mut bar = String::with_capacity(BAR_WIDTH);
-        for idx in 0..BAR_WIDTH {
-            if (start..start + PULSE_WIDTH).contains(&idx) {
-                bar.push('█');
-            } else {
-                bar.push('░');
-            }
-        }
-        format!("Compacting context [{}] {:.0}s", bar, elapsed.as_secs_f32())
+        // Honest, non-animated status: no fake progress bar. The bar we used to
+        // render implied progress that did not exist; a long compaction then
+        // looked frozen. State plainly what is happening and that the session
+        // continues afterwards, plus the elapsed time we actually know.
+        format!(
+            "Compacting context — summarizing older messages; session continues after ({:.0}s)",
+            elapsed.as_secs_f32()
+        )
     }
 
     pub(super) fn format_compaction_complete_message(
@@ -284,6 +272,21 @@ impl App {
         Ok(())
     }
 
+    pub fn context_critical_for_compaction(&self) -> bool {
+        if self.is_remote {
+            return false;
+        }
+        if !self.provider.supports_compaction() && self.session.compaction.is_none() {
+            return false;
+        }
+        let base_messages = self.materialized_provider_messages();
+        self.registry
+            .compaction()
+            .try_read()
+            .map(|m| m.context_usage_with(&base_messages) >= crate::compaction::CRITICAL_THRESHOLD)
+            .unwrap_or(false)
+    }
+
     pub(super) fn messages_for_provider(&mut self) -> (Vec<Message>, Option<CompactionEvent>) {
         self.ensure_provider_messages_hydrated();
 
@@ -331,12 +334,33 @@ impl App {
         }
         let provider_messages = self.materialized_provider_messages();
         let compaction = self.registry.compaction();
+        // Remember whether a compaction was in flight before we poll, so a
+        // silent failure (background task errored or its summary was refused)
+        // can be surfaced instead of leaving the user staring at a notice that
+        // simply disappears.
+        let was_compacting = compaction
+            .try_read()
+            .map(|m| m.is_compacting())
+            .unwrap_or(false);
         if let Ok(mut manager) = compaction.try_write()
             && let Some(event) = manager.poll_compaction_event_with(&provider_messages)
         {
             self.sync_session_compaction_state_from_manager(&manager);
             self.handle_compaction_event(event);
             return true;
+        }
+        let still_compacting = compaction
+            .try_read()
+            .map(|m| m.is_compacting())
+            .unwrap_or(false);
+        if was_compacting && !still_compacting {
+            // The background compaction ended without a success event: it either
+            // errored or its summary was refused by the evidence gate. Make that
+            // visible so it cannot be mistaken for a hang.
+            self.push_display_message(DisplayMessage::system(
+                "Compaction failed — context unchanged.".to_string(),
+            ));
+            self.set_status_notice("Compaction failed");
         }
         false
     }

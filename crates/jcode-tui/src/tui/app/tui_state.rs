@@ -1001,6 +1001,10 @@ impl crate::tui::TuiState for App {
         }
     }
 
+    fn context_critical_for_compaction(&self) -> bool {
+        self.context_critical_for_compaction()
+    }
+
     fn connection_phase_elapsed(&self) -> Option<std::time::Duration> {
         // Fall back to the whole-turn elapsed only if we somehow entered a
         // connecting status without recording a phase start.

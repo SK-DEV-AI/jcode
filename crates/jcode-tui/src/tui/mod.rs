@@ -848,6 +848,12 @@ pub trait TuiState {
         self.elapsed()
     }
     fn status(&self) -> ProcessingStatus;
+    /// Whether the upcoming messages_for_provider() call will block on compaction
+    /// (context already past critical threshold). Used to announce "compacting"
+    /// on the last frame painted before the block. Defaults to false.
+    fn context_critical_for_compaction(&self) -> bool {
+        false
+    }
     fn command_suggestions(&self) -> Vec<(String, &'static str)>;
     /// Invalidate any per-frame memo backing [`Self::command_suggestions`].
     ///

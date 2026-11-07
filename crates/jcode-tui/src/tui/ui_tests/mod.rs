@@ -543,3 +543,4 @@ mod swarm_buffer;
 mod tools;
 #[path = "notices.rs"]
 mod notices;
+mod compaction_visibility;

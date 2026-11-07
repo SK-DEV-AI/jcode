@@ -759,12 +759,19 @@ pub(super) fn draw_status(frame: &mut Frame, app: &dyn TuiState, area: Rect, pen
         match app.status() {
             ProcessingStatus::Idle => Line::from(""),
             ProcessingStatus::Sending => {
+                // If context is already past the critical threshold, the upcoming
+                // messages_for_provider() call will block (hard compact or the
+                // in-flight wait). Say so on this frame, which is the last one
+                // painted before the block, so the user sees "working" not "stuck".
+                let compacting = app.context_critical_for_compaction();
+                let label = if compacting {
+                    format!(" compacting context… {}", format_elapsed(elapsed))
+                } else {
+                    format!(" sending… {}", format_elapsed(elapsed))
+                };
                 let mut spans = vec![
                     Span::styled(spinner, Style::default().fg(ai_color())),
-                    Span::styled(
-                        format!(" sending… {}", format_elapsed(elapsed)),
-                        Style::default().fg(dim_color()),
-                    ),
+                    Span::styled(label, Style::default().fg(dim_color())),
                 ];
                 push_queued_suffix(&mut spans, &queued_suffix);
                 Line::from(spans)
@@ -869,6 +876,7 @@ pub(super) fn draw_status(frame: &mut Frame, app: &dyn TuiState, area: Rect, pen
                 let anim_color = ai_color();
                 let batch_prog = app.batch_progress();
                 let is_batch = name == "batch";
+                let is_compacting = name.to_ascii_lowercase().contains("compacting");
                 // For batch: compute initial total from the streaming tool call input
                 let batch_total_initial = if is_batch {
                     app.streaming_tool_calls()
@@ -892,6 +900,12 @@ pub(super) fn draw_status(frame: &mut Frame, app: &dyn TuiState, area: Rect, pen
 
                 let mut spans =
                     running_tool_header_spans(spinner, name, tool_detail.as_deref(), anim_color);
+                if is_compacting {
+                    spans.push(Span::styled(
+                        " — session continues after".to_string(),
+                        Style::default().fg(dim_color()),
+                    ));
+                }
 
                 // For batch tool: show "completed/total · last_tool" progress
                 if is_batch {
@@ -916,18 +930,20 @@ pub(super) fn draw_status(frame: &mut Frame, app: &dyn TuiState, area: Rect, pen
                         Style::default().fg(dim_color()),
                     ));
                 }
-                for label in transport_context_labels(app) {
-                    spans.push(Span::styled(
-                        format!(" · {}", label),
-                        Style::default().fg(dim_color()),
-                    ));
+                if !is_compacting {
+                    for label in transport_context_labels(app) {
+                        spans.push(Span::styled(
+                            format!(" · {}", label),
+                            Style::default().fg(dim_color()),
+                        ));
+                    }
                 }
                 spans.push(Span::styled(
                     format!(" · {}", format_elapsed(elapsed)),
                     Style::default().fg(dim_color()),
                 ));
 
-                if let Some(problem) = kv_cache_problem {
+                if !is_compacting && let Some(problem) = kv_cache_problem {
                     let miss_tokens = problem.affected_tokens.unwrap_or(0);
                     let miss_str = if miss_tokens >= 1000 {
                         format!("{}k", miss_tokens / 1000)
@@ -942,10 +958,12 @@ pub(super) fn draw_status(frame: &mut Frame, app: &dyn TuiState, area: Rect, pen
                     ));
                 }
 
-                spans.push(Span::styled(
-                    format!(" · {} bg", jcode_tui_core::keybind::alt_chord("B")),
-                    Style::default().fg(rgb(100, 100, 100)),
-                ));
+                if !is_compacting {
+                    spans.push(Span::styled(
+                        format!(" · {} bg", jcode_tui_core::keybind::alt_chord("B")),
+                        Style::default().fg(rgb(100, 100, 100)),
+                    ));
+                }
 
                 push_queued_suffix(&mut spans, &queued_suffix);
                 Line::from(spans)

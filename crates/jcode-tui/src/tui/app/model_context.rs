@@ -1539,12 +1539,16 @@ impl App {
         };
 
         if !compact_started {
+            self.push_display_message(DisplayMessage::system(
+                "Compaction failed — context unchanged.".to_string(),
+            ));
+            self.set_status_notice("Compaction failed");
             return false;
         }
 
         // Wait for compaction to finish (up to 60s), reacting to Bus event
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        self.status = ProcessingStatus::RunningTool("compacting context...".to_string());
+        self.status = ProcessingStatus::RunningTool("Compacting context".to_string());
         let mut bus_rx = Bus::global().subscribe();
 
         loop {
