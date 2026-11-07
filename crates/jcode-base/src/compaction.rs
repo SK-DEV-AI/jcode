@@ -3255,6 +3255,17 @@ fn build_empty_summary_fallback(
     parts.join("\n\n")
 }
 
+/// May this process append refusal diagnostics to the on-disk log directory?
+///
+/// A unit test that never chose a home must not write into the developer's real
+/// `~/.jcode/logs`. It did: the compaction gate suite grew
+/// `refused-compaction-summaries.log` by ~2 KB per run, so the file held dozens
+/// of fabricated refusals exactly when someone went looking for a real one.
+/// Tests that verify this file set `JCODE_HOME` to a temp dir and keep working.
+fn refusal_persistence_allowed() -> bool {
+    !(cfg!(test) && std::env::var_os("JCODE_HOME").is_none())
+}
+
 /// Persist a refused compaction summary's full text to a dedicated,
 /// bounded/rotated file so it can be grepped later, without bloating the
 /// ordinary log.
@@ -3272,6 +3283,10 @@ fn persist_refused_compaction_summary(
 ) {
     const MAX_BYTES: u64 = 1_000_000;
     const KEEP_BYTES: u64 = 500_000;
+
+    if !refusal_persistence_allowed() {
+        return;
+    }
 
     let Ok(dir) = crate::storage::logs_dir() else {
         return;

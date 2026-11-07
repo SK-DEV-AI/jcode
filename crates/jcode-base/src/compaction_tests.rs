@@ -2796,3 +2796,36 @@ fn left_impl_empty_summary_stores_fallback_not_refused() {
     );
     assert!(manager.compacted_count > 0, "messages must be compacted");
 }
+
+/// Regression (2026-11-07): a refusal test that never chose a home appended its
+/// fixture body to the developer's real `~/.jcode/logs/refused-compaction-summaries.log`,
+/// so the diagnostic file held dozens of fabricated refusals exactly when a
+/// coordinator went looking for a real one. Persistence must be off in tests
+/// unless `JCODE_HOME` names a (temp) home explicitly.
+#[test]
+fn fixture_refusals_never_reach_the_real_log_dir() {
+    let _lock = crate::storage::lock_test_env();
+    struct Restore(Option<std::ffi::OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => crate::env::set_var("JCODE_HOME", v),
+                None => crate::env::remove_var("JCODE_HOME"),
+            }
+        }
+    }
+    let _restore = Restore(std::env::var_os("JCODE_HOME"));
+
+    crate::env::remove_var("JCODE_HOME");
+    assert!(
+        !super::refusal_persistence_allowed(),
+        "a test with no explicit home must not write refusal fixtures into ~/.jcode/logs"
+    );
+
+    let home = tempfile::tempdir().expect("tempdir");
+    crate::env::set_var("JCODE_HOME", home.path());
+    assert!(
+        super::refusal_persistence_allowed(),
+        "a test that named a temp home may still verify the on-disk file"
+    );
+}
