@@ -73,6 +73,44 @@ impl EditInput {
 struct AppliedEdit {
     occurrences: usize,
     start_line: usize,
+    whitespace_normalized: bool,
+}
+
+/// Find byte ranges in `content` where `old` matches up to trailing whitespace
+/// on each line. Returns (start_byte, end_byte) for each match.
+fn ws_normalized_match_ranges(content: &str, old: &str) -> Vec<(usize, usize)> {
+    let old_lines: Vec<&str> = old.split('\n').collect();
+    let content_lines: Vec<&str> = content.split('\n').collect();
+    if old_lines.is_empty() || old_lines.len() > content_lines.len() {
+        return Vec::new();
+    }
+    // Byte offset of the start of each content line.
+    let mut line_starts: Vec<usize> = Vec::with_capacity(content_lines.len() + 1);
+    let mut pos = 0usize;
+    for line in &content_lines {
+        line_starts.push(pos);
+        pos += line.len() + 1; // +1 for the '\n'
+    }
+    let mut ranges = Vec::new();
+    for i in 0..=content_lines.len().saturating_sub(old_lines.len()) {
+        let mut ok = true;
+        for (k, ol) in old_lines.iter().enumerate() {
+            if content_lines[i + k].trim_end() != ol.trim_end() {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let start = line_starts[i];
+            // End at the end of the last matched line, NOT at the start of the
+            // following line: the range must not swallow the newline that
+            // separates the match from the next line.
+            let last_line = i + old_lines.len() - 1;
+            let end = line_starts[last_line] + content_lines[last_line].trim_end().len();
+            ranges.push((start, end));
+        }
+    }
+    ranges
 }
 
 /// Apply every edit in order to an in-memory copy. Any failure aborts the whole
@@ -105,18 +143,77 @@ fn apply_edits(
             failures.push(format!("{}old_string must not be empty", label(index)));
             continue;
         }
-        let occurrences = content.matches(&edit.old_string).count();
-        if occurrences == 0 {
-            let hint = flexible_match_hint(&content, &edit.old_string, file_path);
-            failures.push(format!("{}{hint}", label(index)));
+        let exact_occurrences = content.matches(&edit.old_string).count();
+        if exact_occurrences == 0 {
+            // Trailing-whitespace-insensitive fallback: only apply when it yields
+            // exactly one match, preserving the ambiguity refusal invariant.
+            let ranges = ws_normalized_match_ranges(&content, &edit.old_string);
+            if ranges.is_empty() {
+                let hint = flexible_match_hint(&content, &edit.old_string, file_path);
+                failures.push(format!("{}{hint}", label(index)));
+                continue;
+            }
+            if ranges.len() > 1 && !edit.replace_all {
+                let lines: Vec<String> = ranges
+                    .iter()
+                    .map(|(start, _)| {
+                        (content[..*start].bytes().filter(|&b| b == b'\n').count() + 1)
+                            .to_string()
+                    })
+                    .collect();
+                failures.push(format!(
+                    "{}old_string found {} times (whitespace-normalized) at lines {}. Either:\n\
+                     1. Provide more context to make it unique, or\n\
+                     2. Set replace_all: true to replace all occurrences",
+                    label(index),
+                    ranges.len(),
+                    lines.join(", ")
+                ));
+                continue;
+            }
+            if ranges.len() > 1 {
+                // replace_all with normalization not supported; fall through to
+                // exact path which already failed, so refuse.
+                let lines: Vec<String> = ranges
+                    .iter()
+                    .map(|(start, _)| {
+                        (content[..*start].bytes().filter(|&b| b == b'\n').count() + 1)
+                            .to_string()
+                    })
+                    .collect();
+                failures.push(format!(
+                    "{}old_string found {} times (whitespace-normalized) at lines {}. Normalized replacement only applies to a single match.",
+                    label(index),
+                    ranges.len(),
+                    lines.join(", ")
+                ));
+                continue;
+            }
+            // Single normalized match: apply it.
+            let (start, end) = ranges[0];
+            let start_line = content[..start].bytes().filter(|&b| b == b'\n').count() + 1;
+            content.replace_range(start..end, &edit.new_string);
+            applied.push(AppliedEdit {
+                occurrences: 1,
+                start_line,
+                whitespace_normalized: true,
+            });
             continue;
         }
+        let occurrences = exact_occurrences;
         if occurrences > 1 && !edit.replace_all {
+            // Include candidate line numbers.
+            let positions: Vec<usize> = content.match_indices(&edit.old_string).map(|(i, _)| i).collect();
+            let lines: Vec<String> = positions
+                .iter()
+                .map(|pos| (content[..*pos].bytes().filter(|&b| b == b'\n').count() + 1).to_string())
+                .collect();
             failures.push(format!(
-                "{}old_string found {occurrences} times. Either:\n\
+                "{}old_string found {occurrences} times at lines {}. Either:\n\
                  1. Provide more context to make it unique, or\n\
                  2. Set replace_all: true to replace all occurrences",
-                label(index)
+                label(index),
+                lines.join(", ")
             ));
             continue;
         }
@@ -129,6 +226,7 @@ fn apply_edits(
         applied.push(AppliedEdit {
             occurrences,
             start_line,
+            whitespace_normalized: false,
         });
     }
 
@@ -266,8 +364,18 @@ impl Tool for EditTool {
             }));
             let context = extract_context(&new_content, applied.start_line, end_line, 3);
             format!(
-                "Edited {}: replaced {} occurrence(s)\n{}\n\nContext after edit (lines {}-{}):\n{}",
-                params.file_path, applied.occurrences, diff, context.0, context.1, context.2
+                "Edited {}: replaced {} occurrence(s){}\n{}\n\nContext after edit (lines {}-{}):\n{}",
+                params.file_path,
+                applied.occurrences,
+                if applied.whitespace_normalized {
+                    " (applied with whitespace normalization)"
+                } else {
+                    ""
+                },
+                diff,
+                context.0,
+                context.1,
+                context.2
             )
         } else {
             let diff = generate_diff_summary(&content, &new_content);
