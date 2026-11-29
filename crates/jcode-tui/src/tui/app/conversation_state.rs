@@ -377,12 +377,35 @@ impl App {
         }
         let message = if event.messages_dropped.is_some() {
             self.set_status_notice("Emergency compaction");
-            Self::format_emergency_compaction_message(&event, self.context_limit)
+            Self::format_emergency_compaction_message(&event, self.compaction_usage_denominator())
         } else {
             self.set_status_notice("Context compacted");
-            Self::format_compaction_complete_message(&event, self.context_limit)
+            Self::format_compaction_complete_message(&event, self.compaction_usage_denominator())
         };
         self.push_display_message(DisplayMessage::system(message));
+    }
+
+    /// Denominator for the compaction notice's percentage.
+    ///
+    /// `context_limit` is the model window, which can be far larger than the
+    /// budget compaction actually fires at (`[compaction] max_context_tokens`,
+    /// itself capped by the window). Dividing by the window made a 400k-capped
+    /// session that folded at ~265k read as "26.5%", i.e. indistinguishable
+    /// from a session with no ceiling at all. Report the share of the budget
+    /// that governs the trigger instead, and fall back to the window only when
+    /// no manager budget is available (remote sessions).
+    pub(super) fn compaction_usage_denominator(&self) -> u64 {
+        let budget = self
+            .registry
+            .compaction()
+            .try_read()
+            .map(|manager| manager.token_budget() as u64)
+            .unwrap_or(0);
+        if budget > 0 {
+            budget
+        } else {
+            self.context_limit
+        }
     }
 
     fn invalidate_kv_cache_after_compaction(&mut self) {

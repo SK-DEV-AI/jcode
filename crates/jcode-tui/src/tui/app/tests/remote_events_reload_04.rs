@@ -2674,3 +2674,62 @@ fn test_remote_model_changed_updates_reasoning_effort() {
         "a failed switch keeps the running model's effort"
     );
 }
+
+/// The compaction notice must report the share of the compaction BUDGET, not of
+/// the model window. A 400k-capped session that folded at ~265k used to read as
+/// "26.5%" of a 1M window, which is indistinguishable from a session with no
+/// ceiling at all — the reason a real provider-side compaction looked like a
+/// missing 400k cap.
+#[test]
+fn compaction_notice_reports_budget_share_not_window_share() {
+    let mut app = create_test_app();
+    app.set_context_limit_and_sync_budget(1_000_000);
+    app.registry
+        .compaction()
+        .try_write()
+        .expect("compaction lock")
+        .set_budget(400_000);
+
+    assert_eq!(
+        app.compaction_usage_denominator(),
+        400_000,
+        "denominator must be the budget that governs the trigger, not the window"
+    );
+
+    let event = crate::compaction::CompactionEvent {
+        trigger: "automatic".to_string(),
+        pre_tokens: Some(265_128),
+        post_tokens: Some(26_117),
+        tokens_saved: None,
+        duration_ms: None,
+        messages_dropped: None,
+        messages_compacted: Some(120),
+        summary_chars: None,
+        active_messages: None,
+    };
+    let message = App::format_compaction_complete_message(
+        &event,
+        app.compaction_usage_denominator(),
+    );
+    assert!(
+        message.contains("66.3%"),
+        "265,128 of a 400k budget is 66.3%, got: {message}"
+    );
+
+    // The wiring matters as much as the helper: the handler used to pass the
+    // model window (`context_limit`), so assert the emitted notice itself.
+    app.handle_compaction_event(event);
+    let notice = &app
+        .display_messages()
+        .last()
+        .expect("compaction notice")
+        .content;
+    assert!(
+        notice.contains("66.3%"),
+        "notice must report budget share; got: {notice}"
+    );
+    assert!(
+        !notice.contains("26.5%"),
+        "notice must not report the 1M window share; got: {notice}"
+    );
+}
