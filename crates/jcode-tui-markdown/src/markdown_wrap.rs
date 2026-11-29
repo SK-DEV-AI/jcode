@@ -323,13 +323,29 @@ fn append_token_spaces(
     if token.spaces.is_empty() {
         return;
     }
-    // Clamp the run to the width still available on this line. Tokenization keeps
-    // a word's whole trailing whitespace run together, so a space-padded table
-    // cell used to emit a line far wider than the `width` this wrapper was given:
-    // `/auth`'s `Health  <175 spaces> Validation` measured widest_painted=181 at
-    // draw_width=113. The render-core wrapper drops whitespace at a wrap boundary
-    // (`jcode-render-core/src/wrap.rs`); do the same here instead of widening the
-    // line past the caller's budget.
+    // Clamp a padding run to the width still available on this line. Tokenization
+    // keeps a word's whole trailing whitespace run together, so a space-padded
+    // table cell used to emit a line far wider than the `width` this wrapper was
+    // given: `/auth`'s `Health  <175 spaces> Validation` measured
+    // widest_painted=181 at draw_width=113. The render-core wrapper drops
+    // whitespace at a wrap boundary (`jcode-render-core/src/wrap.rs`); do the same
+    // here instead of widening the line past the caller's budget.
+    //
+    // Single-space runs are left untouched: they are inter-word separators, and
+    // dropping one at the boundary silently glues two words together when a
+    // wrapped code block is copied or re-joined (`wrapped code body should preserve
+    // code text order`). Only padding runs (len > 1) can overflow by a table width.
+    if token.space_width <= 1 {
+        for piece in &token.spaces {
+            current_spans.push(Span::styled(piece.text.clone(), piece.style));
+        }
+        let width_before = *current_width;
+        *current_width += token.space_width;
+        if *current_has_content && width_before + token.space_width > initial_prefix_width {
+            *current_has_content = true;
+        }
+        return;
+    }
     let budget = width.saturating_sub(*current_width);
     let mut appended = 0usize;
     for piece in &token.spaces {
