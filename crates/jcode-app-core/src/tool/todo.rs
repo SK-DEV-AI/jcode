@@ -1128,7 +1128,7 @@ impl Tool for TodoTool {
                 "intent": super::intent_schema_property(),
                 "update": {
                     "type": "array",
-                    "description": "Edit existing todos by id: each entry is {id, ...fields to change}; other fields and todos are untouched. Prefer this for status changes instead of resending the list.",
+                    "description": "Patch existing todos by id. Omitted fields stay unchanged. Prefer for status changes.",
                     "items": {
                         "type": "object",
                         "required": ["id"],
@@ -1163,12 +1163,12 @@ impl Tool for TodoTool {
                             },
                             "details": {
                                 "type": "string",
-                                "description": "Optional longer brief: files, acceptance criteria, context. Not shown on the card; given to a swarm worker that takes this todo."
+                                "description": "Optional worker brief: files, acceptance criteria, and context. Hidden on cards."
                             },
                             "waiting_on": {
                                 "type": ["array", "null"],
                                 "items": {"type": "string"},
-                                "description": "Existing background task IDs in this session. Block only while running, never after completion. Enables completion notify/wake. [] or null clears."
+                                "description": "Block on running background task IDs from this session. Empty or null clears."
                             },
                             "status": {
                                 "type": "string",
@@ -1185,12 +1185,12 @@ impl Tool for TodoTool {
                             },
                             "lane": {
                                 "type": "string",
-                                "description": "Optional lane name: one lane per coherent goal; todos in a lane run in order and one swarm agent owns a lane. Omit for flat list."
+                                "description": "Optional lane name. One worker owns each lane and runs its todos in order."
                             },
                             "phase": {
                                 "type": "integer",
                                 "minimum": 1,
-                                "description": "Optional phase (1, 2, 3...). Phase 2 starts after phase 1 is done. Inside a phase, lanes (todos sharing a lane) run in parallel. Omit when steps must happen in list order."
+                                "description": "Optional phase number starting at 1. Phases are sequential, lanes within a phase run in parallel."
                             },
                             "confidence": {
                                 "type": "string",
@@ -1307,7 +1307,7 @@ impl Tool for TodoTool {
         item["additionalProperties"] = json!(false);
         schema["properties"]["phases"] = json!({
             "type": "array",
-            "description": "Full replacement: sequential phases, parallel lanes within each phase, ordered items within each lane. Empty array clears the plan.",
+            "description": "Replace plan: sequential phases, parallel lanes, ordered lane items. Empty array clears.",
             "items": {"type": "object", "required": ["phase", "lanes"], "additionalProperties": false,
                 "properties": {"phase": {"type": "integer", "minimum": 1}, "lanes": {
                     "type": "array", "minItems": 1, "items": {"type": "object", "required": ["lane", "items"], "additionalProperties": false,
