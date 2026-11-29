@@ -21,10 +21,10 @@
 #      version only scanned the first N lines of a hardcoded list of files.
 #   5. The docs directory is resolved RELATIVE TO THE REPO, not via $HOME (the
 #      old version hardcoded one user's home layout while living in the repo).
-#   7. The RE-ENTRY BUDGET is measured (chars/4 over ORIENT + STATE + COMPACT +
-#      POSITION + INDEX + REMAINING §0b) and must stay under 8,000 tokens, with
-#      no single file over 5,000. Measured, not estimated — a budget nobody
-#      measures decays back to the 32k re-entry in a month.
+#   7. The RE-ENTRY COST is measured (chars/4 over ORIENT + STATE + COMPACT +
+#      POSITION + INDEX + REMAINING §0b) and compared against a ceiling DERIVED
+#      from the live compaction cap (4%, clamped 12k-40k). Reported as a NOTE,
+#      never a failure: staleness fails, length does not (policy 2026-11-29).
 #   8. docs/ORIENT.md is CURRENT — it is generated, so a hand-edit or a moved
 #      tip makes it a lie. `scripts/gen_orient.sh --check` decides. This script
 #      never regenerates it.
@@ -230,34 +230,69 @@ else
     echo "NOTE: pointer verifier not found at $POINTER_CHECK — skipped."
 fi
 
-# --- 7. the re-entry budget -------------------------------------------------
+# --- 7. the re-entry cost (measured; ADVISORY since 2026-11-29) -------------
 # The re-entry is the set of files a cold agent must read before it can act.
 # It is MEASURED here, never estimated: tokens = chars/4 from `wc -c`, the
 # convention BUDGET.md used, so the numbers stay comparable across the redesign.
-# Without this gate the set decays back to the 32k re-entry within a month, and
-# it decays silently (nothing in the tree gets "wrong", it just gets expensive).
+# Without a measurement the set decays back to the 32k re-entry within a month,
+# and it decays silently (nothing in the tree gets "wrong", it just gets expensive).
 #
 # The set: ORIENT.md + STATE.md + COMPACT.md + POSITION.md + INDEX.md whole,
-# plus ONLY §0b of REMAINING.md (the live backlog; §0c and the done tables are
-# history and belong in docs/history/). Per-file caps exist because one fat
-# file is the usual failure shape: POSITION.md carried 10,257 tokens of
-# completed-work ledger before this gate existed.
-# Raised 8000 -> 10000 on 2026-10-24, deliberately and once. The measured value
-# had reached 7895 of 8000: a ceiling you hover at is not a signal, it just makes
-# every doc edit fail the gate. 8000 was chosen for a 200k window; the session now
-# runs a 1M route, where 10000 is still under 1% of context.
+# plus ONLY §0b of REMAINING.md (the live backlog; the done tables are history
+# and belong in docs/history/).
 #
-# 2026-10-26, user order: "why make a budget for handoffs? every handoff is not
-# the same." Correct — the size of a handoff is a property of how much actually
-# changed, so 10000 is a TARGET (NOTE when exceeded) and 15000 is the CEILING
-# (FAIL), i.e. 7.5% of a 200k window. Trimming good handoff content to shave 16
-# tokens is the over-engineering this change removes; letting the set drift back
-# to 32k is what the FAIL still prevents. Same for the per-file caps: 5000 warns,
-# 8000 fails.
-BUDGET_MAX=10000
-BUDGET_CEILING=15000
-SINGLE_MAX=5000
-SINGLE_CEILING=8000
+# POLICY CHANGE 2026-11-29 (user order: "why are you trying to keep it under a
+# hardcoded value of 15000? looks like a flawed system"). Two things were wrong:
+#   - the ceiling was a literal sized for a 200k window, and the live cap moved
+#     to 400k without anyone re-deriving it, so it encoded a ratio nobody chose;
+#   - a size overrun failed the SAME exit code as a false claim, so "the docs are
+#     long" read as "the docs are wrong", and the cheapest way to clear it was to
+#     delete true content (measured: 169 tokens shaved off STATE.md in one sitting
+#     to get 15,167 -> 14,998).
+# So: the ceiling is DERIVED (4% of the configured compaction cap, clamped
+# 12k-40k) and printed with its derivation, and size is a NOTE, never a failure.
+# Staleness is what fails this gate. Per-file caps stay as notes for the same
+# reason: one fat file is the usual failure shape (POSITION.md carried 10,257
+# tokens of ledger), but a fat file is a maintenance smell, not a lie.
+#
+# JCODE_REENTRY_CONTEXT_TOKENS overrides the cap for tests and for a config that
+# does not live at ~/.jcode/config.toml.
+DEFAULT_CONTEXT_TOKENS=400000
+reentry_context_tokens() {
+    if [ -n "${JCODE_REENTRY_CONTEXT_TOKENS:-}" ]; then
+        printf '%s\n' "$JCODE_REENTRY_CONTEXT_TOKENS"
+        return 0
+    fi
+    local cfg="${JCODE_CONFIG:-$HOME/.jcode/config.toml}"
+    [ -f "$cfg" ] || return 0
+    # Indentation- and spacing-tolerant: the live config writes its keys as
+    # "  max_context_tokens = 400000", so split on the '=' rather than on awk
+    # fields ($2 would be '=' and the number would read as empty).
+    awk '
+        /^[[:space:]]*\[/ { insec = ($0 ~ /^[[:space:]]*\[compaction\][[:space:]]*$/); next }
+        insec && /^[[:space:]]*max_context_tokens[[:space:]]*=/ {
+            line = $0
+            sub(/^[^=]*=[[:space:]]*/, "", line)
+            gsub(/[^0-9].*$/, "", line)
+            if (line != "") { print line; exit }
+        }' "$cfg"
+}
+REENTRY_CTX="$(reentry_context_tokens)"
+REENTRY_CTX_SOURCE="config.toml [compaction] max_context_tokens"
+if [ -n "${JCODE_REENTRY_CONTEXT_TOKENS:-}" ]; then
+    REENTRY_CTX_SOURCE="JCODE_REENTRY_CONTEXT_TOKENS"
+elif [ -z "$REENTRY_CTX" ]; then
+    REENTRY_CTX="$DEFAULT_CONTEXT_TOKENS"
+    REENTRY_CTX_SOURCE="default (no [compaction] max_context_tokens found)"
+fi
+case "$REENTRY_CTX" in ''|*[!0-9]*) REENTRY_CTX="$DEFAULT_CONTEXT_TOKENS"
+    REENTRY_CTX_SOURCE="default (unparseable cap)" ;; esac
+BUDGET_CEILING=$(( REENTRY_CTX * 4 / 100 ))
+[ "$BUDGET_CEILING" -lt 12000 ] && BUDGET_CEILING=12000
+[ "$BUDGET_CEILING" -gt 40000 ] && BUDGET_CEILING=40000
+BUDGET_MAX=$(( BUDGET_CEILING * 2 / 3 ))
+SINGLE_MAX=$(( BUDGET_CEILING / 3 ))
+SINGLE_CEILING=$(( SINGLE_MAX * 8 / 5 ))
 RE_ORIENT="$DOCS/ORIENT.md"
 RE_STATE="$DOCS/STATE.md"
 RE_COMPACT="$DOCS/COMPACT.md"
@@ -303,16 +338,21 @@ fi
 
 TOTAL=$(( T_ORIENT + T_STATE + T_COMPACT + T_POSITION + T_INDEX + T_REMAINING ))
 BREAKDOWN="ORIENT $T_ORIENT + STATE $T_STATE + COMPACT $T_COMPACT + POSITION $T_POSITION + INDEX $T_INDEX + REMAINING-0b $T_REMAINING"
-RE_FAIL=0
+ALWAYS_ON=$(( T_ORIENT + T_STATE ))
+ON_TRIGGER=$(( T_COMPACT + T_POSITION + T_INDEX + T_REMAINING ))
+GROUPS="always-read ORIENT+STATE $ALWAYS_ON, on-trigger COMPACT+POSITION+INDEX+REMAINING-0b $ON_TRIGGER"
+DERIVATION="ceiling $BUDGET_CEILING = 4% of the $REENTRY_CTX-token compaction cap ($REENTRY_CTX_SOURCE), clamped 12000-40000; target $BUDGET_MAX"
 
 if [ "$TOTAL" -gt "$BUDGET_CEILING" ]; then
-    echo "FAIL: re-entry cost $TOTAL tokens exceeds the $BUDGET_CEILING ceiling by $((TOTAL - BUDGET_CEILING)):"
+    echo "NOTE: re-entry cost $TOTAL tokens is $((TOTAL - BUDGET_CEILING)) over the $BUDGET_CEILING ceiling:"
     echo "      $BREAKDOWN"
-    echo "      -> move history out of the live section (docs/history/), do not delete it."
-    RE_FAIL=1
+    echo "      $GROUPS"
+    echo "      $DERIVATION"
+    echo "      Advisory, never a failure: trim HISTORY (move it to docs/history/), never a live fact."
 elif [ "$TOTAL" -gt "$BUDGET_MAX" ]; then
     echo "NOTE: re-entry cost $TOTAL tokens is $((TOTAL - BUDGET_MAX)) over the $BUDGET_MAX target (ceiling $BUDGET_CEILING)."
     echo "      $BREAKDOWN"
+    echo "      $GROUPS"
     echo "      Not a failure: a big handoff is a big day. Trim only if the extra text is HISTORY."
 fi
 
@@ -321,22 +361,17 @@ for pair in "ORIENT.md:$T_ORIENT" "STATE.md:$T_STATE" "COMPACT.md:$T_COMPACT" \
     name="${pair%%:*}"
     cost="${pair##*:}"
     if [ "$cost" -gt "$SINGLE_CEILING" ]; then
-        echo "FAIL: $name alone is $cost tokens, over the $SINGLE_CEILING single-file ceiling by $((cost - SINGLE_CEILING))."
-        echo "      -> split the live head (kept) from the ledger (moved to docs/history/)."
-        RE_FAIL=1
+        echo "NOTE: $name alone is $cost tokens, over the $SINGLE_CEILING single-file ceiling by $((cost - SINGLE_CEILING))."
+        echo "      Advisory: split the live head (kept) from the ledger (moved to docs/history/). A fat file is a smell, not a lie."
     elif [ "$cost" -gt "$SINGLE_MAX" ]; then
-        echo "NOTE: $name alone is $cost tokens, over the $SINGLE_MAX single-file target (ceiling $SINGLE_CEILING)."
+        echo "NOTE: $name alone is $cost tokens, over the $SINGLE_MAX single-file target (advisory ceiling $SINGLE_CEILING)."
     fi
 done
 
-if [ "$RE_FAIL" = "0" ]; then
-    if [ "$TOTAL" -gt "$BUDGET_MAX" ]; then
-        echo "OK: re-entry cost $TOTAL tokens, under the $BUDGET_CEILING ceiling (target $BUDGET_MAX exceeded, advisory): $BREAKDOWN"
-    else
-        echo "OK: re-entry cost $TOTAL tokens of $BUDGET_MAX ($BREAKDOWN)"
-    fi
+if [ "$TOTAL" -le "$BUDGET_MAX" ]; then
+    echo "OK: re-entry cost $TOTAL tokens of $BUDGET_MAX ($BREAKDOWN)"
 else
-    FAIL=1
+    echo "OK (size is advisory): re-entry cost $TOTAL tokens, $BREAKDOWN; $DERIVATION"
 fi
 
 # --- 8. ORIENT is current ---------------------------------------------------
