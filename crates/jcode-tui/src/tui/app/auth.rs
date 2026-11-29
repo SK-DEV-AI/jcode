@@ -3601,6 +3601,14 @@ fn layout_auth_table(rows: &[[String; 5]], available: usize) -> String {
             })
             .collect::<Vec<_>>()
             .join("  ");
+        // A very narrow pane can leave the natural total wider than `available` even
+        // after the shrink loop, because columns stop at MIN_COLUMN. Clip the row as
+        // the last resort: a cramped `/auth` must still fit the pane it is drawn in.
+        let line = if available > 0 {
+            truncate_cell(&line, available)
+        } else {
+            line
+        };
         out.push_str(line.trim_end());
         out.push('\n');
     }
@@ -3651,6 +3659,30 @@ mod auth_table_layout_tests {
         let cut = truncate_cell("abcdefghij", 6);
         assert!(cut.ends_with('…'), "truncation must be visible: {cut:?}");
         assert!(unicode_width::UnicodeWidthStr::width(cut.as_str()) <= 6);
+    }
+
+    /// A cramped pane must not paint past the draw width either. Columns can only
+    /// shrink to MIN_COLUMN, so a very narrow `available` leaves the natural total
+    /// wider than the pane; the row still has to fit. Wide glyphs are included
+    /// because a cell's width is display cells, not chars.
+    #[test]
+    fn narrow_pane_with_wide_glyphs_never_overflows() {
+        let rows = vec![
+            row("Method", "Health"),
+            row("JWT 认证 (中文)", "状态 良好 · 配额 84% · 🧠"),
+            row("API key (`OPENAI_API_KEY`)", "eval latency 12ms · quota 84%"),
+        ];
+        for available in [12usize, 20, 30, 41] {
+            let table = layout_auth_table(&rows, available);
+            for line in table.lines() {
+                let width = unicode_width::UnicodeWidthStr::width(line);
+                assert!(
+                    width <= available,
+                    "row {line:?} is {width} cells wide, cannot exceed {available}"
+                );
+            }
+            assert_eq!(table.lines().count(), rows.len(), "one line per row");
+        }
     }
 
     #[test]
