@@ -142,6 +142,21 @@ pub fn compaction_summary_ceiling_with(max_chars: usize) -> usize {
     }
 }
 
+/// Character ceiling for the WHOLE stored payload: the model-written summary plus
+/// the harness-appended sections (constraints, verbatim excerpts, re-entry index,
+/// handoff).
+///
+/// `compaction_summary_ceiling_with` governs model text only; the append budget is
+/// spent on top of it. Comparing a payload against the model ceiling therefore
+/// flags a healthy summary as over the line (the 2026-11-29 log shows
+/// `payload_chars=26422, ceiling=24000` for summaries whose model text was 16.7k
+/// and 21.1k, both inside the model gate). This is the ceiling the stored-payload
+/// telemetry must use.
+pub fn stored_payload_ceiling_with(max_chars: usize) -> usize {
+    compaction_summary_ceiling_with(max_chars)
+        + jcode_compaction_core::APPENDED_SECTIONS_BUDGET_CHARS
+}
+
 /// The span must be at least this many times larger than the summary floor.
 ///
 /// Calibrated against the eight real summaries in `~/.jcode/sessions`: against

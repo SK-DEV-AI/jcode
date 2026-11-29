@@ -1262,6 +1262,63 @@ mod tests {
             + 1;
         assert_eq!(estimate_constraints_chars(bold), bold_expected);
     }
+
+    /// The stored-payload telemetry used to compare the whole payload against the
+    /// model-only ceiling, so a healthy 26k payload (16.7k model + 9.7k appended)
+    /// logged "over ceiling" while the model gate was happy. The payload ceiling is
+    /// the model ceiling plus the harness append budget.
+    #[test]
+    fn stored_payload_ceiling_includes_the_append_budget() {
+        let model = crate::evidence_fluent::compaction_summary_ceiling_with(0);
+        let payload = crate::evidence_fluent::stored_payload_ceiling_with(0);
+        assert_eq!(
+            payload,
+            model + jcode_compaction_core::APPENDED_SECTIONS_BUDGET_CHARS,
+            "payload ceiling must be model text plus the harness append budget"
+        );
+        assert_eq!(payload, 40_000, "24k model + 16k append");
+        // Both payloads in jcode-2026-11-29.log (16424 and 21666) are over the
+        // MODEL ceiling and under the PAYLOAD ceiling: the old line compared the
+        // payload against the model ceiling and fired on both.
+        for observed in [26_422usize, 29_214] {
+            assert!(observed > model, "this is why the old line fired: {observed}");
+            assert!(
+                observed < payload,
+                "a payload inside model+append must not be counted as over: {observed}"
+            );
+        }
+    }
+
+    /// The final size is what the resuming model re-reads, so the handoff that
+    /// app-core appends last must be measured, not silently omitted.
+    #[test]
+    fn final_chars_counts_the_reserved_handoff() {
+        let span = vec![
+            tool_use("toolu_final", "Read"),
+            Message::tool_result("toolu_final", &cited_payload("H", "T"), false),
+        ];
+        let bounded = attach_bounded_sections("## Summary\n- **Task:** t\n".to_string(), &span, None);
+        assert_eq!(
+            bounded.final_chars(),
+            bounded.text.chars().count() + bounded.handoff_chars,
+            "final_chars must add the handoff reservation to the appended text"
+        );
+        assert!(
+            bounded.final_chars() > bounded.text.chars().count(),
+            "the handoff is real stored text, not a rounding artifact"
+        );
+    }
+}
+
+impl BoundedSections {
+    /// Characters the resuming model actually re-reads, including the handoff that
+    /// app-core appends AFTER this struct is built. `handoff_chars` is a
+    /// reservation at this point, so counting it is the only way the final stored
+    /// size is visible from here at all; the stored-payload telemetry used to skip
+    /// it and under-report by up to the handoff cap.
+    pub fn final_chars(&self) -> usize {
+        self.text.chars().count() + self.handoff_chars
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

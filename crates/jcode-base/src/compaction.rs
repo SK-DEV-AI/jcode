@@ -2045,12 +2045,21 @@ impl CompactionManager {
                 let ceiling = crate::evidence_fluent::compaction_summary_ceiling_with(
                     crate::config::config().compaction.summary_max_chars,
                 );
-                let payload_chars = stored.text.chars().count();
-                if payload_chars > ceiling {
+                // The stored payload is model text PLUS the appended sections, so the
+                // model ceiling is the wrong yardstick for it: comparing a healthy
+                // 26k payload against 24k fired on every long summary. Measure the
+                // final size (handoff included) against model + append budget, and
+                // keep the model ceiling in the line for continuity.
+                let payload_ceiling = crate::evidence_fluent::stored_payload_ceiling_with(
+                    crate::config::config().compaction.summary_max_chars,
+                );
+                let payload_chars = stored.final_chars();
+                if payload_chars > payload_ceiling {
                     self.summary_over_ceiling = self.summary_over_ceiling.saturating_add(1);
                     crate::logging::warn(&format!(
-                        "[compaction] stored payload over ceiling (target, stored anyway): payload_chars={}, ceiling={}, over_by={}, model_chars={}, constraints_chars={}, excerpts_chars={}, reentry_chars={}, handoff_chars={}",
-                        payload_chars, ceiling, payload_chars.saturating_sub(ceiling),
+                        "[compaction] final stored payload over ceiling (stored anyway): payload_chars={}, ceiling={}, over_by={}, model_ceiling={}, model_chars={}, constraints_chars={}, excerpts_chars={}, reentry_chars={}, handoff_chars={}",
+                        payload_chars, payload_ceiling, payload_chars.saturating_sub(payload_ceiling),
+                        ceiling,
                         stored.model_chars, stored.constraints_chars, stored.excerpts_chars,
                         stored.reentry_chars, stored.handoff_chars,
                     ));
