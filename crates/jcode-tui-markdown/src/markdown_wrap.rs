@@ -183,6 +183,7 @@ pub fn wrap_line(
                 &mut current_width,
                 &mut current_has_content,
                 initial_prefix_width,
+                width,
             );
         } else {
             seed_repeated_prefix(
@@ -204,6 +205,7 @@ pub fn wrap_line(
                 &mut current_width,
                 &mut current_has_content,
                 initial_prefix_width,
+                width,
             );
         }
     }
@@ -316,18 +318,42 @@ fn append_token_spaces(
     current_width: &mut usize,
     current_has_content: &mut bool,
     initial_prefix_width: usize,
+    width: usize,
 ) {
     if token.spaces.is_empty() {
         return;
     }
+    // Clamp the run to the width still available on this line. Tokenization keeps
+    // a word's whole trailing whitespace run together, so a space-padded table
+    // cell used to emit a line far wider than the `width` this wrapper was given:
+    // `/auth`'s `Health  <175 spaces> Validation` measured widest_painted=181 at
+    // draw_width=113. The render-core wrapper drops whitespace at a wrap boundary
+    // (`jcode-render-core/src/wrap.rs`); do the same here instead of widening the
+    // line past the caller's budget.
+    let budget = width.saturating_sub(*current_width);
+    let mut appended = 0usize;
     for piece in &token.spaces {
-        current_spans.push(Span::styled(piece.text.clone(), piece.style));
+        if appended >= budget {
+            break;
+        }
+        let remaining = budget - appended;
+        let mut text = String::new();
+        for ch in piece.text.chars() {
+            if text.chars().count() >= remaining {
+                break;
+            }
+            text.push(ch);
+        }
+        appended += text.chars().count();
+        if !text.is_empty() {
+            current_spans.push(Span::styled(text, piece.style));
+        }
     }
     let width_before = *current_width;
-    *current_width += token.space_width;
+    *current_width += appended;
     // Spaces only mark content when they extend a line that already had a word
     // beyond the prefix (mirrors the previous chunk-based behaviour).
-    if *current_has_content && width_before + token.space_width > initial_prefix_width {
+    if *current_has_content && width_before + appended > initial_prefix_width {
         *current_has_content = true;
     }
 }
@@ -554,4 +580,50 @@ pub fn progress_line(label: &str, progress: f32, width: usize) -> Line<'static> 
         Span::styled(bar, Style::default().fg(rgb(129, 199, 132))),
         Span::styled(format!(" {}%", pct), Style::default().dim()),
     ])
+}
+
+#[cfg(test)]
+mod space_clamp_tests {
+    use super::*;
+
+    /// The `/auth` table pads cells with runs of spaces and its `Method` column
+    /// contains a backtick, which routes the whole message through the markdown
+    /// wrapper. Tokenization keeps a word's trailing whitespace run intact, so an
+    /// unclamped append emitted a 181-cell line (`widest_painted=181`) while the
+    /// wrapper was given 113. Dropping the overflow matches the render-core
+    /// wrapper and keeps every emitted line inside the caller's width.
+    #[test]
+    fn trailing_space_runs_never_widen_a_line_past_the_wrap_width() {
+        let content = format!("Health{}{}", " ".repeat(175), "Validation");
+        for width in [40usize, 82, 112, 113, 120] {
+            let line = Line::from(content.clone());
+            let wrapped = crate::wrap_line(line, width);
+            assert!(!wrapped.is_empty(), "width {width} produced no lines");
+            for row in wrapped {
+                assert!(
+                    row.width() <= width,
+                    "painted width {} exceeds {width}: {:?}",
+                    row.width(),
+                    row
+                );
+            }
+        }
+    }
+
+    /// The exact `/auth` row shape from the live log: the `Health` header followed
+    /// by the column's padding, which is the token that used to overflow.
+    #[test]
+    fn health_header_with_padding_wraps_inside_the_width() {
+        let line = Line::from(format!(
+            "Provider  Status  Method  Health{}  Validation",
+            " ".repeat(120)
+        ));
+        for row in crate::wrap_line(line, 113) {
+            assert!(
+                row.width() <= 113,
+                "row wider than the draw width: {} cells",
+                row.width()
+            );
+        }
+    }
 }

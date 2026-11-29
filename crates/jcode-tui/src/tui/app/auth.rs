@@ -187,29 +187,17 @@ impl App {
         // occupies two cells per char, so padding by `chars().count()` produced rows
         // wider than the width they were padded to. `/auth` rows showed up among the
         // transcript-width mismatch samples because of it.
-        let mut widths = [0usize; 5];
-        for row in &rows {
-            for (i, cell) in row.iter().enumerate() {
-                widths[i] = widths[i].max(unicode_width::UnicodeWidthStr::width(cell.as_str()));
-            }
-        }
-        let pad_to = |cell: &str, width: usize| {
-            let mut padded = String::from(cell);
-            let deficit = width.saturating_sub(unicode_width::UnicodeWidthStr::width(cell));
-            padded.push_str(&" ".repeat(deficit));
-            padded
-        };
+        //
+        // The table is also clamped to the pane: a space-padded table with no
+        // knowledge of the width is fed to the prose wrapper as flowing text, so
+        // each row broke at a different word and the columns stopped lining up
+        // (and one padded row painted 181 cells into a 113-cell pane).
+        let available = crossterm::terminal::size()
+            .map(|(width, _)| (width as usize).saturating_sub(6))
+            .unwrap_or(0);
         let mut message = String::from("Authentication Status:\n\n");
-        for row in &rows {
-            let line = row
-                .iter()
-                .enumerate()
-                .map(|(i, cell)| pad_to(cell, widths[i]))
-                .collect::<Vec<_>>()
-                .join("  ");
-            message.push_str(line.trim_end());
-            message.push('\n');
-        }
+        message.push_str(&layout_auth_table(&rows, available));
+        message.push('\n');
         message.push_str(
             "\nUse /login <provider> to authenticate. /login jcode is for curated jcode subscription access; /account opens the provider/account management center, /account <provider> settings shows provider-specific controls, and /auth doctor or /account <provider> doctor shows recovery steps.",
         );
@@ -3543,6 +3531,135 @@ fn antigravity_input_requires_state_validation(input: &str, expected_state: Opti
 #[cfg(test)]
 #[path = "auth_tests.rs"]
 mod tests;
+
+/// Truncate `cell` to `width` display cells, marking the cut with an ellipsis.
+fn truncate_cell(cell: &str, width: usize) -> String {
+    if unicode_width::UnicodeWidthStr::width(cell) <= width {
+        return cell.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let budget = width - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in cell.chars() {
+        let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + ch_width > budget {
+            break;
+        }
+        out.push(ch);
+        used += ch_width;
+    }
+    out.push('…');
+    out
+}
+
+/// Render the `/auth` table at (at most) `available` display cells.
+///
+/// `available == 0` means "width unknown": keep the natural columns. Otherwise the
+/// widest columns shrink first (the health summary is ~150 cells on its own) so the
+/// table stays aligned inside the pane instead of being re-wrapped as prose.
+fn layout_auth_table(rows: &[[String; 5]], available: usize) -> String {
+    let mut widths = [0usize; 5];
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(unicode_width::UnicodeWidthStr::width(cell.as_str()));
+        }
+    }
+    if available > 0 {
+        const MIN_COLUMN: usize = 4;
+        let separators = 2 * (widths.len() - 1);
+        let mut total: usize = widths.iter().sum::<usize>() + separators;
+        while total > available {
+            let Some((idx, widest)) = widths
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, width)| **width)
+                .map(|(idx, width)| (idx, *width))
+            else {
+                break;
+            };
+            if widest <= MIN_COLUMN {
+                break;
+            }
+            widths[idx] = widest - 1;
+            total -= 1;
+        }
+    }
+    let mut out = String::new();
+    for row in rows {
+        let line = row
+            .iter()
+            .enumerate()
+            .map(|(i, cell)| {
+                let mut padded = truncate_cell(cell, widths[i]);
+                let deficit =
+                    widths[i].saturating_sub(unicode_width::UnicodeWidthStr::width(padded.as_str()));
+                padded.push_str(&" ".repeat(deficit));
+                padded
+            })
+            .collect::<Vec<_>>()
+            .join("  ");
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod auth_table_layout_tests {
+    use super::*;
+
+    fn row(method: &str, health: &str) -> [String; 5] {
+        [
+            "Provider".to_string(),
+            "Status".to_string(),
+            method.to_string(),
+            health.to_string(),
+            "Validation".to_string(),
+        ]
+    }
+
+    /// The live failure: a padded table wider than the pane is re-wrapped as prose,
+    /// which breaks each row at a different word and can paint past the draw width.
+    /// Clamping the columns keeps the table aligned and inside the width.
+    #[test]
+    fn table_fits_the_available_width() {
+        let rows = vec![
+            row("Method", "Health"),
+            row(
+                "API key (`OPENAI_API_KEY`)",
+                "eval latency 12ms · quota 84% · refreshed 2m ago · key ok · model ok · region eu-west",
+            ),
+        ];
+        for available in [60usize, 82, 113, 203] {
+            let table = layout_auth_table(&rows, available);
+            for line in table.lines() {
+                assert!(
+                    unicode_width::UnicodeWidthStr::width(line) <= available,
+                    "row {line:?} exceeds {available} cells"
+                );
+            }
+            assert_eq!(table.lines().count(), 2, "one line per row");
+        }
+    }
+
+    #[test]
+    fn short_cells_survive_and_long_cells_are_marked() {
+        assert_eq!(truncate_cell("ok", 10), "ok");
+        let cut = truncate_cell("abcdefghij", 6);
+        assert!(cut.ends_with('…'), "truncation must be visible: {cut:?}");
+        assert!(unicode_width::UnicodeWidthStr::width(cut.as_str()) <= 6);
+    }
+
+    #[test]
+    fn unknown_width_keeps_natural_columns() {
+        let rows = vec![row("a", "b"), row("longer-method", "longer-health")];
+        let table = layout_auth_table(&rows, 0);
+        assert!(table.contains("longer-method"), "natural layout keeps the text");
+    }
+}
 
 #[cfg(test)]
 #[path = "failover_exactly_once_tests.rs"]
