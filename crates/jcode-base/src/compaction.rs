@@ -1140,10 +1140,15 @@ impl CompactionManager {
         let active = self.active_messages(all_messages);
         match self.mode {
             CompactionMode::Reactive => {
+                // An explicitly uncapped worker uses the model-relative threshold,
+                // not the fixed token trigger used by ordinary sessions.
+                let uncapped_worker = self.swarm_worker
+                    && self.compaction_config.max_context_tokens_swarm == Some(0);
                 self.pending_task.is_none()
                     && (self.context_usage_with(all_messages)
                         >= self.compaction_config.reactive_threshold
-                        || (self.compaction_config.reactive_threshold_tokens > 0
+                        || (!uncapped_worker
+                            && self.compaction_config.reactive_threshold_tokens > 0
                             && self.effective_token_count_with(all_messages)
                                 >= self.compaction_config.reactive_threshold_tokens))
                     && active.len() > RECENT_TURNS_TO_KEEP

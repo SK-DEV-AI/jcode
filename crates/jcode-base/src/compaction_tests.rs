@@ -412,6 +412,34 @@ fn reactive_threshold_accepts_tokens_or_percentage() {
 }
 
 #[test]
+fn reactive_absolute_threshold_is_bypassed_only_by_explicitly_uncapped_workers() {
+    let _lock = crate::storage::lock_test_env();
+    let mut manager = manager_with_uncapped_budget(1_000_000);
+    manager.set_mode(crate::config::CompactionMode::Reactive);
+    manager.compaction_config.reactive_threshold = 0.70;
+    manager.compaction_config.reactive_threshold_tokens = 400_000;
+    let messages: Vec<_> = (0..20)
+        .map(|_| make_text_message(Role::User, "x"))
+        .collect();
+    for _ in &messages {
+        manager.notify_message_added();
+    }
+
+    manager.update_observed_input_tokens(407_035);
+    manager.compaction_config.max_context_tokens_swarm = Some(0);
+    assert!(manager.should_compact_with(&messages));
+    manager.swarm_worker = true;
+    assert!(!manager.should_compact_with(&messages));
+    for cap in [None, Some(1_000_000)] {
+        manager.compaction_config.max_context_tokens_swarm = cap;
+        assert!(manager.should_compact_with(&messages));
+    }
+    manager.compaction_config.max_context_tokens_swarm = Some(0);
+    manager.update_observed_input_tokens(700_000);
+    assert!(manager.should_compact_with(&messages));
+}
+
+#[test]
 fn test_should_compact_uses_observed_tokens() {
     let mut manager = CompactionManager::new().with_budget(1_000);
 
