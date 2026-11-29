@@ -1233,6 +1233,35 @@ mod tests {
             bounded.text.chars().count()
         );
     }
+
+    /// The real 2026-11-29 summaries wrote a plain `## User constraints (standing)`
+    /// heading instead of the prompt's bold label. Detection used to require `**`,
+    /// so the estimator reserved ZERO chars for the one section that must never be
+    /// lost, and both the carry-forward and the append budget silently no-opped.
+    #[test]
+    fn plain_constraints_heading_reserves_constraint_budget() {
+        let plain = "## Summary\n## User constraints (standing)\n- never commit secrets to git\n- do not restart the daemon\n## Task\nt\n";
+        let counted = estimate_constraints_chars(plain);
+        let expected = "## User constraints (standing)".chars().count()
+            + 1
+            + "- never commit secrets to git".chars().count()
+            + 1
+            + "- do not restart the daemon".chars().count()
+            + 1;
+        assert_eq!(
+            counted, expected,
+            "plain heading must reserve exactly its heading and bullet chars"
+        );
+
+        // The documented bold label keeps working, and the next bold label still
+        // ends the block.
+        let bold = "## Summary\n- **User constraints (standing):**\n- never commit secrets to git\n- **Task:** t\n";
+        let bold_expected = "- **User constraints (standing):**".chars().count()
+            + 1
+            + "- never commit secrets to git".chars().count()
+            + 1;
+        assert_eq!(estimate_constraints_chars(bold), bold_expected);
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1326,13 +1355,25 @@ fn estimate_constraints_chars(text: &str) -> usize {
     for line in text.lines() {
         let trimmed = line.trim();
         let lower = trimmed.to_lowercase();
-        if lower.contains("user constraints") && lower.contains("**") {
+        // Same heading acceptance as `constraint_bullets` in
+        // `jcode-compaction-core`: a plain `## User constraints (standing)` heading
+        // is valid, and requiring bold markup here silently reserved zero budget
+        // for the one section that must never be lost.
+        let heading_shaped = trimmed.starts_with("##")
+            || trimmed.starts_with("**")
+            || trimmed.starts_with("- **")
+            || trimmed.starts_with("* **");
+        if lower.contains("user constraints") && heading_shaped {
             in_section = true;
             chars += line.chars().count() + 1;
             continue;
         }
-        if !in_section { continue; }
-        if trimmed.starts_with("- **") || trimmed.starts_with("* **") || trimmed.starts_with("## ") {
+        if !in_section {
+            continue;
+        }
+        let bold_label = (trimmed.starts_with("- **") || trimmed.starts_with("* **"))
+            && trimmed.contains(":**");
+        if bold_label || trimmed.starts_with("## ") {
             break;
         }
         if trimmed.starts_with("- ") || trimmed.starts_with("* ") {

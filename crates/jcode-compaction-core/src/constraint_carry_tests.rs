@@ -143,3 +143,38 @@ fn standing_rule_preferred_over_quoted_task_turn_under_budget_pressure() {
     assert!(dropped > 0, "budget pressure should drop quoted turns");
     assert!(!merged.contains("okay continue task 0 please") || reinstated.iter().all(|r| !r.contains("okay continue task 0")));
 }
+
+/// The real 2026-11-29 summaries wrote `## User constraints (standing)` (plain
+/// heading, no bold label). Detection required `**`, so the backstop saw "no
+/// constraints" on real model output and carried nothing forward.
+#[test]
+fn plain_heading_constraints_are_parsed_and_carried_forward() {
+    let previous = "## Summary\n\n## User constraints (standing)\n\n- never commit secrets to git\n- do not restart the daemon; ask me first\n\n## Task\n\nwire it\n";
+    let new_summary = "## Summary\n\n## User constraints (standing)\n\n- never commit secrets to git\n\n## Task\n\nwire it\n";
+    let (merged, reinstated, _dropped) =
+        super::reinstate_missing_constraints(Some(previous), new_summary);
+    assert_eq!(
+        reinstated,
+        vec!["do not restart the daemon; ask me first".to_string()],
+        "the dropped rule must be found and carried: {merged}"
+    );
+    assert!(
+        merged.contains("- do not restart the daemon; ask me first"),
+        "the rule must come back as a bullet: {merged}"
+    );
+}
+
+/// A bullet that merely starts with bold text is a constraint, not a section
+/// label, so it must not end the block the way `- **Task:**` does.
+#[test]
+fn bold_bullet_inside_constraints_is_not_a_section_end() {
+    let previous =
+        "## User constraints (standing)\n- **Never** delete files\n- **Task:** t\n";
+    let new_summary = "## User constraints (standing)\n- **Task:** t\n";
+    let (_merged, reinstated, _dropped) =
+        super::reinstate_missing_constraints(Some(previous), new_summary);
+    assert!(
+        reinstated.iter().any(|r| r.contains("Never")),
+        "bold bullet must count as a constraint: {reinstated:?}"
+    );
+}

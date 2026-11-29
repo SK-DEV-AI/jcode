@@ -3926,6 +3926,31 @@ const CONSTRAINTS_HEADING: &str = "user constraints";
 const CONSTRAINTS_OVERFLOW_POINTER: &str =
     "(further standing constraints from prior summaries, see the session file)";
 
+/// True when `line` opens the constraints section.
+///
+/// The prompt asks for the bold label `- **User constraints (standing):**`, but
+/// models also emit plain forms (`## User constraints (standing)`,
+/// `**User constraints:**`). Requiring `**` here silently dropped the one
+/// section that must never be lost: the real 2026-11-29 summaries used
+/// `## User constraints (standing)` and both stored `constraints_chars=0`.
+fn is_constraints_heading(lower: &str, trimmed: &str) -> bool {
+    if !lower.contains(CONSTRAINTS_HEADING) {
+        return false;
+    }
+    let heading_shaped = trimmed.starts_with("##")
+        || trimmed.starts_with("**")
+        || trimmed.starts_with("- **")
+        || trimmed.starts_with("* **");
+    heading_shaped
+}
+
+/// True when `line` starts a different bold section label (`- **Task:**`), which
+/// ends the constraints block. A bullet that merely begins with bold text
+/// (`- **Never** delete files`) is a constraint, not a heading.
+fn is_bold_section_label(trimmed: &str) -> bool {
+    (trimmed.starts_with("- **") || trimmed.starts_with("* **")) && trimmed.contains(":**")
+}
+
 /// Split a summary into (leading heading line, constraint bullets) for the
 /// "User constraints (verbatim/standing)" block. Returns the bullets normalized to their
 /// text without the `- ` marker, trimmed.
@@ -3935,10 +3960,12 @@ fn constraint_bullets(summary: &str) -> Vec<String> {
     for line in summary.lines() {
         let trimmed = line.trim();
         let lower = trimmed.to_lowercase();
-        if lower.contains(CONSTRAINTS_HEADING) && (lower.starts_with("- **") || lower.contains("**")) {
+        if is_constraints_heading(&lower, trimmed) {
             in_section = true;
             if let Some(rest) = trimmed.split(":**").nth(1) {
-                let rest = rest.trim();
+                // `**User constraints:**` and `- **User constraints (standing):**`
+                // leave only closing markup after the split; that is not a rule.
+                let rest = rest.trim().trim_matches('*').trim();
                 if !rest.is_empty()
                     && !rest.eq_ignore_ascii_case("none")
                     && !rest.to_lowercase().contains("further standing constraints")
@@ -3951,7 +3978,7 @@ fn constraint_bullets(summary: &str) -> Vec<String> {
         if !in_section {
             continue;
         }
-        if trimmed.starts_with("- **") || trimmed.starts_with("* **") {
+        if is_bold_section_label(trimmed) {
             in_section = false;
             continue;
         }
