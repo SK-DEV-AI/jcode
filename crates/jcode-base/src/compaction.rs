@@ -2063,6 +2063,19 @@ impl CompactionManager {
                         stored.model_chars, stored.constraints_chars, stored.excerpts_chars,
                         stored.reentry_chars, stored.handoff_chars,
                     ));
+                } else {
+                    // A healthy payload used to leave NO record: the only line carrying the
+                    // appended-section composition fired on the failure path, so "did the
+                    // constraint echo survive this compaction?" was answerable only when the
+                    // answer was "it overflowed". Log the same fields at INFO whenever the
+                    // payload fits, so the composition of a normal compaction is provable.
+                    crate::logging::info(&format!(
+                        "[compaction] final stored payload within ceiling: payload_chars={}, ceiling={}, headroom={}, model_ceiling={}, model_chars={}, constraints_chars={}, excerpts_chars={}, reentry_chars={}, handoff_chars={}",
+                        payload_chars, payload_ceiling, payload_ceiling.saturating_sub(payload_chars),
+                        ceiling,
+                        stored.model_chars, stored.constraints_chars, stored.excerpts_chars,
+                        stored.reentry_chars, stored.handoff_chars,
+                    ));
                 }
                 let summary = Summary {
                     text: stored.text,

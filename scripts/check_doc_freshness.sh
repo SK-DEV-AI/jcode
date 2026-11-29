@@ -29,6 +29,10 @@
 #      tip makes it a lie. `scripts/gen_orient.sh --check` decides. This script
 #      never regenerates it.
 #
+#   9. Exactly ONE doc claims to own the backlog (added 2026-11-29).
+#   10. LIVE-STATE's pid/version are the live ones.
+#   11. The retired checklist stays a stub, so it cannot regrow into a second owner.
+#
 # Usage: run from the sync-wt repo root. Exit 0 = all checks pass. Exit 1 = a
 # check failed. NOTE: the script never rewrites docs — it reports.
 set -u
@@ -420,6 +424,24 @@ else
     echo "NOTE: historian hook copy missing (repo or ~/bin) — parity gate skipped."
 fi
 
+# --- 9. exactly ONE doc may claim to own the backlog -------------------------
+# Added 2026-11-29. Three files each called themselves the list of "what is left" and they disagreed
+# by weeks (SIDEQUEST 10-31, STATE 11-06, FINISH-LINE 11-07), so status could not be trusted and a
+# cold reader had to re-derive it from logs. A second owner is a bug, not a style choice.
+CLAIM="$(grep -ohE 'single list of what is [Ll][Ee][Ff][Tt] is `docs/[A-Za-z0-9_.-]+' "$DOCS"/*.md 2>/dev/null \
+        | sed 's/.*`//' | sort -u | grep -v '^docs/REMAINING.md$' || true)"
+if [ -n "$CLAIM" ]; then
+    echo "STALE: a doc still claims backlog ownership: $CLAIM"
+    echo "       docs/REMAINING.md §0b is the single owner; point at it instead of naming another file."
+    FAIL=1
+else
+    echo "OK: no doc claims backlog ownership except docs/REMAINING.md."
+fi
+if [ -f "$DOCS/HANDOFF.md" ] && ! grep -q 'REMAINING.md` §0b' "$DOCS/HANDOFF.md"; then
+    echo "STALE: docs/HANDOFF.md does not name docs/REMAINING.md §0b as the backlog owner."
+    FAIL=1
+fi
+
 # --- 10. LIVE-STATE's named pid and version must be the live ones ------------
 # LIVE-STATE is the only file that answers "what is running right now", and it
 # states a pid and a version by hand. On 2026-10-24 it still named pid 2073 /
@@ -443,6 +465,20 @@ if [ -f "$STATE_FILE" ]; then
         fi
     else
         echo "NOTE: LIVE-STATE.md names no pid — runtime gate skipped."
+    fi
+fi
+
+# --- 11. the retired checklist must stay a stub, not regrow -------------------
+# 2026-11-29: FINISH-LINE.md was a second backlog owner for three weeks. It is now a pointer stub;
+# this keeps it one (a regrown body would silently disagree with REMAINING §0b again).
+if [ -f "$DOCS/FINISH-LINE.md" ]; then
+    STUB_LINES="$(wc -l < "$DOCS/FINISH-LINE.md")"
+    if [ "$STUB_LINES" -gt 20 ]; then
+        echo "STALE: docs/FINISH-LINE.md is $STUB_LINES lines; it is a POINTER STUB since 2026-11-29."
+        echo "       Add backlog rows to docs/REMAINING.md §0b, not here."
+        FAIL=1
+    else
+        echo "OK: docs/FINISH-LINE.md is a $STUB_LINES-line pointer stub."
     fi
 fi
 

@@ -483,6 +483,7 @@ render() {
         printf 'cost-over: over the %s/file cap: %s\n' "$(commas "$PER_FILE_TOK")" "$over"
     fi
     printf 'docs: (read ONE, chosen by trigger; never the set, never HISTORY whole)\n'
+    doc_line "docs/HANDOFF.md"   'you woke up cold and want the 20-line resume note before STATE'
     doc_line "docs/STATE.md"      'resuming after a compact or crash (goal, decisions, files, FAILED, next)'
     doc_line "docs/COMPACT.md"    'you need the entry order, the rules, the constraints block, the stop conditions'
     doc_line "docs/POSITION.md"   'you must check the prose behind a generated fact, or the constraints that must survive a compact'
