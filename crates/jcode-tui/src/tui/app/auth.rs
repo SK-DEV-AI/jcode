@@ -3567,6 +3567,16 @@ fn layout_auth_table(rows: &[[String; 5]], available: usize) -> String {
             widths[i] = widths[i].max(unicode_width::UnicodeWidthStr::width(cell.as_str()));
         }
     }
+    // Every row is emitted with a ONE-SPACE indent. That space is what tells the
+    // renderer "this is a padded table row, clip it, never re-wrap it as prose":
+    // re-wrapping a row is what turned "not validated" into "not" / "validated" on its
+    // own line at 203 columns. The indent is inside the width budget, so the row still
+    // fits `available`.
+    let available = if available > 0 {
+        available.saturating_sub(1)
+    } else {
+        0
+    };
     if available > 0 {
         const MIN_COLUMN: usize = 4;
         let separators = 2 * (widths.len() - 1);
@@ -3609,6 +3619,7 @@ fn layout_auth_table(rows: &[[String; 5]], available: usize) -> String {
         } else {
             line
         };
+        out.push(' ');
         out.push_str(line.trim_end());
         out.push('\n');
     }

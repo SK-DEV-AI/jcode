@@ -4645,3 +4645,67 @@ fn render_tool_message_edit_row_does_not_duplicate_diff_header_path() {
         }
     }
 }
+
+/// `/auth` at 203 columns. `show_auth_status` clamps the table to `terminal - 6`, but
+/// the transcript renders inside a narrower pane, so each row arrived ~2 cells too wide
+/// and the prose wrapper re-broke the LAST cell: "not validated" printed as "not" then
+/// "validated" on its own line, with the columns after the break misaligned. Table rows
+/// are now clipped at the real render width and never wrapped, so each row stays exactly
+/// one line whatever the pane does.
+#[test]
+fn auth_status_table_rows_are_clipped_not_reflowed() {
+    let header = " Provider  Status  Method  Health  Validation";
+    let row = " Ollama  not configured  not configured  readiness: not configured · source: not configured · expiry: not validated";
+    let content = format!(
+        "Authentication Status:\n\n{header}\n{row}\n\nUse /login <provider> to authenticate."
+    );
+    let msg = DisplayMessage::system(content);
+    for width in [203u16, 120, 80] {
+        let lines = render_system_message(&msg, width, crate::config::DiffDisplayMode::Off);
+        let texts: Vec<String> = lines.iter().map(extract_line_text).collect();
+        for (line, text) in lines.iter().zip(texts.iter()) {
+            assert!(
+                line.width() <= width as usize,
+                "{text:?} exceeds the {width}-cell pane"
+            );
+        }
+        assert!(
+            texts.iter().any(|t| t.contains("readiness:")),
+            "the table row vanished at {width}: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.trim() == "validated"),
+            "a table row was reflowed into a continuation line at {width}: {texts:?}"
+        );
+        // At a width that cannot hold the row, the row must be CLIPPED (ellipsis) on one
+        // line. The old prose path never produced an ellipsis: it wrapped the row instead,
+        // which is exactly the failure this test exists for.
+        let row_line = texts
+            .iter()
+            .find(|t| t.trim_start().starts_with("Ollama"))
+            .unwrap_or_else(|| panic!("no table row at {width}: {texts:?}"));
+        let natural = " Ollama  not configured  not configured  readiness: not configured · source: not configured · expiry: not validated";
+        // The renderer wraps at `width - 4`, capped when code blocks are centered, so the
+        // fit test has to use ITS width, not the pane width.
+        let wrap = jcode_tui_messages::centered_wrap_width(
+            width.saturating_sub(4),
+            jcode_tui_markdown::center_code_blocks(),
+            96,
+        );
+        if UnicodeWidthStr::width(natural) <= wrap {
+            assert!(
+                row_line.contains("not validated"),
+                "a row that fits must not be clipped at {width}: {row_line:?}"
+            );
+        } else {
+            assert!(
+                row_line.trim_end().ends_with('…'),
+                "a row that does not fit must be clipped, not wrapped, at {width}: {row_line:?}"
+            );
+        }
+        assert!(
+            texts.iter().any(|t| t.contains("Use /login")),
+            "the prose after the table must still render at {width}: {texts:?}"
+        );
+    }
+}

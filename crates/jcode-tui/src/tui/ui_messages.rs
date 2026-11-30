@@ -672,6 +672,33 @@ fn kv_cache_footer_summary(body: &str) -> Option<String> {
     Some(parts.join(" · "))
 }
 
+/// Clip a rendered line to `max` display cells, marking the cut with an ellipsis.
+///
+/// Authored tables (the `/auth` status table) are space-padded so their columns line
+/// up; wrapping them at a word boundary destroys that alignment, so the renderer
+/// clips them instead, at the only width it actually knows.
+fn clip_to_width(line: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(line) <= max {
+        return line.to_string();
+    }
+    let budget = max - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in line.chars() {
+        let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + ch_width > budget {
+            break;
+        }
+        out.push(ch);
+        used += ch_width;
+    }
+    out.push('…');
+    out
+}
+
 pub(crate) fn render_system_message(
     msg: &DisplayMessage,
     width: u16,
@@ -756,6 +783,43 @@ pub(crate) fn render_system_message(
     let centered = markdown::center_code_blocks();
     let wrap_width = centered_wrap_width(width.saturating_sub(4), centered, 96);
     let display_content = normalize_system_content_for_display(&msg.content);
+    // `/auth` is authored as an aligned, space-padded table (a single leading space
+    // marks a table row, see layout_auth_table). Handing those rows to the prose
+    // wrapper re-broke them at the last word, so a row two cells too wide for the
+    // pane printed "not validated" as "not" / "validated" on the next line and the
+    // columns stopped lining up. Clip table rows to the real render width here (the
+    // renderer is the only place that knows it) and wrap only the prose around them.
+    if display_content.starts_with("Authentication Status:") {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let mut prose = String::new();
+        let flush_prose = |prose: &mut String, lines: &mut Vec<Line<'static>>| {
+            if prose.trim().is_empty() {
+                prose.clear();
+                return;
+            }
+            lines.extend(render_plaintext_lines(prose, wrap_width));
+            prose.clear();
+        };
+        for line in display_content.lines() {
+            if line.starts_with(' ') {
+                flush_prose(&mut prose, &mut lines);
+                lines.push(Line::from(Span::styled(
+                    clip_to_width(line, wrap_width),
+                    Style::default().fg(system_message_color()),
+                )));
+            } else if line.trim().is_empty() {
+                flush_prose(&mut prose, &mut lines);
+                lines.push(Line::default());
+            } else {
+                if !prose.is_empty() {
+                    prose.push('\n');
+                }
+                prose.push_str(line);
+            }
+        }
+        flush_prose(&mut prose, &mut lines);
+        return lines;
+    }
     // Authored summaries that use markdown (bold/lists/headings/links) render as
     // markdown so they read cleanly. Plain status/help text keeps the original
     // line-oriented plaintext path, which preserves authored indentation and
