@@ -22,23 +22,37 @@ impl EditTool {
 struct EditInput {
     #[serde(default)]
     intent: Option<String>,
-    #[serde(alias = "path")]
+    // `filePath` is the same argument with a different case; the measured
+    // `missing field file_path` failures were all this shape.
+    #[serde(alias = "path", alias = "filePath")]
     file_path: String,
-    #[serde(default)]
+    // Accept the array, a JSON string containing it, `null`, or absent. See
+    // `serde_coerce::opt_vec_from_array_or_string` for why (measured shape
+    // failures, 2026-11-30 tool-surface report §2).
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_vec_from_array_or_string"
+    )]
     edits: Option<Vec<EditOperation>>,
-    #[serde(default)]
+    #[serde(default, alias = "oldString")]
     old_string: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "newString")]
     new_string: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "replaceAll", deserialize_with = "super::serde_coerce::bool_from_string_or_bool")]
     replace_all: bool,
 }
 
 #[derive(Deserialize, Clone)]
 struct EditOperation {
+    #[serde(alias = "oldString")]
     old_string: String,
+    #[serde(alias = "newString")]
     new_string: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "replaceAll",
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     replace_all: bool,
 }
 
@@ -133,6 +147,13 @@ fn apply_edits(
 
     for (index, edit) in edits.iter().enumerate() {
         if edit.old_string == edit.new_string {
+            // No-op probe: if the file already contains the text, the edit is
+            // already applied, so it is skipped instead of failing. It is NOT
+            // counted as applied, so a call made only of these skips writes
+            // nothing and leaves the CAS baseline untouched (see `execute`).
+            if !edit.new_string.is_empty() && content.contains(&edit.new_string) {
+                continue;
+            }
             failures.push(format!(
                 "{}old_string and new_string must be different",
                 label(index)
@@ -334,6 +355,19 @@ impl Tool for EditTool {
                 return Err(err);
             }
         };
+
+        // Every edit was an `old_string == new_string` probe whose target text
+        // is already on disk. Answer instead of erroring, and deliberately do
+        // NOT write the file or refresh the CAS baseline: refreshing it would
+        // silently disarm the compare-and-swap for a file the model has not
+        // seen in its current state.
+        if applied.is_empty() {
+            return Ok(ToolOutput::new(format!(
+                "Already applied: {} already contains the new_string (old_string == new_string); no change written.",
+                params.file_path
+            ))
+            .with_title(params.file_path.clone()));
+        }
 
         tokio::fs::write(&path, &new_content).await?;
         super::file_tracker::record_write(&ctx.session_id, path.clone(), &new_content);
@@ -766,6 +800,103 @@ mod tests {
                 .operations()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn edits_accepts_json_string_array() {
+        // Measured failure in the 2026-11-30 tool-surface sample: models emit
+        // `edits` as a JSON *string* and the call dies on a serde shape error.
+        let params: EditInput = serde_json::from_value(json!({
+            "file_path": "f",
+            "edits": "[{\"old_string\":\"a\",\"new_string\":\"b\"},{\"old_string\":\"c\",\"new_string\":\"d\"}]"
+        }))
+        .expect("edits passed as a JSON string must deserialize");
+        let ops = params.operations().expect("string edits must parse");
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].old_string, "a");
+        assert_eq!(ops[1].new_string, "d");
+    }
+
+    #[test]
+    fn edits_accept_camel_case_aliases() {
+        // Measured failure: 25 `missing field file_path` plus `oldString`-shaped
+        // payloads, all of which are the same argument with a different case.
+        let params: EditInput = serde_json::from_value(json!({
+            "filePath": "f",
+            "edits": [{"oldString": "a", "newString": "b", "replaceAll": true}]
+        }))
+        .expect("camelCase aliases must deserialize");
+        assert_eq!(params.file_path, "f");
+        let ops = params.operations().expect("alias edits must parse");
+        assert_eq!(ops[0].old_string, "a");
+        assert_eq!(ops[0].new_string, "b");
+        assert!(ops[0].replace_all);
+    }
+
+    #[test]
+    fn noop_edit_whose_target_is_absent_still_refuses() {
+        // The refusal that has a real semantic reason must survive 1c.
+        let err = apply_edits("alpha\n", &[op("zzz", "zzz")], "f")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("must be different"),
+            "absent no-op target must still be refused: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn already_applied_noop_answers_without_refreshing_the_baseline() {
+        use crate::tool::Tool as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "alpha\nbeta\n").unwrap();
+
+        // Record a baseline (hash of alpha/beta).
+        crate::tool::read::ReadTool::new()
+            .execute(
+                serde_json::json!({"file_path": "f.txt"}),
+                cas_ctx("s-edit-noop", dir.path()),
+            )
+            .await
+            .unwrap();
+
+        // A sibling moves the file, then this session sends a no-op probe whose
+        // target text is already present on disk.
+        std::fs::write(&file, "alpha\ngamma\n").unwrap();
+        let out = EditTool::new()
+            .execute(
+                serde_json::json!({
+                    "file_path": "f.txt",
+                    "old_string": "gamma",
+                    "new_string": "gamma"
+                }),
+                cas_ctx("s-edit-noop", dir.path()),
+            )
+            .await
+            .expect("an already-applied no-op must answer, not error");
+        assert!(
+            out.output.to_ascii_lowercase().contains("already applied"),
+            "no-op must name the already-applied outcome: {}",
+            out.output
+        );
+
+        // The no-op path must NOT have refreshed the CAS baseline: a following
+        // write is still measured against the pre-move read, so it is refused.
+        let err = crate::tool::write::WriteTool::new()
+            .execute(
+                serde_json::json!({"file_path": "f.txt", "content": "delta\n"}),
+                cas_ctx("s-edit-noop", dir.path()),
+            )
+            .await
+            .expect_err("write after an already-applied no-op must still be CAS-refused");
+        assert!(
+            err.to_string().contains("compare-and-swap"),
+            "no-op must not disarm the CAS: {err}"
+        );
+        // And the no-op must not have rewritten the file.
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "alpha\ngamma\n");
     }
 
     #[test]
