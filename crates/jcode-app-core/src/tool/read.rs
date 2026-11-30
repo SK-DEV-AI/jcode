@@ -190,11 +190,31 @@ impl Tool for ReadTool {
         // Read file
         let content = tokio::fs::read_to_string(&path).await?;
 
+        // Drift notice: `record_read` below replaces the baseline, so compare
+        // against the previous one first. Purely additive — the read still
+        // succeeds, the baseline is still updated, and nothing is emitted when
+        // the file did not move. Reuses the same compact diff the write/edit
+        // compare-and-swap refusals print.
+        let drift = super::file_tracker::last_read(&ctx.session_id, &path)
+            .filter(|previous| previous.hash != super::file_tracker::content_hash(&content))
+            .map(|previous| {
+                let hunks = changed_hunk_count(&previous.content, &content);
+                let diff = super::edit::generate_diff_summary(&previous.content, &content);
+                if diff.is_empty() {
+                    format!("changed on disk since your last read, {hunks} hunk(s)\n\n")
+                } else {
+                    format!("changed on disk since your last read, {hunks} hunk(s):\n{diff}\n\n")
+                }
+            });
+
         // Record the content hash so `write` can compare-and-swap against it.
         super::file_tracker::record_read(&ctx.session_id, path.clone(), &content);
 
         // Single-pass: count lines while building output
         let mut output = String::with_capacity(range.limit.min(2000) * 80);
+        if let Some(notice) = drift {
+            output.push_str(&notice);
+        }
         let mut total_lines = 0usize;
         let mut truncated_line_count = 0usize;
         let end_exclusive = range.offset + range.limit;
@@ -273,6 +293,22 @@ impl Tool for ReadTool {
             Ok(ToolOutput::new(output))
         }
     }
+}
+
+/// Count the change clusters a unified diff would show as `@@` hunks. Uses the
+/// same 3-line context radius as the diff renderers so the number agrees with
+/// what the notice prints.
+fn changed_hunk_count(old: &str, new: &str) -> usize {
+    use similar::{DiffOp, TextDiff};
+    TextDiff::from_lines(old, new)
+        .grouped_ops(3)
+        .iter()
+        .filter(|group| {
+            group
+                .iter()
+                .any(|op| !matches!(op, DiffOp::Equal { .. }))
+        })
+        .count()
 }
 
 #[cfg(test)]

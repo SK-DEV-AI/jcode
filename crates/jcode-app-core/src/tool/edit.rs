@@ -596,8 +596,9 @@ fn flexible_match_hint(content: &str, old_string: &str, file_path: &str) -> Stri
     )
 }
 
-/// Generate a compact whole-file diff: "42- old" / "42+ new" (max 30 lines)
-fn generate_diff_summary(old: &str, new: &str) -> String {
+/// Generate a compact whole-file diff: "42- old" / "42+ new" (max 30 lines).
+/// Shared with the `read` drift notice so there is one diff renderer.
+pub(super) fn generate_diff_summary(old: &str, new: &str) -> String {
     const MAX_LINES: usize = 30;
     let diff = TextDiff::from_lines(old, new);
     let mut output = String::new();
