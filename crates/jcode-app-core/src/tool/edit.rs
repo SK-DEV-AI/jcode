@@ -9,6 +9,10 @@ use std::path::Path;
 
 const FILE_TOUCH_PREVIEW_MAX_LINES: usize = 6;
 const FILE_TOUCH_PREVIEW_MAX_BYTES: usize = 240;
+/// Cap on the "File diff:" tail lines in this tool's text result. The
+/// compact `line-old/line+new` diff and the 3-line context above stay
+/// authoritative for the model; the full unified diff still goes to metadata.
+const FILE_DIFF_TEXT_MAX_LINES: usize = 40;
 
 pub struct EditTool;
 
@@ -453,9 +457,10 @@ impl Tool for EditTool {
             &new_content,
         );
 
-        Ok(super::file_diff::attach(
+        Ok(super::file_diff::attach_bounded(
             ToolOutput::new(body).with_title(params.file_path.clone()),
             super::file_diff::unified(&params.file_path, &params.file_path, &content, &new_content),
+            FILE_DIFF_TEXT_MAX_LINES,
         ))
     }
 }
@@ -898,6 +903,89 @@ mod tests {
         );
         // And the no-op must not have rewritten the file.
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "alpha\ngamma\n");
+    }
+
+    #[tokio::test]
+    async fn edit_bounds_the_file_diff_tail_but_keeps_full_metadata() {
+        use crate::tool::Tool as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.txt");
+        let original: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(&file, &original).unwrap();
+
+        let out = EditTool::new()
+            .execute(
+                serde_json::json!({
+                    "file_path": "big.txt",
+                    "old_string": "line",
+                    "new_string": "row",
+                    "replace_all": true
+                }),
+                cas_ctx("s-edit-bound", dir.path()),
+            )
+            .await
+            .unwrap();
+
+        // The appended unified diff is bounded, not dropped...
+        assert!(
+            out.output.contains("File diff:"),
+            "the diff tail must still be present: {}",
+            out.output
+        );
+        assert!(
+            out.output
+                .contains("diff omitted, ") && out.output.contains("lines total; the compact diff above is authoritative"),
+            "an oversized diff must say it was bounded: {}",
+            out.output
+        );
+        // ...to the first 40 lines: headers + @@ + 37 body lines.
+        let fenced = out.output.split("```diff\n").nth(1).unwrap();
+        let fenced = fenced.split("```").next().unwrap();
+        let rendered: Vec<&str> = fenced.lines().collect();
+        assert!(
+            rendered.len() <= 41,
+            "text diff must fit 40 lines plus the omission line: {} lines",
+            rendered.len()
+        );
+        assert!(!fenced.contains("-line 45"), "bounded body: {fenced}");
+
+        // The metadata copy stays complete: it is authoritative for history
+        // re-serialization, so only the text is bounded.
+        let metadata_diff = out.metadata.as_ref().unwrap()["diff"].as_str().unwrap();
+        assert!(
+            metadata_diff.contains("-line 60") && metadata_diff.contains("+row 60"),
+            "metadata diff must stay whole: {metadata_diff}"
+        );
+        assert!(
+            metadata_diff.lines().count() > 40,
+            "the full diff is longer than the text cap"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_keeps_a_small_file_diff_whole() {
+        use crate::tool::Tool as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("small.txt");
+        std::fs::write(&file, "alpha\nbeta\ngamma\n").unwrap();
+
+        let out = EditTool::new()
+            .execute(
+                serde_json::json!({
+                    "file_path": "small.txt",
+                    "old_string": "beta",
+                    "new_string": "delta"
+                }),
+                cas_ctx("s-edit-small", dir.path()),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            out.output.contains("File diff:") && !out.output.contains("diff omitted"),
+            "a small diff must be printed whole: {}",
+            out.output
+        );
     }
 
     #[test]
