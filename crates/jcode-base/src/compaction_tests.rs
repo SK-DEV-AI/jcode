@@ -2089,6 +2089,46 @@ not a retelling of the conversation. Terse bullets, not prose.";
     assert_eq!(manager.compacted_count, 0);
 }
 
+/// A provider REFUSAL is not a summary (upstream #2089).
+///
+/// The span here is deliberately small and anchor-free: with fewer than
+/// `MIN_EVIDENCE_ANCHORS_FOR_EVIDENTIAL` anchors the evidential axis skips,
+/// and with fewer than `SECTION_AXIS_MIN_SPAN_CHARS` the section axis skips —
+/// so before refusal detection existed, a refusal long enough to clear the
+/// 12-char floor was ACCEPTED, stored, and the messages it covered were
+/// dropped. It must instead go through the loud refusal path: nothing stored,
+/// `compacted_count` not advanced, the refusal counted and the marker set.
+#[test]
+fn a_refusal_shaped_summary_is_refused_and_the_messages_are_kept() {
+    let _lock = crate::storage::lock_test_env();
+    let messages: Vec<Message> = (0..10)
+        .map(|i| make_text_message(Role::User, &format!("turn {i}")))
+        .collect();
+    let mut manager = CompactionManager::new().with_budget(1_000_000);
+    let refusal = "I'm sorry, but I cannot help with that request. I am not able to produce \
+a summary of this conversation because it involves material I must not process, and I do \
+not have the ability to continue with this task in the form you have asked for. Please \
+rephrase the request.";
+    manager.inject_completed_result_for_test(6, "reactive", refusal, "custom", &messages[..6]);
+    manager.check_and_apply_compaction_with(&messages);
+
+    assert!(
+        manager.persisted_state().is_none(),
+        "a provider refusal must NOT be stored as the session's memory"
+    );
+    assert_eq!(
+        manager.compacted_count, 0,
+        "the messages the refusal would have covered must NOT be dropped"
+    );
+    assert_eq!(manager.summary_refusal_count(), 1);
+    assert!(
+        manager.summary_refusal_marker.is_some(),
+        "the refusal must be deferred until the context grows"
+    );
+    let api_messages = manager.messages_for_api_with(&messages);
+    assert_eq!(api_messages.len(), messages.len());
+}
+
 /// A varied span, so a real summarizer's summary over it is NOT degenerate.
 ///
 /// The first version of this fixture used 30 near-identical messages, which
@@ -2850,22 +2890,26 @@ fn a_dropped_constraint_is_reinstated_before_the_summary_is_stored() {
 }
 
 #[test]
-fn left_impl_empty_summary_stores_fallback_not_refused() {
+fn an_empty_summary_is_refused_and_the_messages_are_kept() {
     let _lock = crate::storage::lock_test_env();
     let messages = gate_span(10);
     let mut manager = CompactionManager::new().with_budget(1_000_000);
     manager.inject_completed_result_for_test(6, "reactive", "", "custom", &messages[..6]);
     manager.check_and_apply_compaction_with(&messages);
     assert!(
-        manager.persisted_state().is_some(),
-        "empty summary must store a fallback, not refuse"
+        manager.persisted_state().is_none(),
+        "an empty summary must be refused, not replaced by a stored fallback"
     );
     assert_eq!(
         manager.summary_refusal_count(),
-        0,
-        "empty summary must not be refused"
+        1,
+        "an empty summary must go through the loud refusal path"
     );
-    assert!(manager.compacted_count > 0, "messages must be compacted");
+    assert_eq!(
+        manager.compacted_count, 0,
+        "no messages may be dropped under a summary that recorded nothing"
+    );
+    assert!(manager.summary_refusal_marker.is_some());
 }
 
 /// Regression (2026-11-07): a refusal test that never chose a home appended its
