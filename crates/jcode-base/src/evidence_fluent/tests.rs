@@ -365,13 +365,12 @@ fn a_truncated_summary_is_refused_as_too_short() {
 }
 
 #[test]
-fn an_empty_summary_is_refused_as_too_short() {
+fn an_empty_summary_is_refused_as_empty() {
     let anchors = real_span();
-    let check = accept_compaction_summary("", &anchors, 50_667);
-    assert!(matches!(
-        check.verdict,
-        CompactionSummaryVerdict::TooShort { .. }
-    ));
+    for empty in ["", "   ", "\n\t  \n"] {
+        let check = accept_compaction_summary(empty, &anchors, 50_667);
+        assert_eq!(check.verdict, CompactionSummaryVerdict::Empty, "{empty:?}");
+    }
 }
 
 #[test]
@@ -452,6 +451,47 @@ for this particular window of the transcript.";
 fn the_word_nothing_alone_is_not_an_abstention() {
     assert!(!is_abstention("Durable facts only; NOOP where nothing material."));
     assert!(!is_abstention("There is nothing wrong with the build, and nothing left to do."));
+}
+
+/// Upstream #2089: a provider REFUSAL is not a summary.
+///
+/// Checked at the verdict, on a short anchor-free span where EVERY other axis
+/// (length floor at 12 chars, evidential anchors below 5, section axis below
+/// 1500 span chars) skips — the exact configuration in which a refusal used
+/// to be accepted and stored.
+#[test]
+fn provider_refusals_are_recognised_and_refused() {
+    for refusal in [
+        "I'm sorry, but I cannot assist with that request.",
+        "I\u{2019}m unable to help with this.",
+        "I can't help with that.",
+        "I am not able to help with this request.",
+        "Sorry, I can't do that.",
+        "I must decline this request.",
+    ] {
+        assert!(looks_like_refusal(refusal), "{refusal:?}");
+    }
+    let evidence = EvidenceAnchors::default();
+    let check = accept_compaction_summary(
+        "I'm sorry, but I cannot help with that request.",
+        &evidence,
+        40,
+    );
+    assert_eq!(check.verdict, CompactionSummaryVerdict::Refused);
+}
+
+/// A long real summary that merely QUOTES an earlier refusal later on must be
+/// accepted: only the opening of a long output is inspected.
+#[test]
+fn a_long_summary_quoting_a_refusal_later_is_not_a_refusal() {
+    let summary = format!(
+        "## Task\n- **Current state:** {}\n- **Discoveries:** earlier the assistant said \
+\"I can't help with that\" about the deploy, then continued and verified the build path \
+crates/jcode-base/src/compaction.rs.",
+        "the gate now rejects provider refusals and empty summaries".repeat(6)
+    );
+    assert!(summary.chars().count() > 300);
+    assert!(!looks_like_refusal(&summary));
 }
 
 #[test]
@@ -543,7 +583,7 @@ fn thresholds_are_the_measured_values() {
     assert!((LOOP_DUP_RATIO - 0.34).abs() < f64::EPSILON);
     assert_eq!(COMPACTION_SUMMARY_SPAN_DIVISOR, 500);
     assert_eq!(MIN_COMPACTION_SUMMARY_CHARS, 12);
-    assert_eq!(COMPACTION_SUMMARY_GATE_VERSION, "compaction-summary-gate-v3");
+    assert_eq!(COMPACTION_SUMMARY_GATE_VERSION, "compaction-summary-gate-v4");
 }
 
 // ------------------------------------------------------- LIVE PROOF
