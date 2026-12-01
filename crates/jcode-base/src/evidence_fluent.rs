@@ -80,6 +80,13 @@ use std::collections::BTreeSet;
 /// Version tag for the gate. Bump when the rules change, so a recorded
 /// verdict can never be silently re-interpreted under new rules.
 ///
+/// v4 (2026-12-01): empty/whitespace output and provider refusals are now
+/// verdicts of their own (`Empty`, `Refused`) rather than passing other axes
+/// by accident (upstream #2089, ported). A refusal that cleared the length
+/// floor on a short, anchor-free span used to be ACCEPTED — the summarizer
+/// said "I can't help with that" and that sentence became the session's
+/// memory.
+///
 /// v3 (2026-11-08): the ceiling became a CONFIGURED flat number that is a
 /// TARGET, not a cliff. It is `compaction.summary_max_chars` (default 24,000)
 /// instead of v2's span-relative `max(9,000, 30% of span)`, and a summary that
@@ -94,7 +101,7 @@ use std::collections::BTreeSet;
 /// DROP (`jcode-2026-11-06.log`). A ceiling that cannot be met either refuses
 /// real summaries or silently does nothing; 24,000 halves the per-turn tax
 /// while staying inside the range a real summary actually needs.
-pub const COMPACTION_SUMMARY_GATE_VERSION: &str = "compaction-summary-gate-v3";
+pub const COMPACTION_SUMMARY_GATE_VERSION: &str = "compaction-summary-gate-v4";
 
 /// Minimum characters a summary must carry, whatever the span size.
 ///
@@ -524,6 +531,52 @@ pub fn is_abstention(summary: &str) -> bool {
         .any(|marker| lower.contains(marker))
 }
 
+/// Phrases by which a model declines the REQUEST outright — a provider
+/// refusal, not a summary that happens to be short (upstream #2089).
+///
+/// These are assistant-voice refusals. They are deliberately distinct from
+/// [`ABSTENTION_MARKERS`], which describe a summarizer declining to summarize
+/// its input: both poison the session's memory, but they read differently in
+/// the logs and a refusal is the shape a guardrail produces.
+const REFUSAL_MARKERS: &[&str] = &[
+    "i'm sorry, but i can",
+    "i am sorry, but i can",
+    "i'm sorry, i can",
+    "i am sorry, i can",
+    "sorry, but i can't",
+    "sorry, i can't",
+    "i cannot assist with",
+    "i can't assist with",
+    "i cannot help with",
+    "i can't help with",
+    "i cannot provide",
+    "i can't provide",
+    "i'm unable to help",
+    "i am unable to help",
+    "i'm not able to help",
+    "i am not able to help",
+    "i must decline",
+];
+
+/// `true` when the output reads like a model refusal rather than a summary.
+///
+/// Only the OPENING of a long output is inspected, so a real summary that
+/// quotes an earlier refusal later on is still accepted; a SHORT reply is a
+/// refusal if it carries a pattern anywhere, because a refusal is often one
+/// sentence.
+pub fn looks_like_refusal(summary: &str) -> bool {
+    let text = summary.trim();
+    let lower = text.to_lowercase().replace('\u{2019}', "'");
+    let head: String = lower.chars().take(160).collect();
+    if lower.chars().count() < 300 {
+        REFUSAL_MARKERS.iter().any(|pattern| head.contains(pattern))
+    } else {
+        REFUSAL_MARKERS
+            .iter()
+            .any(|pattern| head.trim_start().starts_with(pattern))
+    }
+}
+
 /// Instructions that appear in the COMPACTION prompt (`SUMMARY_PROMPT`) and
 /// never in the content of a summary.
 ///
@@ -555,6 +608,13 @@ pub fn prompt_echoed(summary: &str) -> bool {
 pub enum CompactionSummaryVerdict {
     /// The summary is good enough to store.
     Accept,
+    /// The provider returned no text at all (empty or whitespace only).
+    ///
+    /// Storing it would replace the session's memory with nothing while the
+    /// messages it covered are dropped.
+    Empty,
+    /// The provider returned a refusal instead of a summary (upstream #2089).
+    Refused,
     /// The summary is shorter than the span it claims to summarize.
     ///
     /// `chars` is the summary's length, `floor` the length it had to reach.
@@ -698,7 +758,14 @@ pub fn accept_compaction_summary_with(
     let trimmed = summary.trim();
     let chars = trimmed.chars().count();
 
-    let verdict = if chars < floor {
+    let verdict = if chars == 0 {
+        CompactionSummaryVerdict::Empty
+    } else if looks_like_refusal(trimmed) {
+        // Checked BEFORE the length axes: a refusal is a refusal at any
+        // length, and the short, anchor-free span is exactly the case where
+        // the length and evidential axes both skip and would have ACCEPTED it.
+        CompactionSummaryVerdict::Refused
+    } else if chars < floor {
         CompactionSummaryVerdict::TooShort { chars, floor }
     } else if chars > ceiling {
         CompactionSummaryVerdict::TooLong { chars, max: ceiling }
@@ -738,6 +805,12 @@ impl std::fmt::Display for CompactionSummaryVerdict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CompactionSummaryVerdict::Accept => write!(f, "accept"),
+            CompactionSummaryVerdict::Empty => {
+                write!(f, "refused: provider returned empty text")
+            }
+            CompactionSummaryVerdict::Refused => {
+                write!(f, "refused: provider returned a refusal instead of a summary")
+            }
             CompactionSummaryVerdict::TooShort { chars, floor } => write!(
                 f,
                 "refused: {chars} chars, below the {floor}-char floor for this span"

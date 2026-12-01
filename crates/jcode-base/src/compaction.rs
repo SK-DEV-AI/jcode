@@ -1860,8 +1860,8 @@ impl CompactionManager {
 
         // Get result
         match futures::executor::block_on(task) {
-            Ok(Ok(mut result)) => {
-                let mut trigger = self
+            Ok(Ok(result)) => {
+                let trigger = self
                     .pending_trigger
                     .clone()
                     .unwrap_or_else(|| self.mode_trigger_label().to_string());
@@ -1918,56 +1918,7 @@ impl CompactionManager {
                     self.summary_retries = self.summary_retries.saturating_add(1);
                 }
                 if !check.is_accepted() {
-                    // Empty / unusable summary: do NOT let this fall through to an
-                    // unsummarised hard drop. Build a mechanical fallback summary
-                    // that preserves the prior summary (constraints) and records
-                    // plainly that the model produced nothing, then store it.
-                    let is_empty_failure = result.summary_text.trim().is_empty();
-                    if is_empty_failure {
-                        let original_text = result.summary_text.clone();
-                        let active = self.active_messages(all_messages);
-                        let span = &active[..self.pending_cutoff.min(active.len())];
-                        let fallback_text = build_empty_summary_fallback(
-                            self.active_summary.as_ref().map(|s| s.text.as_str()),
-                            &result,
-                            span,
-                            self.token_budget,
-                            pre_tokens,
-                        );
-                        crate::logging::warn(&format!(
-                            "[compaction] Summariser produced an empty/unusable summary ({}); falling back to a mechanical summary ({} chars) so no messages are dropped unrecorded.",
-                            check.verdict,
-                            fallback_text.chars().count(),
-                        ));
-                        // Set the trigger so the UI surfaces the fallback distinctly.
-                        self.pending_trigger = Some("fallback".to_string());
-                        trigger = "fallback".to_string();
-                        result.summary_text = fallback_text;
-                        let new_check = crate::evidence_fluent::accept_compaction_summary_with(
-                            &result.summary_text,
-                            &result.evidence_anchors,
-                            result.span_chars,
-                            crate::config::config().compaction.summary_max_chars,
-                        );
-                        if !new_check.is_accepted() {
-                            // Fallback did not pass the gate either: refuse normally.
-                            let original_result = CompactionResult {
-                                summary_text: original_text.clone(),
-                                openai_encrypted_content: result.openai_encrypted_content.clone(),
-                                covers_up_to_turn: result.covers_up_to_turn,
-                                duration_ms: result.duration_ms,
-                                summarized_messages: result.summarized_messages,
-                                summarizer: result.summarizer,
-                                evidence_anchors: result.evidence_anchors.clone(),
-                                span_chars: result.span_chars,
-                                retried: result.retried,
-                            };
-                            self.refuse_compaction_summary(&check, &original_result, &trigger, pre_tokens);
-                            self.pending_cutoff = 0;
-                            self.pending_trigger = None;
-                            return;
-                        }
-                    } else if result.retried
+                    if result.retried
                         && matches!(
                             check.verdict,
                             crate::evidence_fluent::CompactionSummaryVerdict::TooLong { .. }
@@ -1996,6 +1947,15 @@ impl CompactionManager {
                             self.summary_over_ceiling,
                         ));
                     } else {
+                        // Empty text and provider refusals land here with every
+                        // other gate failure and go through the SAME loud refusal
+                        // path (upstream #2089): the summary is not stored and
+                        // `compacted_count` does not advance, so the messages it
+                        // would have covered stay in the model's context. There is
+                        // no mechanical fallback: a generated "the summariser
+                        // produced nothing" document was still a summary nobody
+                        // wrote standing in for the real span, and refusing keeps
+                        // the span itself.
                         self.refuse_compaction_summary(&check, &result, &trigger, pre_tokens);
                         self.pending_cutoff = 0;
                         self.pending_trigger = None;
@@ -3261,51 +3221,6 @@ pub async fn build_transfer_compaction_state(
         summarizer: Some(result.summarizer.to_string()),
         mode: None,
     }))
-}
-
-/// Build a mechanical fallback summary when the model produced nothing usable.
-///
-/// Preserves the prior summary (constraints) verbatim and records plainly
-/// that the model produced no summary, plus emergency hints from the span,
-/// so no compaction ends with messages gone and nothing recording what
-/// they contained.
-fn build_empty_summary_fallback(
-    previous: Option<&str>,
-    result: &CompactionResult,
-    span: &[Message],
-    token_budget: usize,
-    pre_tokens: u64,
-) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(prev) = previous
-        && !prev.trim().is_empty()
-    {
-        parts.push(prev.to_string());
-    }
-    parts.push("## Summary".to_string());
-    parts.push("- **Task:** (summariser produced no usable summary)".to_string());
-    parts.push(
-        "- **Current state:** mechanical fallback recorded; the prior summary and \
-         tool/file hints below are preserved. Treat this compaction as lossy."
-            .to_string(),
-    );
-    parts.push("- **Decisions:** see prior summary above (if any).".to_string());
-    parts.push("- **Discoveries:** see prior summary above (if any).".to_string());
-    parts.push("- **Failed attempts:** summariser returned an empty or unusable response.".to_string());
-    parts.push(
-        "- **Next steps:** re-read relevant files before acting; do not trust this compaction as complete."
-            .to_string(),
-    );
-    parts.push(format!(
-        "**[No summary produced]**: the summariser ({}) returned an empty or unusable response. \
-         Span: {} chars over {} messages.",
-        result.summarizer, result.span_chars, result.summarized_messages
-    ));
-    let emergency = build_emergency_summary_text(None, result.summarized_messages, pre_tokens, token_budget, span);
-    if !emergency.trim().is_empty() {
-        parts.push(emergency);
-    }
-    parts.join("\n\n")
 }
 
 /// May this process append refusal diagnostics to the on-disk log directory?
