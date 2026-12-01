@@ -1306,7 +1306,7 @@ impl Agent {
 
                 match result {
                     Ok(output) => {
-                        let mut output = cap_tool_output_for_history(&tc.name, output);
+                        let output = cap_tool_output_for_history(&tc.name, output);
                         Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
                             session_id: self.session.id.clone(),
                             message_id: message_id.clone(),
@@ -1332,11 +1332,6 @@ impl Agent {
                             println!("{}", preview.lines().next().unwrap_or("(done)"));
                         }
 
-                        // Model-facing dedup only: the user-facing preview/trace
-                        // above already saw the full body.
-                        output.output =
-                            self.tool_result_dedup
-                                .observe(&tc.id, &tc.name, &output.output);
                         let blocks = tool_output_to_content_blocks(tc.id, output);
                         self.add_message_with_duration(
                             Role::User,

@@ -45,8 +45,6 @@ pub use jcode_compaction_core::{
     compress::tool_compress_enabled, compress::is_compressible_tool, compress::is_repetition_heavy,
     compress::COMPRESS_HEAD_LINES, compress::COMPRESS_TAIL_LINES, compress::COMPRESS_MIN_CHARS,
     compress::COMPRESS_MIN_LINES, compress::COMPRESS_MIN_REPEAT_COUNT,
-    // Session-scoped deterministic dedup for repeated tool results.
-    compress::ToolResultDedup, compress::dedup_reference,
 };
 
 /// Poll interval for the bounded waits that watch an in-flight compaction.

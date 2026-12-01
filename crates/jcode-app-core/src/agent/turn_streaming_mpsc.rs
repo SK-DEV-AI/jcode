@@ -1834,11 +1834,6 @@ impl Agent {
                     // For native tools, ignore SDK errors and execute locally
                     if !(is_native_tool && sdk_is_error) {
                         let sdk_content = cap_sdk_tool_content_for_history(&tc.name, sdk_content);
-                        let sdk_content = self.tool_result_dedup.observe(
-                            &tc.id,
-                            &tc.name,
-                            &sdk_content,
-                        );
                         self.add_message(
                             Role::User,
                             vec![ContentBlock::ToolResult {
@@ -1954,7 +1949,7 @@ impl Agent {
 
                     match result {
                         Ok(output) => {
-                            let mut output = cap_tool_output_for_history(&tc.name, output);
+                            let output = cap_tool_output_for_history(&tc.name, output);
                             let _ = event_tx.send(ServerEvent::ToolDone {
                                 id: tc.id.clone(),
                                 name: tc.name.clone(),
@@ -1977,13 +1972,6 @@ impl Agent {
                                 });
                             }
 
-                            // Model-facing dedup only: ToolDone and side-pane
-                            // images above already carry the full body.
-                            output.output = self.tool_result_dedup.observe(
-                                &tc.id,
-                                &tc.name,
-                                &output.output,
-                            );
                             let blocks = tool_output_to_content_blocks(tc.id.clone(), output);
                             self.add_message_with_duration(
                                 Role::User,
