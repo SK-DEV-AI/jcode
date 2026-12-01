@@ -381,6 +381,10 @@ pub struct Agent {
     tool_result_ids: HashSet<String>,
     /// Number of stored session messages already indexed for missing tool-output repair.
     tool_output_scan_index: usize,
+    /// Session-scoped dedup for byte-identical tool results. Deterministic, so
+    /// rebuilds from the transcript reproduce the same references after resume
+    /// or compaction. Disabled unless `JCODE_TOOL_COMPRESS` is on.
+    tool_result_dedup: crate::compaction::ToolResultDedup,
     /// Soft interrupt queue: messages to inject at next safe point without cancelling
     /// Uses std::sync::Mutex so it can be accessed without async, even while agent is processing
     soft_interrupt_queue: SoftInterruptQueue,
@@ -655,6 +659,7 @@ impl Agent {
             tool_call_ids: HashSet::new(),
             tool_result_ids: HashSet::new(),
             tool_output_scan_index: 0,
+            tool_result_dedup: crate::compaction::ToolResultDedup::new(),
             soft_interrupt_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
             background_tool_signal: InterruptSignal::new(),
             graceful_shutdown: InterruptSignal::new(),
@@ -1742,14 +1747,29 @@ impl Agent {
 
         let scan_start = self.tool_output_scan_index;
         let mut new_result_ids = Vec::new();
+        // Bytes of newly scanned results, so the session dedup manager can be
+        // seeded from the transcript after resume (deterministic replay).
+        let mut new_results: Vec<(String, String, String)> = Vec::new();
+        let mut tool_use_names: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         let mut assistant_tool_uses: Vec<(usize, Vec<String>)> = Vec::new();
 
         for (index, msg) in self.session.messages.iter().enumerate().skip(scan_start) {
             match msg.role {
                 Role::User => {
                     for block in &msg.content {
-                        if let ContentBlock::ToolResult { tool_use_id, .. } = block {
+                        if let ContentBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            ..
+                        } = block
+                        {
                             new_result_ids.push(tool_use_id.clone());
+                            let name = tool_use_names
+                                .get(tool_use_id)
+                                .cloned()
+                                .unwrap_or_else(|| "unknown".to_string());
+                            new_results.push((tool_use_id.clone(), name, content.clone()));
                         }
                     }
                 }
@@ -1758,7 +1778,10 @@ impl Agent {
                         .content
                         .iter()
                         .filter_map(|block| match block {
-                            ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                            ContentBlock::ToolUse { id, name, .. } => {
+                                tool_use_names.insert(id.clone(), name.clone());
+                                Some(id.clone())
+                            }
                             _ => None,
                         })
                         .collect::<Vec<_>>();
@@ -1770,6 +1793,9 @@ impl Agent {
         }
 
         self.tool_result_ids.extend(new_result_ids);
+        for (id, name, content) in new_results {
+            self.tool_result_dedup.observe(&id, &name, &content);
+        }
 
         let mut missing_repairs: Vec<(usize, Vec<String>)> = Vec::new();
         for (index, tool_uses) in assistant_tool_uses {
@@ -1841,6 +1867,45 @@ impl Agent {
         self.tool_call_ids.clear();
         self.tool_result_ids.clear();
         self.tool_output_scan_index = 0;
+        self.tool_result_dedup.clear();
+    }
+
+    /// Rebuild session dedup state from the current transcript. Used after a
+    /// compaction, where old references may point at messages the rewrite
+    /// removed; replaying the surviving transcript restores exactly the same
+    /// deterministic references the live session emitted.
+    fn rebuild_tool_result_dedup(&mut self) {
+        let Self {
+            session,
+            tool_result_dedup,
+            ..
+        } = self;
+        tool_result_dedup.clear();
+        let mut names: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for msg in &session.messages {
+            for block in &msg.content {
+                if let ContentBlock::ToolUse { id, name, .. } = block {
+                    names.insert(id.clone(), name.clone());
+                }
+            }
+        }
+        for msg in &session.messages {
+            for block in &msg.content {
+                if let ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } = block
+                {
+                    let name = names
+                        .get(tool_use_id)
+                        .map(String::as_str)
+                        .unwrap_or("unknown");
+                    tool_result_dedup.observe(tool_use_id, name, content);
+                }
+            }
+        }
     }
 
     pub fn session_id(&self) -> &str {

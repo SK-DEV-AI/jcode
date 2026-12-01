@@ -37,6 +37,10 @@ impl Agent {
         // no-compaction path; hysteresis still prevents double-fire within a
         // regime (band only moves upward until the next reset).
         self.last_pressure_band = 0;
+        // The rewrite may have dropped tool results that earlier references
+        // pointed at; replay the surviving transcript into the dedup manager
+        // so every reference still names a live message.
+        self.rebuild_tool_result_dedup();
     }
 
     pub fn poll_compaction_completion_event(&mut self) -> Option<CompactionEvent> {
