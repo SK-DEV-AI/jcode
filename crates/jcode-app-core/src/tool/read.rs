@@ -10,6 +10,11 @@ use std::path::Path;
 
 const DEFAULT_LIMIT: usize = 5000;
 const MAX_LINE_LEN: usize = 2000;
+/// Character cap for `mode: "outline"` output (~5k tokens of dense ASCII).
+/// A directory outline is navigation, not content: it must not be able to
+/// spend a whole read's worth of context on a large tree.
+const DEFAULT_OUTLINE_CHARS: usize = 20_000;
+const MAX_OUTLINE_CHARS: usize = 200_000;
 
 pub struct ReadTool;
 
@@ -31,6 +36,27 @@ struct ReadInput {
     offset: Option<usize>,
     #[serde(default)]
     limit: Option<usize>,
+    /// `"outline"` (alias `"map"`) returns a file list plus symbol stubs for
+    /// a directory or one file instead of file contents. Omit for a normal
+    /// text/image/PDF read; the default path is byte-for-byte unchanged.
+    #[serde(default)]
+    mode: Option<String>,
+    /// Character cap for `mode: "outline"`. Omit for 20,000.
+    #[serde(default)]
+    max_chars: Option<usize>,
+}
+
+/// Whether the request asks for an outline instead of file bytes. Only an
+/// explicit outline mode takes this path; a missing mode keeps the historical
+/// read behaviour.
+fn is_outline_mode(mode: Option<&str>) -> Result<bool> {
+    match mode {
+        None => Ok(false),
+        Some("outline" | "map") => Ok(true),
+        Some(other) => Err(anyhow::anyhow!(
+            "Unknown read mode `{other}`. Supported modes: \"outline\" (alias \"map\"); omit mode for file contents."
+        )),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,7 +149,7 @@ impl Tool for ReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a file. Supports text files, image files, and PDFs."
+        "Read a file. Supports text files, image files, and PDFs. mode=\"outline\" returns a directory or file outline (file list plus symbol stubs, no bodies)."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -143,6 +169,15 @@ impl Tool for ReadTool {
                 "limit": {
                     "type": "integer",
                     "description": "Max text lines to read. Default 5000."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["outline"],
+                    "description": "\"outline\" (alias \"map\") returns a file list plus symbol stubs for a directory or one file instead of contents. Omit for a normal read."
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "description": "Character cap for mode=\"outline\". Default 20000."
                 }
             }
         })
@@ -167,6 +202,16 @@ impl Tool for ReadTool {
                     suggestions.join(", ")
                 ));
             }
+        }
+
+        // Outline mode: a structural map instead of bytes. Checked after the
+        // existence test (so a missing path errors with the same suggestion
+        // list as a normal read) and before the image/PDF/binary branches
+        // (a directory is none of those). Deliberately does NOT record a read
+        // baseline: the model has not seen the bytes, so a later write must
+        // not compare-and-swap against this call.
+        if is_outline_mode(params.mode.as_deref())? {
+            return execute_outline(path, &params.file_path, params.max_chars).await;
         }
 
         // Check for image files and display in terminal if supported
@@ -313,6 +358,29 @@ fn changed_hunk_count(old: &str, new: &str) -> usize {
 
 #[cfg(test)]
 mod tests;
+
+/// Render `read` mode="outline" for `path`. The walk/parse is cold-work on a
+/// large tree, so it runs off the tokio worker like `repomap` does.
+async fn execute_outline(
+    path: std::path::PathBuf,
+    file_path: &str,
+    max_chars: Option<usize>,
+) -> Result<ToolOutput> {
+    let cap = max_chars
+        .unwrap_or(DEFAULT_OUTLINE_CHARS)
+        .clamp(200, MAX_OUTLINE_CHARS);
+    let target = path.clone();
+    let outline =
+        tokio::task::spawn_blocking(move || jcode_base::repomap::build_outline(&target, cap))
+            .await
+            .map_err(|err| anyhow::anyhow!("outline worker failed: {err}"))?
+            .map_err(|err| anyhow::anyhow!("Cannot outline {file_path}: {err}"))?;
+    let body = format!(
+        "{}\nUse read without mode to fetch file contents.",
+        outline.text
+    );
+    Ok(ToolOutput::new(body).with_title(format!("outline {file_path}")))
+}
 
 fn is_binary_file(path: &Path) -> bool {
     // Check by extension first (no I/O needed)

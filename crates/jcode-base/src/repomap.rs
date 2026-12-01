@@ -620,6 +620,183 @@ pub fn render_map(
     if out.is_empty() { None } else { Some(out) }
 }
 
+/// Files admitted to one outline. A repo-root outline must stay bounded even
+/// before the character cap applies: walking 100k files to discard most of
+/// them is pure latency.
+const MAX_OUTLINE_FILES: usize = 5000;
+/// Smallest character cap an outline accepts; a tiny cap would render only a
+/// header and teach the model nothing.
+const MIN_OUTLINE_CHARS: usize = 200;
+
+/// Rendered `read`-mode outline: a file list with symbol stubs for the
+/// languages the map parses. Bodies are never included.
+#[derive(Debug, Clone)]
+pub struct Outline {
+    pub text: String,
+    /// File blocks that made it into `text`.
+    pub files_listed: usize,
+    /// Files discovered under the target before the cap applied.
+    pub files_total: usize,
+    pub truncated: bool,
+}
+
+/// Walk every file under `root` (not only parsed extensions) for the outline
+/// file list. Same symlink policy as `walk_files`: links are skipped and every
+/// canonical path must stay under the canonical root.
+fn walk_all_files(root: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(canonical_root) = root.canonicalize() else {
+        return;
+    };
+    let mut dirs = vec![canonical_root.clone()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if is_symlink(&path) {
+                continue;
+            }
+            let Ok(canonical) = path.canonicalize() else {
+                continue;
+            };
+            if !canonical.starts_with(&canonical_root) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if canonical.is_dir() {
+                if !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_str()) {
+                    dirs.push(canonical);
+                }
+            } else {
+                out.push(canonical);
+                if out.len() >= MAX_OUTLINE_FILES {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// One file's outline block: `label (N lines)` then `kind name:line` stubs
+/// for parsed languages; the bare label for everything else.
+fn render_outline_block(file: &Path, label: &str) -> String {
+    let mut block = String::new();
+    let (Some(grammar), Some(text)) = (grammar_for(file), read_source_capped(file)) else {
+        block.push_str(label);
+        block.push('\n');
+        return block;
+    };
+    let lines = text.lines().count();
+    let symbols = extract_symbols(&text, grammar, Path::new(""));
+    block.push_str(&format!("{label} ({lines} lines)\n"));
+    for symbol in symbols.iter().take(MAX_SYMBOLS_PER_FILE) {
+        block.push_str(&format!(
+            "  {} {}:{}\n",
+            symbol.kind, symbol.name, symbol.line
+        ));
+    }
+    if symbols.len() > MAX_SYMBOLS_PER_FILE {
+        block.push_str(&format!(
+            "  ... (+{} more symbols)\n",
+            symbols.len() - MAX_SYMBOLS_PER_FILE
+        ));
+    }
+    block
+}
+
+/// Truncate `text` to at most `max_chars` characters on a char boundary.
+/// Returns whether anything was cut.
+fn truncate_at_char_boundary(text: &mut String, max_chars: usize) -> bool {
+    if text.chars().count() <= max_chars {
+        return false;
+    }
+    let byte = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .nth(max_chars)
+        .unwrap_or(text.len());
+    text.truncate(byte);
+    true
+}
+
+fn outline_label(target: &Path) -> String {
+    target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| target.display().to_string())
+}
+
+/// Build a `read`-mode outline for a file or directory: a deterministic file
+/// list with symbol stubs, truncated at `char_cap` characters. Pure: never
+/// writes the repomap cache (a `read` must not create files), never follows a
+/// symlink, and never reads a file over `MAX_FILE_BYTES` for symbols (it is
+/// still listed). Directory entries are sorted by path so repeated calls on an
+/// unchanged tree return byte-identical text.
+pub fn build_outline(target: &Path, char_cap: usize) -> std::io::Result<Outline> {
+    let meta = std::fs::metadata(target)?;
+    let cap = char_cap.max(MIN_OUTLINE_CHARS);
+    if meta.is_file() {
+        let label = outline_label(target);
+        let mut text = render_outline_block(target, &label);
+        let truncated = truncate_at_char_boundary(&mut text, cap);
+        if truncated {
+            text.push_str(&format!(
+                "\n... (character cap {cap} reached; outline truncated)\n"
+            ));
+        }
+        return Ok(Outline {
+            text,
+            files_listed: 1,
+            files_total: 1,
+            truncated,
+        });
+    }
+    if !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a file or directory",
+        ));
+    }
+    let canonical_target = target.canonicalize()?;
+    let mut files = Vec::new();
+    walk_all_files(&canonical_target, &mut files);
+    files.sort();
+    let files_total = files.len();
+    let mut text = format!(
+        "{}: {files_total} files (symbols only)\n",
+        outline_label(&canonical_target)
+    );
+    let mut used = text.chars().count();
+    let mut files_listed = 0usize;
+    let mut truncated = files_total > MAX_OUTLINE_FILES;
+    for file in &files {
+        let rel = file.strip_prefix(&canonical_target).unwrap_or(file);
+        let label = rel.to_string_lossy().into_owned();
+        let block = render_outline_block(file, &label);
+        let block_chars = block.chars().count();
+        if used + block_chars > cap {
+            truncated = true;
+            break;
+        }
+        used += block_chars;
+        text.push_str(&block);
+        files_listed += 1;
+    }
+    if truncated {
+        text.push_str(&format!(
+            "... (+{} more files not shown: character cap {cap} reached)\n",
+            files_total.saturating_sub(files_listed)
+        ));
+    }
+    Ok(Outline {
+        text,
+        files_listed,
+        files_total,
+        truncated,
+    })
+}
+
 /// Build the repo map for `root`. `seeds` are repo-relative path prefixes
 /// (files under discussion) or symbol names (identifiers under discussion),
 /// personalizing the rank. Reference edges plus recent-history co-change
