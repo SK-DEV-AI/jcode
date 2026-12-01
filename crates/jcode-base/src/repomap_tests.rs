@@ -581,3 +581,52 @@ fn empty_tree_yields_no_map() {
     let dir = write_tree(&[("notes.md", "# nothing to parse\n")]);
     assert!(build_map(dir.path(), &[], 2000).is_none());
 }
+
+#[test]
+fn outline_lists_all_files_sorted_and_capped() {
+    let dir = write_tree(&[
+        ("a.py", "def alpha():\n    pass\n"),
+        ("notes.md", "# notes\n"),
+    ]);
+    let full = build_outline(dir.path(), 20_000).expect("outline");
+    assert_eq!(full.files_total, 2);
+    assert_eq!(full.files_listed, 2);
+    assert!(!full.truncated);
+    let body = &full.text;
+    let a = body.find("a.py").expect("a.py listed");
+    let notes = body.find("notes.md").expect("notes.md listed");
+    assert!(a < notes, "sorted by path: {body}");
+    assert!(body.contains("def alpha:1"), "{body}");
+    assert!(!body.contains("pass"), "no bodies: {body}");
+
+    // Enough files that a 200-character budget must cut the listing.
+    for i in 0..40 {
+        std::fs::write(
+            dir.path().join(format!("gen{i:02}.rs")),
+            "pub fn alpha() {}\npub fn beta() {}\n",
+        )
+        .expect("write generated file");
+    }
+    let capped = build_outline(dir.path(), 200).expect("outline");
+    assert!(capped.truncated);
+    assert!(capped.files_listed < capped.files_total);
+    assert!(
+        capped.text.contains("character cap 200 reached"),
+        "{}",
+        capped.text
+    );
+    assert!(capped.text.chars().count() <= 200 + 200, "{}", capped.text);
+}
+
+#[test]
+fn outline_of_a_file_carries_stubs_and_a_missing_path_errors() {
+    let dir = write_tree(&[("lib.rs", "pub struct Engine;\n\npub fn run() {}\n")]);
+    let outline = build_outline(&dir.path().join("lib.rs"), 20_000).expect("outline");
+    assert_eq!(outline.files_total, 1);
+    assert!(outline.text.contains("struct Engine:1"), "{}", outline.text);
+    assert!(outline.text.contains("fn run:3"), "{}", outline.text);
+    assert!(
+        build_outline(&dir.path().join("missing"), 20_000).is_err(),
+        "a missing path must error, not render an empty outline"
+    );
+}

@@ -547,3 +547,140 @@ async fn read_tool_refuses_undecodable_image_without_image_block() {
         output.output
     );
 }
+
+#[tokio::test]
+async fn read_map_outline_lists_directory_symbols_and_is_stable() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(temp.path().join("src")).expect("mkdir");
+    std::fs::write(
+        temp.path().join("src/lib.rs"),
+        "pub struct Engine {}\n\npub fn run() {}\n",
+    )
+    .expect("write rust file");
+    std::fs::write(temp.path().join("README.md"), "# docs\n").expect("write markdown");
+
+    let tool = ReadTool::new();
+    let first = tool
+        .execute(
+            json!({"file_path": ".", "mode": "outline"}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("outline execution should succeed");
+    let second = tool
+        .execute(
+            json!({"file_path": ".", "mode": "outline"}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("outline execution should succeed");
+
+    assert_eq!(
+        first.output, second.output,
+        "an unchanged tree must outline byte-identically"
+    );
+    assert!(first.output.contains("src/lib.rs"), "{}", first.output);
+    assert!(first.output.contains("README.md"), "{}", first.output);
+    assert!(first.output.contains("struct Engine:1"), "{}", first.output);
+    assert!(first.output.contains("fn run:3"), "{}", first.output);
+    assert!(
+        !first.output.contains("pub struct Engine {}"),
+        "outline must never carry file bodies: {}",
+        first.output
+    );
+}
+
+#[tokio::test]
+async fn read_map_outline_respects_the_character_cap() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    for i in 0..40 {
+        std::fs::write(
+            temp.path().join(format!("f{i:02}.rs")),
+            "pub fn alpha() {}\npub fn beta() {}\n",
+        )
+        .expect("write rust file");
+    }
+
+    let output = ReadTool::new()
+        .execute(
+            json!({"file_path": ".", "mode": "outline", "max_chars": 300}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("outline execution should succeed");
+
+    assert!(
+        output.output.contains("character cap 300 reached"),
+        "cap must be announced: {}",
+        output.output
+    );
+    assert!(
+        output.output.chars().count() <= 300 + 200,
+        "cap must bound the outline ({} chars)",
+        output.output.chars().count()
+    );
+    assert!(
+        !output.output.contains("f39.rs"),
+        "the cap must stop the listing: {}",
+        output.output
+    );
+}
+
+#[tokio::test]
+async fn read_map_outline_unknown_path_errors_cleanly() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let err = ReadTool::new()
+        .execute(
+            json!({"file_path": "missing-dir", "mode": "outline"}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect_err("a missing path must error");
+    assert!(
+        err.to_string().contains("File not found: missing-dir"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn read_map_outline_does_not_replace_the_default_read() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(temp.path().join("sample.txt"), "one\ntwo\n").expect("write sample file");
+
+    let output = ReadTool::new()
+        .execute(
+            json!({"file_path": "sample.txt"}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("read execution should succeed");
+
+    assert!(output.output.contains("1\tone"), "{}", output.output);
+    assert!(
+        !output.output.contains("(2 lines)") && !output.output.contains("symbols only"),
+        "a plain read must stay a plain read: {}",
+        output.output
+    );
+}
+
+#[tokio::test]
+async fn read_map_outline_does_not_record_a_read_baseline() {
+    // An outline is navigation, not bytes. Recording it would make a later
+    // `write` compare-and-swap against content the model never saw.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("lib.rs");
+    std::fs::write(&path, "pub fn run() {}\n").expect("write rust file");
+
+    ReadTool::new()
+        .execute(
+            json!({"file_path": "lib.rs", "mode": "outline"}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("outline execution should succeed");
+
+    assert!(
+        crate::tool::file_tracker::last_read("test-session", &path).is_none(),
+        "outline must not seed the compare-and-swap baseline"
+    );
+}
