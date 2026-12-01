@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# ctxnow — the compaction/context numbers for the calling session.
+#
+# Why a script and not a prompt line: a number that changes every turn must sit
+# at the tail of the message stream, and the harness hands the model no counter.
+# The compaction manager already logs every state check
+# (`[compaction/state] … token_budget= … effective_tokens= …`), tagged with the
+# session (`[ses:<id>|prv:…|mod:…]`), so this reads the freshest line for the
+# CURRENT session instead of adding plumbing that would be built-but-unused.
+#
+# The session is `$JCODE_SESSION_ID` (exported into every tool subprocess). If it
+# is not set the script says who the number belongs to rather than pretending.
+#
+# Usage: ctxnow [N] [session-prefix]
+set -uo pipefail
+
+N="${1:-1}"
+WANT="${2:-${JCODE_SESSION_ID:-}}"
+LOG_DIR="${JCODE_LOG_DIR:-$HOME/.jcode/logs}"
+LOG="$(ls -t "$LOG_DIR"/jcode-*.log 2>/dev/null | head -1)"
+if [ -z "${LOG:-}" ]; then
+  echo "ctxnow: no log under $LOG_DIR" >&2
+  exit 1
+fi
+
+filtered() {
+  grep -h '\[compaction/state\]' "$LOG" | if [ -n "$WANT" ]; then grep -F "ses:$WANT" || true; else cat; fi
+}
+
+lines="$(filtered | tail -n "$N")"
+if [ -z "$lines" ]; then
+  if [ -n "$WANT" ]; then
+    echo "ctxnow: no [compaction/state] line for session $WANT in $(basename "$LOG")" >&2
+  else
+    echo "ctxnow: no [compaction/state] line in $(basename "$LOG") yet" >&2
+  fi
+  exit 1
+fi
+
+printf '%s\n' "$lines" | awk '
+{
+  ses = "?"
+  for (i = 1; i <= NF; i++) {
+    if ($i ~ /^\[ses:/) { ses = $i; gsub(/^\[ses:|\|.*$/, "", ses) }
+    split($i, kv, "=")
+    v[kv[1]] = substr($i, length(kv[1]) + 2)
+  }
+  used = v["effective_tokens"] + 0
+  budget = v["token_budget"] + 0
+  pct = (budget > 0) ? (100 * used / budget) : 0
+  printf "%s/%s (%.1f%%) phase=%s active=%s compacted=%s summary=%s ses=%s\n",
+    fmt(used), fmt(budget), pct, v["phase"], v["active_messages"], v["compacted_count"], v["summary_chars"], substr(ses, 1, 18)
+}
+function fmt(n) {
+  if (n >= 1000000) return sprintf("%.2fM", n / 1000000)
+  if (n >= 1000) return sprintf("%.1fk", n / 1000)
+  return sprintf("%d", n)
+}'
