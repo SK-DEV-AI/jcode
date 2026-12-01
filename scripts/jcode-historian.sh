@@ -29,7 +29,11 @@ HEARTBEAT="$STATEDIR/heartbeat"
 QUARANTINE_DIR="$HOME/.jcode/sessions/quarantine"
 
 HIST_SOURCE="${JCODE_HOOK_SOURCE:-close}"
-HIST_TIMEOUT="${JCODE_HISTORIAN_TIMEOUT:-600}"
+# 900, raised 2026-12-01 from 600. Measured: on 2026-11-30 18:54 the tier-1 free
+# model (flint) hit the 600 s cap mid-consolidation, and the OLD code treated a
+# timeout as fatal (return 2), so the run ended with nothing written and the two
+# fallback tiers were never tried. A slow free model must cost its tier, not the run.
+HIST_TIMEOUT="${JCODE_HISTORIAN_TIMEOUT:-900}"
 HIST_MAX_TURNS="${JCODE_HISTORIAN_MAX_TURNS:-6}"
 HIST_STALE_MIN="$(( HIST_TIMEOUT * 2 / 60 ))"
 
@@ -212,12 +216,20 @@ wait_if_paused() {
   done
 }
 
-HIST_MODEL="${JCODE_HISTORIAN_MODEL:-cmdcode2api:reflection/beam:free}"
+# Route tiers, updated 2026-11-30 on the user's order. `reflection/beam:free` is GONE
+# from the gateway (verified 2026-11-29/30: no longer served), and the old
+# `poolside/laguna-s-2.1-free` fallback went with it. The free set is exactly two
+# routes now, and both are used before anything else:
+#   flint first  - 262k window, keeps multi-step consolidation coherent
+#   glyph second - 256k window, stalled once on a long multi-step job, so it is the
+#                  retry tier, not the primary
+# ds-v4.1-flash stays the LAST resort (paid tier) and is only reached when
+# ALLOW_PAID=1. Never reach it by accident: the two free tiers are tried first.
+HIST_MODEL="${JCODE_HISTORIAN_MODEL:-cmdcode2api:recursive/flint-v1.0:free}"
+HIST_FALLBACK_MODEL="${JCODE_HISTORIAN_FALLBACK_MODEL:-cmdcode2api:stealth/glyph-cluster:free}"
 if [ "$ALLOW_PAID" = "0" ]; then
-  HIST_FALLBACK_MODEL="${JCODE_HISTORIAN_FALLBACK_MODEL:-cmdcode2api:poolside/laguna-s-2.1-free}"
-  HIST_LAST_MODEL="${JCODE_HISTORIAN_LAST_MODEL:-cmdcode2api:poolside/laguna-s-2.1-free}"
+  HIST_LAST_MODEL="${JCODE_HISTORIAN_LAST_MODEL:-cmdcode2api:stealth/glyph-cluster:free}"
 else
-  HIST_FALLBACK_MODEL="${JCODE_HISTORIAN_FALLBACK_MODEL:-cmdcode2api:poolside/laguna-s-2.1-free}"
   HIST_LAST_MODEL="${JCODE_HISTORIAN_LAST_MODEL:-cmdcode2api:deepseek/deepseek-v4.1-flash}"
 fi
 HIST_ATTEMPTS="${JCODE_HISTORIAN_ATTEMPTS:-3}"
@@ -256,7 +268,12 @@ START=$(date +%s)
       else
         CODE=$?
       fi
-      [ "$CODE" -eq 124 ] && return 2
+      if [ "$CODE" -eq 124 ]; then
+        # A tier that runs out of wall clock is a tier failure, not a run failure:
+        # report it and let the next tier (free, then paid last resort) try.
+        hlog "tier-timeout model=$model dur=${RUN_TIMEOUT}s attempt=$i/$tries $V2TAG"
+        return 1
+      fi
       [ "$i" -ge "$tries" ] && return 1
       hlog "retry-attempt n=$i/$tries model=$model exit=$CODE wait=${HIST_RETRY_DELAY}s $V2TAG"
       sleep "$HIST_RETRY_DELAY"
@@ -265,13 +282,9 @@ START=$(date +%s)
   }
   if run_tier "$HIST_MODEL" "$HIST_ATTEMPTS"; then
     :
-  elif [ "$CODE" -eq 124 ]; then
-    :
   else
     hlog "tier-exhausted tier=1 model=$HIST_MODEL attempts=$ATTEMPT last_exit=$CODE -> $HIST_FALLBACK_MODEL $V2TAG"
     if run_tier "$HIST_FALLBACK_MODEL" "$HIST_ATTEMPTS"; then
-      :
-    elif [ "$CODE" -eq 124 ]; then
       :
     else
       if [ "$ALLOW_PAID" = "1" ]; then
