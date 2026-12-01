@@ -56,21 +56,59 @@ pub(super) fn unified(old_path: &str, new_path: &str, old: &str, new: &str) -> S
         .to_string()
 }
 
+fn append_body(output: &mut ToolOutput, text: &str) {
+    output.output.push_str("\n\nFile diff:\n```diff\n");
+    output.output.push_str(text);
+    if !text.is_empty() && !text.ends_with('\n') {
+        output.output.push('\n');
+    }
+    output.output.push_str("```\n");
+}
+
+fn store_metadata(output: &mut ToolOutput, diff: String) {
+    let metadata = output.metadata.get_or_insert_with(|| serde_json::json!({}));
+    metadata["diff"] = serde_json::Value::String(diff);
+}
+
 pub(super) fn attach(mut output: ToolOutput, diff: String) -> ToolOutput {
     // Header-only entries identify known no-ops. No entries means unknown,
     // rather than claiming all requested files had no net changes.
     if diff.is_empty() {
         return output;
     }
-    output.output.push_str("\n\nFile diff:\n```diff\n");
-    output.output.push_str(&diff);
-    if !diff.is_empty() && !diff.ends_with('\n') {
-        output.output.push('\n');
-    }
-    output.output.push_str("```\n");
-    let metadata = output.metadata.get_or_insert_with(|| serde_json::json!({}));
-    metadata["diff"] = serde_json::Value::String(diff);
+    append_body(&mut output, &diff);
+    store_metadata(&mut output, diff);
     output
+}
+
+/// `attach`, but the *text* copy of the diff is capped at `max_lines` lines.
+///
+/// The full diff still goes into the metadata, because that copy is
+/// authoritative for history re-serialization; only the text the model reads
+/// is bounded. Over the cap, the first `max_lines` lines are printed followed by
+/// one line naming the total, so the text is bounded rather than dropped.
+pub(super) fn attach_bounded(mut output: ToolOutput, diff: String, max_lines: usize) -> ToolOutput {
+    if diff.is_empty() {
+        return output;
+    }
+    let text = bound_lines(&diff, max_lines);
+    append_body(&mut output, &text);
+    store_metadata(&mut output, diff);
+    output
+}
+
+fn bound_lines(diff: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = diff.lines().collect();
+    if lines.len() <= max_lines {
+        return diff.to_owned();
+    }
+    let mut text = lines[..max_lines].join("\n");
+    text.push('\n');
+    text.push_str(&format!(
+        "diff omitted, {} lines total; the compact diff above is authoritative\n",
+        lines.len()
+    ));
+    text
 }
 
 #[cfg(test)]
@@ -112,6 +150,34 @@ mod tests {
         assert!(output.output.contains(&format!("```diff\n{diff}```")));
         assert_eq!(output.metadata.unwrap()["diff"], diff);
     }
+    #[test]
+    fn bounded_attach_caps_text_but_keeps_metadata_whole() {
+        let diff = unified("f", "f", "", &(1..=50).map(|n| format!("line {n}\n")).collect::<String>());
+        let total = diff.lines().count();
+        assert!(total > 10, "the synthetic diff must exceed the cap: {total}");
+        let output = attach_bounded(ToolOutput::new("summary"), diff.clone(), 10);
+        assert!(
+            output.output.contains("diff omitted, ")
+                && output.output
+                    .contains(&format!("{total} lines total; the compact diff above is authoritative")),
+            "{}",
+            output.output
+        );
+        let fenced = output.output.split("```diff\n").nth(1).unwrap();
+        let fenced = fenced.split("```").next().unwrap();
+        assert_eq!(fenced.lines().count(), 11, "10 lines + the omission line");
+        // The metadata copy stays whole.
+        assert_eq!(output.metadata.unwrap()["diff"], diff);
+    }
+
+    #[test]
+    fn bounded_attach_leaves_a_short_diff_unchanged() {
+        let diff = unified("f", "f", "old\n", "new\n");
+        let output = attach_bounded(ToolOutput::new("summary"), diff.clone(), 40);
+        assert!(output.output.contains(&format!("```diff\n{diff}```")));
+        assert!(!output.output.contains("diff omitted"));
+    }
+
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn authoritative_diffs_cover_successful_tool_mutations() {

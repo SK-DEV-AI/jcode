@@ -9,6 +9,10 @@ use std::path::Path;
 
 const FILE_TOUCH_PREVIEW_MAX_LINES: usize = 6;
 const FILE_TOUCH_PREVIEW_MAX_BYTES: usize = 240;
+/// Cap on the "File diff:" tail lines in this tool's text result. The
+/// compact `line-old/line+new` diff and the 3-line context above stay
+/// authoritative for the model; the full unified diff still goes to metadata.
+const FILE_DIFF_TEXT_MAX_LINES: usize = 40;
 
 pub struct EditTool;
 
@@ -22,23 +26,37 @@ impl EditTool {
 struct EditInput {
     #[serde(default)]
     intent: Option<String>,
-    #[serde(alias = "path")]
+    // `filePath` is the same argument with a different case; the measured
+    // `missing field file_path` failures were all this shape.
+    #[serde(alias = "path", alias = "filePath")]
     file_path: String,
-    #[serde(default)]
+    // Accept the array, a JSON string containing it, `null`, or absent. See
+    // `serde_coerce::opt_vec_from_array_or_string` for why (measured shape
+    // failures, 2026-11-30 tool-surface report §2).
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_vec_from_array_or_string"
+    )]
     edits: Option<Vec<EditOperation>>,
-    #[serde(default)]
+    #[serde(default, alias = "oldString")]
     old_string: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "newString")]
     new_string: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "replaceAll", deserialize_with = "super::serde_coerce::bool_from_string_or_bool")]
     replace_all: bool,
 }
 
 #[derive(Deserialize, Clone)]
 struct EditOperation {
+    #[serde(alias = "oldString")]
     old_string: String,
+    #[serde(alias = "newString")]
     new_string: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "replaceAll",
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     replace_all: bool,
 }
 
@@ -133,6 +151,13 @@ fn apply_edits(
 
     for (index, edit) in edits.iter().enumerate() {
         if edit.old_string == edit.new_string {
+            // No-op probe: if the file already contains the text, the edit is
+            // already applied, so it is skipped instead of failing. It is NOT
+            // counted as applied, so a call made only of these skips writes
+            // nothing and leaves the CAS baseline untouched (see `execute`).
+            if !edit.new_string.is_empty() && content.contains(&edit.new_string) {
+                continue;
+            }
             failures.push(format!(
                 "{}old_string and new_string must be different",
                 label(index)
@@ -335,6 +360,19 @@ impl Tool for EditTool {
             }
         };
 
+        // Every edit was an `old_string == new_string` probe whose target text
+        // is already on disk. Answer instead of erroring, and deliberately do
+        // NOT write the file or refresh the CAS baseline: refreshing it would
+        // silently disarm the compare-and-swap for a file the model has not
+        // seen in its current state.
+        if applied.is_empty() {
+            return Ok(ToolOutput::new(format!(
+                "Already applied: {} already contains the new_string (old_string == new_string); no change written.",
+                params.file_path
+            ))
+            .with_title(params.file_path.clone()));
+        }
+
         tokio::fs::write(&path, &new_content).await?;
         super::file_tracker::record_write(&ctx.session_id, path.clone(), &new_content);
         super::edit_stats::record(&ctx, &content, &new_content, false).await;
@@ -419,9 +457,10 @@ impl Tool for EditTool {
             &new_content,
         );
 
-        Ok(super::file_diff::attach(
+        Ok(super::file_diff::attach_bounded(
             ToolOutput::new(body).with_title(params.file_path.clone()),
             super::file_diff::unified(&params.file_path, &params.file_path, &content, &new_content),
+            FILE_DIFF_TEXT_MAX_LINES,
         ))
     }
 }
@@ -562,8 +601,9 @@ fn flexible_match_hint(content: &str, old_string: &str, file_path: &str) -> Stri
     )
 }
 
-/// Generate a compact whole-file diff: "42- old" / "42+ new" (max 30 lines)
-fn generate_diff_summary(old: &str, new: &str) -> String {
+/// Generate a compact whole-file diff: "42- old" / "42+ new" (max 30 lines).
+/// Shared with the `read` drift notice so there is one diff renderer.
+pub(super) fn generate_diff_summary(old: &str, new: &str) -> String {
     const MAX_LINES: usize = 30;
     let diff = TextDiff::from_lines(old, new);
     let mut output = String::new();
@@ -765,6 +805,186 @@ mod tests {
             parse(json!({"file_path":"f","old_string":"a"}))
                 .operations()
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn edits_accepts_json_string_array() {
+        // Measured failure in the 2026-11-30 tool-surface sample: models emit
+        // `edits` as a JSON *string* and the call dies on a serde shape error.
+        let params: EditInput = serde_json::from_value(json!({
+            "file_path": "f",
+            "edits": "[{\"old_string\":\"a\",\"new_string\":\"b\"},{\"old_string\":\"c\",\"new_string\":\"d\"}]"
+        }))
+        .expect("edits passed as a JSON string must deserialize");
+        let ops = params.operations().expect("string edits must parse");
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].old_string, "a");
+        assert_eq!(ops[1].new_string, "d");
+    }
+
+    #[test]
+    fn edits_accept_camel_case_aliases() {
+        // Measured failure: 25 `missing field file_path` plus `oldString`-shaped
+        // payloads, all of which are the same argument with a different case.
+        let params: EditInput = serde_json::from_value(json!({
+            "filePath": "f",
+            "edits": [{"oldString": "a", "newString": "b", "replaceAll": true}]
+        }))
+        .expect("camelCase aliases must deserialize");
+        assert_eq!(params.file_path, "f");
+        let ops = params.operations().expect("alias edits must parse");
+        assert_eq!(ops[0].old_string, "a");
+        assert_eq!(ops[0].new_string, "b");
+        assert!(ops[0].replace_all);
+    }
+
+    #[test]
+    fn noop_edit_whose_target_is_absent_still_refuses() {
+        // The refusal that has a real semantic reason must survive 1c.
+        let err = apply_edits("alpha\n", &[op("zzz", "zzz")], "f")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("must be different"),
+            "absent no-op target must still be refused: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn already_applied_noop_answers_without_refreshing_the_baseline() {
+        use crate::tool::Tool as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "alpha\nbeta\n").unwrap();
+
+        // Record a baseline (hash of alpha/beta).
+        crate::tool::read::ReadTool::new()
+            .execute(
+                serde_json::json!({"file_path": "f.txt"}),
+                cas_ctx("s-edit-noop", dir.path()),
+            )
+            .await
+            .unwrap();
+
+        // A sibling moves the file, then this session sends a no-op probe whose
+        // target text is already present on disk.
+        std::fs::write(&file, "alpha\ngamma\n").unwrap();
+        let out = EditTool::new()
+            .execute(
+                serde_json::json!({
+                    "file_path": "f.txt",
+                    "old_string": "gamma",
+                    "new_string": "gamma"
+                }),
+                cas_ctx("s-edit-noop", dir.path()),
+            )
+            .await
+            .expect("an already-applied no-op must answer, not error");
+        assert!(
+            out.output.to_ascii_lowercase().contains("already applied"),
+            "no-op must name the already-applied outcome: {}",
+            out.output
+        );
+
+        // The no-op path must NOT have refreshed the CAS baseline: a following
+        // write is still measured against the pre-move read, so it is refused.
+        let err = crate::tool::write::WriteTool::new()
+            .execute(
+                serde_json::json!({"file_path": "f.txt", "content": "delta\n"}),
+                cas_ctx("s-edit-noop", dir.path()),
+            )
+            .await
+            .expect_err("write after an already-applied no-op must still be CAS-refused");
+        assert!(
+            err.to_string().contains("compare-and-swap"),
+            "no-op must not disarm the CAS: {err}"
+        );
+        // And the no-op must not have rewritten the file.
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "alpha\ngamma\n");
+    }
+
+    #[tokio::test]
+    async fn edit_bounds_the_file_diff_tail_but_keeps_full_metadata() {
+        use crate::tool::Tool as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.txt");
+        let original: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(&file, &original).unwrap();
+
+        let out = EditTool::new()
+            .execute(
+                serde_json::json!({
+                    "file_path": "big.txt",
+                    "old_string": "line",
+                    "new_string": "row",
+                    "replace_all": true
+                }),
+                cas_ctx("s-edit-bound", dir.path()),
+            )
+            .await
+            .unwrap();
+
+        // The appended unified diff is bounded, not dropped...
+        assert!(
+            out.output.contains("File diff:"),
+            "the diff tail must still be present: {}",
+            out.output
+        );
+        assert!(
+            out.output
+                .contains("diff omitted, ") && out.output.contains("lines total; the compact diff above is authoritative"),
+            "an oversized diff must say it was bounded: {}",
+            out.output
+        );
+        // ...to the first 40 lines: headers + @@ + 37 body lines.
+        let fenced = out.output.split("```diff\n").nth(1).unwrap();
+        let fenced = fenced.split("```").next().unwrap();
+        let rendered: Vec<&str> = fenced.lines().collect();
+        assert!(
+            rendered.len() <= 41,
+            "text diff must fit 40 lines plus the omission line: {} lines",
+            rendered.len()
+        );
+        assert!(!fenced.contains("-line 45"), "bounded body: {fenced}");
+
+        // The metadata copy stays complete: it is authoritative for history
+        // re-serialization, so only the text is bounded.
+        let metadata_diff = out.metadata.as_ref().unwrap()["diff"].as_str().unwrap();
+        assert!(
+            metadata_diff.contains("-line 60") && metadata_diff.contains("+row 60"),
+            "metadata diff must stay whole: {metadata_diff}"
+        );
+        assert!(
+            metadata_diff.lines().count() > 40,
+            "the full diff is longer than the text cap"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_keeps_a_small_file_diff_whole() {
+        use crate::tool::Tool as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("small.txt");
+        std::fs::write(&file, "alpha\nbeta\ngamma\n").unwrap();
+
+        let out = EditTool::new()
+            .execute(
+                serde_json::json!({
+                    "file_path": "small.txt",
+                    "old_string": "beta",
+                    "new_string": "delta"
+                }),
+                cas_ctx("s-edit-small", dir.path()),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            out.output.contains("File diff:") && !out.output.contains("diff omitted"),
+            "a small diff must be printed whole: {}",
+            out.output
         );
     }
 

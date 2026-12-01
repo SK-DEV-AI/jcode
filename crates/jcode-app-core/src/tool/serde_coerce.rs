@@ -93,6 +93,53 @@ where
     }
 }
 
+/// Deserialize an optional `Vec<T>` that the model may send either as a real
+/// JSON array or as a JSON *string* containing that array (and, inside the
+/// string, either an array or a single object, which is wrapped). A missing
+/// field, `null`, or an empty string all deserialize to `None`.
+///
+/// Measured failure (2026-11-30 tool-surface report §2): models emit `edits` as
+/// a stringified array and the call dies on `invalid type: string ..., expected
+/// a sequence` — a round trip lost for no semantic reason.
+pub fn opt_vec_from_array_or_string<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    fn parse_items<E: de::Error, T: serde::de::DeserializeOwned>(
+        value: serde_json::Value,
+        context: &str,
+    ) -> Result<Vec<T>, E> {
+        match value {
+            serde_json::Value::Array(_) => {
+                serde_json::from_value(value).map_err(|e| E::custom(format!("{context} is not a valid list: {e}")))
+            }
+            serde_json::Value::Object(_) => serde_json::from_value(value)
+                .map(|item| vec![item])
+                .map_err(|e| E::custom(format!("{context} is not a valid entry: {e}"))),
+            other => Err(E::custom(format!(
+                "{context} must be an array, got {other}"
+            ))),
+        }
+    }
+
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let parsed: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+                de::Error::custom(format!("value passed as a string is not valid JSON: {e}"))
+            })?;
+            parse_items(parsed, "value").map(Some)
+        }
+        other => parse_items(other, "value").map(Some),
+    }
+}
+
 struct BoolOrString;
 
 impl<'de> de::Visitor<'de> for BoolOrString {
@@ -179,6 +226,52 @@ mod tests {
         assert_eq!(d.maybe, Some(7));
         let d: Demo = serde_json::from_value(serde_json::json!({"n": 1, "maybe": 9})).unwrap();
         assert_eq!(d.maybe, Some(9));
+    }
+
+    #[test]
+    fn list_accepts_array_and_json_string() {
+        #[derive(Deserialize)]
+        struct ListDemo {
+            #[serde(default, deserialize_with = "opt_vec_from_array_or_string")]
+            items: Option<Vec<Item>>,
+        }
+        #[derive(Deserialize)]
+        struct Item {
+            name: String,
+        }
+
+        let d: ListDemo = serde_json::from_value(serde_json::json!({
+            "items": [{"name": "a"}, {"name": "b"}]
+        }))
+        .unwrap();
+        assert_eq!(d.items.unwrap().len(), 2);
+
+        let d: ListDemo = serde_json::from_value(serde_json::json!({
+            "items": "[{\"name\": \"a\"}, {\"name\": \"b\"}]"
+        }))
+        .unwrap();
+        assert_eq!(d.items.unwrap()[1].name, "b");
+
+        // A string holding one object is wrapped into a one-entry list.
+        let d: ListDemo = serde_json::from_value(serde_json::json!({
+            "items": "{\"name\": \"solo\"}"
+        }))
+        .unwrap();
+        assert_eq!(d.items.unwrap()[0].name, "solo");
+
+        // Missing, null and empty string are all absent.
+        let d: ListDemo = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(d.items.is_none());
+        let d: ListDemo = serde_json::from_value(serde_json::json!({"items": null})).unwrap();
+        assert!(d.items.is_none());
+        let d: ListDemo = serde_json::from_value(serde_json::json!({"items": ""})).unwrap();
+        assert!(d.items.is_none());
+
+        // Garbage stays an error rather than silently becoming an empty list.
+        let r: Result<ListDemo, _> = serde_json::from_value(serde_json::json!({
+            "items": "not json"
+        }));
+        assert!(r.is_err());
     }
 
     #[test]

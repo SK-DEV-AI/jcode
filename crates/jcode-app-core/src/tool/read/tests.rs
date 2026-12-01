@@ -354,6 +354,124 @@ async fn read_tool_prefers_end_line_over_limit() {
     );
 }
 
+#[tokio::test]
+async fn read_reports_drift_when_the_file_changed_since_the_last_read() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("drift.txt");
+    std::fs::write(&path, "alpha\nbeta\n").expect("write sample file");
+
+    let tool = ReadTool::new();
+    tool.execute(
+        json!({"file_path": "drift.txt"}),
+        make_ctx(temp.path().to_path_buf()),
+    )
+    .await
+    .expect("first read");
+
+    // A sibling (or the user) moves the file.
+    std::fs::write(&path, "alpha\ngamma\n").expect("sibling change");
+
+    let output = tool
+        .execute(
+            json!({"file_path": "drift.txt"}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("second read must still succeed");
+
+    assert!(
+        output
+            .output
+            .starts_with("changed on disk since your last read"),
+        "drift notice must lead the output: {}",
+        output.output
+    );
+    assert!(
+        output.output.contains("1 hunk"),
+        "drift notice must count hunks: {}",
+        output.output
+    );
+    assert!(
+        output.output.contains("2- beta") && output.output.contains("2+ gamma"),
+        "drift notice must reuse the compact diff: {}",
+        output.output
+    );
+    // Additive only: the file is still served.
+    assert!(
+        output.output.contains("2\tgamma"),
+        "read must still return the current bytes: {}",
+        output.output
+    );
+}
+
+#[tokio::test]
+async fn read_drift_notice_counts_separate_hunks() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("hunks.txt");
+    let original: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(&path, &original).expect("write sample file");
+
+    let tool = ReadTool::new();
+    tool.execute(
+        json!({"file_path": "hunks.txt"}),
+        make_ctx(temp.path().to_path_buf()),
+    )
+    .await
+    .expect("first read");
+
+    let moved = original
+        .replace("line 1\n", "first changed\n")
+        .replace("line 20\n", "last changed\n");
+    std::fs::write(&path, moved).expect("sibling change");
+
+    let output = tool
+        .execute(
+            json!({"file_path": "hunks.txt"}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("second read must still succeed");
+
+    assert!(
+        output.output.contains("2 hunk"),
+        "two distant changes are two hunks: {}",
+        output.output
+    );
+}
+
+#[tokio::test]
+async fn read_has_no_drift_notice_when_the_file_did_not_move() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("stable.txt");
+    std::fs::write(&path, "one\ntwo\n").expect("write sample file");
+
+    let tool = ReadTool::new();
+    tool.execute(
+        json!({"file_path": "stable.txt"}),
+        make_ctx(temp.path().to_path_buf()),
+    )
+    .await
+    .expect("first read");
+    let output = tool
+        .execute(
+            json!({"file_path": "stable.txt"}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("second read");
+
+    assert!(
+        !output.output.contains("changed on disk"),
+        "an unmoved file must produce no drift notice: {}",
+        output.output
+    );
+    assert!(
+        output.output.starts_with("    1\tone"),
+        "output shape must be unchanged when there is no drift: {}",
+        output.output
+    );
+}
+
 fn tiny_bmp_bytes() -> Vec<u8> {
     // 2x2 24-bit BMP, rows padded to 4 bytes.
     let row: [u8; 8] = [0, 0, 255, 0, 255, 0, 0, 0];
