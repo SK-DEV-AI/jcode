@@ -2220,6 +2220,7 @@ pub(in crate::tui::app) fn handle_server_event(
                 app.kv_cache.kv_cache_turn_number = None;
                 app.kv_cache.kv_cache_turn_call_index = 0;
                 app.kv_cache.kv_cache_miss_samples.clear();
+                app.kv_cache.kv_cache_tail.reset();
                 if !preserve_startup_send {
                     app.processing_started = None;
                     app.clear_visible_turn_started();
@@ -3062,14 +3063,22 @@ pub(in crate::tui::app) fn handle_server_event(
             // redraw happens.
             true
         }
+        // Upstream's version of this arm also updates the picker's model from a
+        // `model` field on the event. Our `ServerEvent::ReasoningEffortChanged`
+        // does not carry that field (it carries `id`), so the model update is
+        // dropped rather than widening the event enum and the server for a
+        // header-cache nicety. Everything else from that commit is kept.
         ServerEvent::ReasoningEffortChanged { effort, error, .. } => {
             if let Some(err) = error {
                 app.push_display_message(DisplayMessage::error(format!(
                     "Failed to set effort: {}",
                     err
                 )));
+                false
             } else {
                 app.remote_reasoning_effort = effort.clone();
+                app.invalidate_model_picker_cache();
+                app.persist_remote_header_hint();
                 let label = effort
                     .as_deref()
                     .map(app_mod::effort_display_label)
@@ -3079,8 +3088,8 @@ pub(in crate::tui::app) fn handle_server_event(
                     label
                 )));
                 app.set_status_notice(format!("Effort: {}", label));
+                true
             }
-            false
         }
         ServerEvent::ServiceTierChanged {
             service_tier,
