@@ -167,6 +167,15 @@ impl Tool for ApplyPatchTool {
                     }
                     tokio::fs::write(&resolved, contents).await?;
                     super::file_tracker::record_write(&ctx.session_id, resolved.clone(), contents);
+                    if !existed || old.is_some() {
+                        super::edit_journal::record(
+                            &ctx,
+                            resolved.clone(),
+                            if existed { old.clone() } else { None },
+                            Some(contents.clone()),
+                        )
+                        .await;
+                    }
                     super::edit_stats::record(
                         &ctx,
                         old.as_deref().unwrap_or(""),
@@ -211,6 +220,18 @@ impl Tool for ApplyPatchTool {
                     let old_contents = old.as_deref().unwrap_or("");
                     if tokio::fs::remove_file(&resolved).await.is_ok() {
                         super::file_tracker::record_changed(&ctx.session_id, resolved.clone());
+                        // A deleted file with no readable previous content has
+                        // nothing restorable; skip it rather than journaling a
+                        // wrong "did not exist" state.
+                        if let Some(old_contents) = old.clone() {
+                            super::edit_journal::record(
+                                &ctx,
+                                resolved.clone(),
+                                Some(old_contents),
+                                None,
+                            )
+                            .await;
+                        }
                         super::edit_stats::record(&ctx, old_contents, "", old.is_none()).await;
                         let diff = generate_diff_summary(old_contents, "");
                         publish_file_touch(
@@ -281,8 +302,24 @@ impl Tool for ApplyPatchTool {
                                 }
                                 tokio::fs::write(&dest_resolved, &new_contents).await?;
                                 super::file_tracker::record_write(&ctx.session_id, dest_resolved.clone(), &new_contents);
+                                if !dest_existed || dest_old.is_some() {
+                                    super::edit_journal::record(
+                                        &ctx,
+                                        dest_resolved.clone(),
+                                        dest_old.clone(),
+                                        Some(new_contents.clone()),
+                                    )
+                                    .await;
+                                }
                                 if tokio::fs::remove_file(&resolved).await.is_ok() {
                                     super::file_tracker::record_changed(&ctx.session_id, resolved.clone());
+                                    super::edit_journal::record(
+                                        &ctx,
+                                        resolved.clone(),
+                                        Some(old_contents.clone()),
+                                        None,
+                                    )
+                                    .await;
                                     super::edit_stats::record(
                                         &ctx,
                                         &old_contents,
@@ -360,6 +397,13 @@ impl Tool for ApplyPatchTool {
                                 }
                                 tokio::fs::write(&resolved, &new_contents).await?;
                                 super::file_tracker::record_write(&ctx.session_id, resolved.clone(), &new_contents);
+                                super::edit_journal::record(
+                                    &ctx,
+                                    resolved.clone(),
+                                    Some(old_contents.clone()),
+                                    Some(new_contents.clone()),
+                                )
+                                .await;
                                 super::edit_stats::record(
                                     &ctx,
                                     &old_contents,

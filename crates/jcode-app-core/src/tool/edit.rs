@@ -375,6 +375,13 @@ impl Tool for EditTool {
 
         tokio::fs::write(&path, &new_content).await?;
         super::file_tracker::record_write(&ctx.session_id, path.clone(), &new_content);
+        super::edit_journal::record(
+            &ctx,
+            path.clone(),
+            Some(content.clone()),
+            Some(new_content.clone()),
+        )
+        .await;
         super::edit_stats::record(&ctx, &content, &new_content, false).await;
 
         let intent = params
