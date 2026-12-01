@@ -24,7 +24,10 @@ if [ -z "${LOG:-}" ]; then
 fi
 
 filtered() {
-  grep -h '\[compaction/state\]' "$LOG" | if [ -n "$WANT" ]; then grep -F "ses:$WANT" || true; else cat; fi
+  # The log tag truncates the id (`[ses:session_ant_17893176|prv:…]`), so match on
+  # the tag length, not the full id, or nothing ever matches.
+  local key="${WANT:0:20}"
+  grep -h '\[compaction/state\]' "$LOG" | if [ -n "$key" ]; then grep -F "ses:$key" || true; else cat; fi
 }
 
 lines="$(filtered | tail -n "$N")"
