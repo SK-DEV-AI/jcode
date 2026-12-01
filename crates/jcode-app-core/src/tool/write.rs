@@ -97,6 +97,18 @@ impl Tool for WriteTool {
         // Write the file
         tokio::fs::write(&path, &params.content).await?;
         super::file_tracker::record_write(&ctx.session_id, path.clone(), &params.content);
+        // An existing file we could not read as UTF-8 has no restorable
+        // previous state, so it is not journaled rather than journaled as
+        // "did not exist" (which would make undo delete the file).
+        if !existed || old_content.is_some() {
+            super::edit_journal::record(
+                &ctx,
+                path.clone(),
+                if existed { old_content.clone() } else { None },
+                Some(params.content.clone()),
+            )
+            .await;
+        }
         super::edit_stats::record(
             &ctx,
             old_content.as_deref().unwrap_or(""),

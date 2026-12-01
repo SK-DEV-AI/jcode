@@ -22,6 +22,7 @@ mod desktop_selfdev;
 mod discover;
 mod discover_secrets;
 mod edit;
+mod edit_journal;
 mod edit_stats;
 mod feedback;
 mod file_diff;
@@ -50,6 +51,7 @@ pub(crate) mod session_search_index;
 mod side_panel;
 mod skill;
 mod todo;
+mod undo;
 mod user_response;
 mod webfetch;
 mod websearch;
@@ -446,6 +448,7 @@ impl Registry {
             );
             Self::insert_tool_timed(&mut m, &mut timings, "panel", panel::PanelTool::new);
             Self::insert_tool_timed(&mut m, &mut timings, "edit", edit::EditTool::new);
+            Self::insert_tool_timed(&mut m, &mut timings, "undo", undo::UndoTool::new);
             // `multiedit` merged into `edit`, and `patch` into `apply_patch`.
             // Both old names still resolve through `resolve_tool_name`.
             Self::insert_tool_timed(

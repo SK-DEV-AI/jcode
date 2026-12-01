@@ -437,6 +437,13 @@ impl PreparedPatch {
         } else {
             tokio::fs::remove_file(&self.path).await?;
         }
+        super::edit_journal::record(
+            ctx,
+            self.path.clone(),
+            self.old.clone(),
+            self.new.clone(),
+        )
+        .await;
         let old = self.old.as_deref().unwrap_or("");
         let new = self.new.as_deref().unwrap_or("");
         super::edit_stats::record(ctx, old, new, false).await;
