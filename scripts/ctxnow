@@ -1,61 +1,59 @@
 #!/usr/bin/env bash
-# ctxnow — the compaction/context numbers for the calling session.
+# ctxnow — the context numbers for the CALLING session, from the daemon log.
 #
-# Why a script and not a prompt line: a number that changes every turn must sit
-# at the tail of the message stream, and the harness hands the model no counter.
-# The compaction manager already logs every state check
-# (`[compaction/state] … token_budget= … effective_tokens= …`), tagged with the
-# session (`[ses:<id>|prv:…|mod:…]`), so this reads the freshest line for the
-# CURRENT session instead of adding plumbing that would be built-but-unused.
+# Two denominators, both real, which is why the UI and this can disagree:
+#   * the compaction budget: `[compaction] max_context_tokens`, the ceiling the
+#     harness compacts against (500k here, or the model window when smaller);
+#   * the model window: what the provider accepts (1M for the deepseek route).
+# A UI that shows "27% of 1M" and a budget line that shows "54% of 500k" are
+# describing the same 270k tokens. This prints the budget share and the raw count.
 #
-# The session is `$JCODE_SESSION_ID` (exported into every tool subprocess). If it
-# is not set the script says who the number belongs to rather than pretending.
+# Source order (freshest wins):
+#   1. `API call complete … (input=N …)` — every request, so this is live.
+#   2. `[compaction/state] … effective_tokens=N token_budget=N` — only on checks.
+#   3. `[compaction/outcome] … pre_tokens=N post_tokens=N` — only on compactions.
+# The session is `$JCODE_SESSION_ID`, matched against the log's TRUNCATED tag
+# (`[ses:session_ant_17893176|…]`); matching the full id never matches.
 #
-# Usage: ctxnow [N] [session-prefix]
+# Usage: ctxnow [session-prefix]
 set -uo pipefail
 
-N="${1:-1}"
-WANT="${2:-${JCODE_SESSION_ID:-}}"
+WANT="${1:-${JCODE_SESSION_ID:-}}"
+KEY="${WANT:0:20}"
 LOG_DIR="${JCODE_LOG_DIR:-$HOME/.jcode/logs}"
 LOG="$(ls -t "$LOG_DIR"/jcode-*.log 2>/dev/null | head -1)"
-if [ -z "${LOG:-}" ]; then
-  echo "ctxnow: no log under $LOG_DIR" >&2
-  exit 1
-fi
+[ -n "${LOG:-}" ] || { echo "ctxnow: no log under $LOG_DIR" >&2; exit 1; }
 
-filtered() {
-  # The log tag truncates the id (`[ses:session_ant_17893176|prv:…]`), so match on
-  # the tag length, not the full id, or nothing ever matches.
-  local key="${WANT:0:20}"
-  grep -h '\[compaction/state\]' "$LOG" | if [ -n "$key" ]; then grep -F "ses:$key" || true; else cat; fi
-}
+mine() { if [ -n "$KEY" ]; then grep -F "ses:$KEY" "$LOG" || true; else cat "$LOG"; fi; }
 
-lines="$(filtered | tail -n "$N")"
-if [ -z "$lines" ]; then
-  if [ -n "$WANT" ]; then
-    echo "ctxnow: no [compaction/state] line for session $WANT in $(basename "$LOG")" >&2
+budget="$(mine | grep -o 'token_budget=[0-9]*' | tail -1 | cut -d= -f2)"
+[ -n "${budget:-}" ] || budget=0
+
+api="$(mine | grep 'API call complete' | tail -1)"
+if [ -n "$api" ]; then
+  ts="$(printf '%s' "$api" | sed -n 's/^\[\([^]]*\)\].*/\1/p')"
+  used="$(printf '%s' "$api" | grep -o 'input=[0-9]*' | cut -d= -f2)"
+  if [ "$budget" -gt 0 ] 2>/dev/null; then
+    pct="$(awk -v u="$used" -v b="$budget" 'BEGIN{printf "%.1f", 100*u/b}')"
+    echo "${used} tokens, ${pct}% of the ${budget} compaction budget (last request ${ts})"
   else
-    echo "ctxnow: no [compaction/state] line in $(basename "$LOG") yet" >&2
+    echo "${used} tokens (no compaction budget logged yet; last request ${ts})"
   fi
-  exit 1
+  exit 0
 fi
 
-printf '%s\n' "$lines" | awk '
-{
-  ses = "?"
-  for (i = 1; i <= NF; i++) {
-    if ($i ~ /^\[ses:/) { ses = $i; gsub(/^\[ses:|\|.*$/, "", ses) }
-    split($i, kv, "=")
-    v[kv[1]] = substr($i, length(kv[1]) + 2)
-  }
-  used = v["effective_tokens"] + 0
-  budget = v["token_budget"] + 0
-  pct = (budget > 0) ? (100 * used / budget) : 0
-  printf "%s/%s (%.1f%%) phase=%s active=%s compacted=%s summary=%s ses=%s\n",
-    fmt(used), fmt(budget), pct, v["phase"], v["active_messages"], v["compacted_count"], v["summary_chars"], substr(ses, 1, 18)
-}
-function fmt(n) {
-  if (n >= 1000000) return sprintf("%.2fM", n / 1000000)
-  if (n >= 1000) return sprintf("%.1fk", n / 1000)
-  return sprintf("%d", n)
-}'
+state="$(mine | grep -E '\[compaction/(state|outcome)\]' | tail -1)"
+if [ -n "$state" ]; then
+  ts="$(printf '%s' "$state" | sed -n 's/^\[\([^]]*\)\].*/\1/p')"
+  if printf '%s' "$state" | grep -q '\[compaction/outcome\]'; then
+    printf 'post-compaction %s tokens (of %s budget), last compaction %s\n' \
+      "$(printf '%s' "$state" | grep -o 'post_tokens=[0-9]*' | cut -d= -f2)" "$budget" "$ts"
+  else
+    printf '%s tokens (of %s budget), last check %s — may be older than the last request\n' \
+      "$(printf '%s' "$state" | grep -o 'effective_tokens=[0-9]*' | cut -d= -f2)" "$budget" "$ts"
+  fi
+  exit 0
+fi
+
+echo "ctxnow: no usage line for session ${WANT:-<unset>} in $(basename "$LOG")" >&2
+exit 1
