@@ -874,10 +874,13 @@ fn create_transfer_child_session(
     compaction: Option<crate::session::StoredCompactionState>,
 ) -> anyhow::Result<(String, String)> {
     let mut todos = crate::todo::load_todos(parent_session_id).unwrap_or_default();
-    // Background tasks belong to the source session. A fresh session must
-    // reassess those results, not inherit foreign task IDs or their wakes.
+    // Background tasks and worker ownership belong to the source session's
+    // live links. A fresh session must reassess those results and dispatch its
+    // own lanes, not inherit foreign task IDs, wakes, or an owner that only
+    // exists in the parent process.
     for todo in &mut todos {
         todo.waiting_on.clear();
+        todo.assigned_to = None;
     }
     let mut child = Session::create(Some(parent_session_id.to_string()), None);
     child.messages.clear();
@@ -897,6 +900,10 @@ fn create_transfer_child_session(
     child.status = crate::session::SessionStatus::Closed;
     child.save()?;
     crate::todo::save_todos(&child.id, &todos)?;
+    // The plan and its goal assessments live in separate files, so copying
+    // only the todo list would drop the title, intent and feedback loops.
+    crate::todo::save_plan(&child.id, &crate::todo::load_plan(parent_session_id)?)?;
+    crate::todo::save_goals(&child.id, &crate::todo::load_goals(parent_session_id)?)?;
     Ok((child.id.clone(), child.display_name().to_string()))
 }
 

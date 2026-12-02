@@ -399,6 +399,67 @@ fn transfer_preserves_system_prompt_including_empty_override() {
 }
 
 #[test]
+fn transfer_copies_plan_and_goals_and_clears_worker_ownership() {
+    let _guard = crate::storage::lock_test_env();
+    let _home = SplitTestHome::new();
+    let parent = crate::session::Session::create(None, None);
+    crate::todo::save_todos(
+        &parent.id,
+        &[crate::todo::TodoItem {
+            id: "validate".into(),
+            content: "Validate source build".into(),
+            status: "pending".into(),
+            waiting_on: vec!["parent-build".into()],
+            assigned_to: Some("session_fox".into()),
+            ..Default::default()
+        }],
+    )
+    .unwrap();
+    crate::todo::save_plan(
+        &parent.id,
+        &crate::todo::TodoPlan {
+            user_intention: Some("Keep the plan in the copy".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    crate::todo::save_goals(
+        &parent.id,
+        &[crate::todo::TodoGoal {
+            group: Some("validate".into()),
+            feedback_loop: Some("cargo test -p jcode-app-core transfer_".into()),
+            ..Default::default()
+        }],
+    )
+    .unwrap();
+
+    let (child_id, _) = create_transfer_child_session(&parent.id, &parent, None)
+        .expect("create transfer session");
+
+    let child_todos = crate::todo::load_todos(&child_id).unwrap();
+    assert_eq!(child_todos.len(), 1);
+    assert!(child_todos[0].waiting_on.is_empty());
+    assert!(child_todos[0].assigned_to.is_none());
+
+    let child_plan = crate::todo::load_plan(&child_id).unwrap();
+    assert_eq!(
+        child_plan.user_intention.as_deref(),
+        Some("Keep the plan in the copy")
+    );
+    let child_goals = crate::todo::load_goals(&child_id).unwrap();
+    assert_eq!(child_goals.len(), 1);
+    assert_eq!(
+        child_goals[0].feedback_loop.as_deref(),
+        Some("cargo test -p jcode-app-core transfer_")
+    );
+
+    // The parent's ownership and dependencies are untouched.
+    let parent_todos = crate::todo::load_todos(&parent.id).unwrap();
+    assert_eq!(parent_todos[0].waiting_on, ["parent-build"]);
+    assert_eq!(parent_todos[0].assigned_to.as_deref(), Some("session_fox"));
+}
+
+#[test]
 fn split_corrupt_persisted_parent_is_not_hidden_by_live_fallback() {
     let _guard = crate::storage::lock_test_env();
     let _home = SplitTestHome::new();
