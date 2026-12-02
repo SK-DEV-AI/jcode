@@ -22,9 +22,17 @@ WANT="${1:-${JCODE_SESSION_ID:-}}"
 KEY="${WANT:0:20}"
 LOG_DIR="${JCODE_LOG_DIR:-$HOME/.jcode/logs}"
 LOG="$(ls -t "$LOG_DIR"/jcode-*.log 2>/dev/null | head -1)"
+PREV="$(ls -t "$LOG_DIR"/jcode-*.log 2>/dev/null | sed -n 2p)"
 [ -n "${LOG:-}" ] || { echo "ctxnow: no log under $LOG_DIR" >&2; exit 1; }
 
-mine() { if [ -n "$KEY" ]; then grep -F "ses:$KEY" "$LOG" || true; else cat "$LOG"; fi; }
+# Two files, oldest first, so `tail -1` still lands on the newest line: a session that
+# spans midnight has its last request in the newer file and its budget line in the older.
+mine() {
+  for f in "${PREV:-}" "$LOG"; do
+    [ -n "$f" ] || continue
+    if [ -n "$KEY" ]; then grep -F "ses:$KEY" "$f" 2>/dev/null || true; else cat "$f" 2>/dev/null; fi
+  done
+}
 
 budget="$(mine | grep -o 'token_budget=[0-9]*' | tail -1 | cut -d= -f2)"
 [ -n "${budget:-}" ] || budget=0

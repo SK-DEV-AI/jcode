@@ -149,7 +149,7 @@ impl Tool for ReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a file. Supports text files, image files, and PDFs. mode=\"outline\" returns a directory or file outline (file list plus symbol stubs, no bodies)."
+        "Read a file. Supports text files, image files, and PDFs. mode=\"outline\" returns a directory or file outline (file list plus symbol stubs, no bodies); use it before reading many sibling files, or to find which file defines a symbol."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -172,8 +172,8 @@ impl Tool for ReadTool {
                 },
                 "mode": {
                     "type": "string",
-                    "enum": ["outline"],
-                    "description": "\"outline\" (alias \"map\") returns a file list plus symbol stubs for a directory or one file instead of contents. Omit for a normal read."
+                    "enum": ["outline", "map"],
+                    "description": "\"outline\" (alias \"map\") returns a file list plus symbol stubs for a directory or one file instead of contents. Use it before reading many sibling files, or to find which file defines a symbol. Omit for a normal read."
                 },
                 "max_chars": {
                     "type": "integer",

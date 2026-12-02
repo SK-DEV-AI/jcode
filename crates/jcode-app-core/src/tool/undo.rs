@@ -154,7 +154,16 @@ impl Tool for UndoTool {
                     ));
                 }
             }
-            super::edit_journal::remove(&session_id, entry.seq)?;
+            // The restore already happened. A journal-removal failure must not turn
+            // a successful undo into a reported error, or the entry stays and the
+            // next undo CAS-fails against bytes it just wrote. Log it and move on.
+            if let Err(e) = super::edit_journal::remove(&session_id, entry.seq) {
+                crate::logging::warn(&format!(
+                    "[undo] restored {} but could not drop journal entry {}: {e}",
+                    entry.path.display(),
+                    entry.seq
+                ));
+            }
         }
 
         if restored.is_empty() {
