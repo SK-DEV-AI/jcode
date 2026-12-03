@@ -630,3 +630,101 @@ fn outline_of_a_file_carries_stubs_and_a_missing_path_errors() {
         "a missing path must error, not render an empty outline"
     );
 }
+
+#[test]
+fn outline_reuses_the_ranked_map_parse_without_rewriting_disk_cache() {
+    let source = "\npub fn shared_outline_cache_probe() {}\n";
+    let dir = write_tree(&[("warm.rs", source)]);
+    let path = dir.path().join("warm.rs");
+    let before = SYMBOL_PARSE_COUNT.get();
+
+    assert!(build_map(dir.path(), &[], 2_000).is_some());
+    assert_eq!(SYMBOL_PARSE_COUNT.get(), before + 1);
+    let disk_before = fs::read(cache_path(dir.path())).unwrap();
+
+    let outline = build_outline(&path, 20_000).unwrap();
+    assert!(outline.text.contains("warm.rs (2 lines)"));
+    assert!(outline.text.contains("fn shared_outline_cache_probe:2"));
+    assert_eq!(outline.text, build_outline(&path, 20_000).unwrap().text);
+    assert_eq!(
+        SYMBOL_PARSE_COUNT.get(),
+        before + 1,
+        "outline reuses the parse"
+    );
+    assert_eq!(fs::read(cache_path(dir.path())).unwrap(), disk_before);
+
+    let python = dir.path().join("warm.py");
+    fs::write(&python, source).unwrap();
+    let other = build_outline(&python, 20_000).unwrap();
+    assert!(other.text.contains("warm.py (2 lines)"));
+    assert!(!other.text.contains("shared_outline_cache_probe"));
+    assert_eq!(
+        SYMBOL_PARSE_COUNT.get(),
+        before + 2,
+        "another grammar must parse"
+    );
+}
+
+#[test]
+fn cached_outline_reflects_same_size_and_mtime_edits_and_tree_changes() {
+    let dir = write_tree(&[("a.rs", "fn alpha() {}\n"), ("b.rs", "fn other() {}\n")]);
+    let path = dir.path().join("a.rs");
+    let before = file_fingerprint(&path).unwrap();
+    let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+    let first = build_outline(dir.path(), 20_000).unwrap();
+    assert!(first.text.contains("fn alpha:1"));
+    assert!(first.text.contains("fn other:1"));
+
+    fs::write(&path, "fn omega() {}\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    assert_eq!(file_fingerprint(&path), Some(before));
+    fs::rename(dir.path().join("b.rs"), dir.path().join("c.rs")).unwrap();
+    let next = build_outline(dir.path(), 20_000).unwrap();
+    assert!(next.text.contains("fn omega:1"));
+    assert!(!next.text.contains("fn alpha:"));
+    assert!(next.text.contains("c.rs (1 lines)"));
+    assert!(!next.text.contains("b.rs"));
+    assert!(
+        !dir.path().join(".jcode").exists(),
+        "outline is read-only on disk"
+    );
+}
+
+#[test]
+fn parse_cache_evicts_old_entries_by_both_count_and_size() {
+    let mut cache = ParseCache::default();
+    let key = |n: usize| {
+        let mut digest = [0; 32];
+        digest[..std::mem::size_of::<usize>()].copy_from_slice(&n.to_ne_bytes());
+        ("rs", digest)
+    };
+    let tiny = Arc::new(ParsedSource {
+        lines: 0,
+        symbols: vec![],
+    });
+    for i in 0..=MAX_PARSE_CACHE_ENTRIES {
+        cache.insert(key(i), Arc::clone(&tiny));
+    }
+    assert_eq!(cache.entries.len(), MAX_PARSE_CACHE_ENTRIES);
+    assert!(!cache.entries.contains_key(&key(0)));
+
+    let large = Arc::new(ParsedSource {
+        lines: 1,
+        symbols: vec![CachedSymbol {
+            name: "x".repeat(MAX_PARSE_CACHE_BYTES / 2),
+            kind: "fn".into(),
+            line: 1,
+        }],
+    });
+    let i = MAX_PARSE_CACHE_ENTRIES + 1;
+    cache.insert(key(i), Arc::clone(&large));
+    cache.insert(key(i + 1), large);
+    assert_eq!(cache.entries.len(), 1);
+    assert!(cache.entries.contains_key(&key(i + 1)));
+    assert!(cache.bytes <= MAX_PARSE_CACHE_BYTES);
+}

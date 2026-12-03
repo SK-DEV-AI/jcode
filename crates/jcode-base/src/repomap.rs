@@ -6,12 +6,13 @@
 //! an explicit language list (Rust, TypeScript/JavaScript, Python); an
 //! unlisted extension yields no symbols, never a failure. The tool only
 //! registers when `repomap_token_budget > 0`. Cache lives under
-//! `.jcode/cache/repomap.json`, keyed per file by mtime plus size; a stale
-//! file rebuilds alone, never the whole map.
+//! `.jcode/cache/repomap.json` for the ranked map. Both the ranked map and
+//! on-demand outline also share a bounded, in-memory source parse cache.
 
-use std::collections::{HashMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// Token budget default. 0 disables the map entirely (tool unregistered).
 pub const DEFAULT_REPOMAP_TOKEN_BUDGET: usize = 0;
@@ -178,27 +179,109 @@ struct CachedSymbol {
     line: usize,
 }
 
+struct ParsedSource {
+    lines: usize,
+    symbols: Vec<CachedSymbol>,
+}
+
+type ParseKey = (&'static str, [u8; 32]);
+
+// Cap both the parsed data and bookkeeping. Store no source text or paths.
+const MAX_PARSE_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PARSE_CACHE_ENTRIES: usize = MAX_OUTLINE_FILES;
+static PARSE_CACHE: LazyLock<Mutex<ParseCache>> = LazyLock::new(Mutex::default);
+
+#[derive(Default)]
+struct ParseCache {
+    entries: HashMap<ParseKey, Arc<ParsedSource>>,
+    oldest: VecDeque<(ParseKey, usize)>,
+    bytes: usize,
+}
+
+impl ParseCache {
+    fn insert(&mut self, key: ParseKey, parsed: Arc<ParsedSource>) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        let bytes = std::mem::size_of::<ParsedSource>()
+            + parsed.symbols.capacity() * std::mem::size_of::<CachedSymbol>()
+            + parsed
+                .symbols
+                .iter()
+                .map(|sym| sym.name.capacity() + sym.kind.capacity())
+                .sum::<usize>();
+        if bytes > MAX_PARSE_CACHE_BYTES {
+            return;
+        }
+        while self.entries.len() >= MAX_PARSE_CACHE_ENTRIES
+            || self.bytes + bytes > MAX_PARSE_CACHE_BYTES
+        {
+            let (old_key, old_bytes) = self.oldest.pop_front().expect("cache is not empty");
+            self.entries.remove(&old_key);
+            self.bytes -= old_bytes;
+        }
+        self.entries.insert(key, parsed);
+        self.oldest.push_back((key, bytes));
+        self.bytes += bytes;
+    }
+}
+
 fn grammar_for(path: &Path) -> Option<&'static CompiledGrammar> {
     let ext = path.extension()?.to_str()?;
     COMPILED.iter().find(|g| g.extension == ext)
 }
 
-fn extract_symbols(text: &str, grammar: &CompiledGrammar, file: &Path) -> Vec<Symbol> {
+#[cfg(test)]
+std::thread_local! {
+    static SYMBOL_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn extract_symbols(text: &str, grammar: &CompiledGrammar) -> Vec<CachedSymbol> {
+    #[cfg(test)]
+    SYMBOL_PARSE_COUNT.set(SYMBOL_PARSE_COUNT.get() + 1);
     let mut out = Vec::new();
     for (re, kind) in &grammar.definitions {
         for cap in re.captures_iter(text) {
             let Some(name) = cap.get(1) else { continue };
             let line = text[..name.start()].chars().filter(|&c| c == '\n').count() + 1;
-            out.push(Symbol {
+            out.push(CachedSymbol {
                 name: name.as_str().to_string(),
                 kind: kind.to_string(),
                 line,
-                file: file.to_path_buf(),
             });
         }
     }
     out.sort_by_key(|s| s.line);
     out
+}
+
+fn parse_source(text: &str, grammar: &CompiledGrammar) -> Arc<ParsedSource> {
+    // Validate the bytes actually read, not a timestamp which an editor or
+    // checkout can preserve across a same-size rewrite.
+    let key = (grammar.extension, Sha256::digest(text.as_bytes()).into());
+    let lock = || PARSE_CACHE.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(hit) = lock().entries.get(&key).cloned() {
+        return hit;
+    }
+    // Neither filesystem I/O nor parsing holds the cache lock.
+    let parsed = Arc::new(ParsedSource {
+        lines: text.lines().count(),
+        symbols: extract_symbols(text, grammar),
+    });
+    lock().insert(key, Arc::clone(&parsed));
+    parsed
+}
+
+fn with_file(symbols: &[CachedSymbol], file: &Path) -> Vec<Symbol> {
+    symbols
+        .iter()
+        .map(|symbol| Symbol {
+            name: symbol.name.clone(),
+            kind: symbol.kind.clone(),
+            line: symbol.line,
+            file: file.to_path_buf(),
+        })
+        .collect()
 }
 
 fn is_symlink(path: &Path) -> bool {
@@ -314,48 +397,29 @@ fn parse_files(
             .to_string();
         let print_path = PathBuf::from(&rel);
         let fingerprint = file_fingerprint(file);
-        let text = read_source_capped(file);
-        let grammar = grammar_for(file);
         if let (Some((mtime, size)), Some(hit)) = (fingerprint, cache.get(&rel))
             && hit.mtime_ms == mtime
             && hit.size == size
         {
-            out.insert(
-                rel.clone(),
-                hit.symbols
-                    .iter()
-                    .map(|s| Symbol {
-                        name: s.name.clone(),
-                        kind: s.kind.clone(),
-                        line: s.line,
-                        file: print_path.clone(),
-                    })
-                    .collect(),
-            );
+            out.insert(rel, with_file(&hit.symbols, &print_path));
             continue;
         }
-        let symbols = match (text, grammar) {
-            (Some(text), Some(grammar)) => extract_symbols(&text, grammar, &print_path),
-            _ => Vec::new(),
-        };
+        let parsed = grammar_for(file).and_then(|grammar| {
+            let text = read_source_capped(file)?;
+            Some(parse_source(&text, grammar))
+        });
+        let symbols = parsed.as_ref().map_or(&[][..], |p| p.symbols.as_slice());
         if let Some((mtime, size)) = fingerprint {
             cache.insert(
                 rel.clone(),
                 CachedFile {
                     mtime_ms: mtime,
                     size,
-                    symbols: symbols
-                        .iter()
-                        .map(|s| CachedSymbol {
-                            name: s.name.clone(),
-                            kind: s.kind.clone(),
-                            line: s.line,
-                        })
-                        .collect(),
+                    symbols: symbols.to_vec(),
                 },
             );
         }
-        out.insert(rel, symbols);
+        out.insert(rel, with_file(symbols, &print_path));
     }
     out
 }
@@ -687,9 +751,9 @@ fn render_outline_block(file: &Path, label: &str) -> String {
         block.push('\n');
         return block;
     };
-    let lines = text.lines().count();
-    let symbols = extract_symbols(&text, grammar, Path::new(""));
-    block.push_str(&format!("{label} ({lines} lines)\n"));
+    let parsed = parse_source(&text, grammar);
+    let symbols = &parsed.symbols;
+    block.push_str(&format!("{label} ({} lines)\n", parsed.lines));
     for symbol in symbols.iter().take(MAX_SYMBOLS_PER_FILE) {
         block.push_str(&format!(
             "  {} {}:{}\n",
@@ -728,11 +792,11 @@ fn outline_label(target: &Path) -> String {
 }
 
 /// Build a `read`-mode outline for a file or directory: a deterministic file
-/// list with symbol stubs, truncated at `char_cap` characters. Pure: never
-/// writes the repomap cache (a `read` must not create files), never follows a
-/// symlink, and never reads a file over `MAX_FILE_BYTES` for symbols (it is
-/// still listed). Directory entries are sorted by path so repeated calls on an
-/// unchanged tree return byte-identical text.
+/// list with symbol stubs, truncated at `char_cap` characters. Reuses parsed
+/// stubs in memory but never writes the repo-side cache. Descendant symlinks
+/// are skipped, and files over `MAX_FILE_BYTES` are listed without symbols.
+/// Directory entries are sorted by path so repeated calls on an unchanged
+/// tree return byte-identical text.
 pub fn build_outline(target: &Path, char_cap: usize) -> std::io::Result<Outline> {
     let meta = std::fs::metadata(target)?;
     let cap = char_cap.max(MIN_OUTLINE_CHARS);
