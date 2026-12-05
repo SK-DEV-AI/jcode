@@ -383,6 +383,14 @@ impl CompactionManager {
         self.refresh_context_cap();
     }
 
+    /// Whether this manager is running on a swarm lane (worker) budget.
+    ///
+    /// The role comes from `Session::is_swarm_worker`, never from a session
+    /// having a parent: forks record a parent too.
+    pub fn is_swarm_worker(&self) -> bool {
+        self.swarm_worker
+    }
+
     pub fn with_budget(mut self, budget: usize) -> Self {
         self.set_budget(budget);
         self

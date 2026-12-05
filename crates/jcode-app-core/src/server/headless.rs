@@ -97,6 +97,12 @@ pub(super) async fn create_headless_session(
         working_dir_string.as_deref(),
         report_back_to_session_id.clone(),
     );
+    if report_back_to_session_id.is_some() {
+        // A spawned lane, not a forked copy: this is the role that unlocks the
+        // uncapped `max_context_tokens_swarm = 0` budget. It is persisted with
+        // the session so a revived worker keeps its budget.
+        new_agent.mark_swarm_worker();
+    }
     new_agent.set_memory_enabled(memory_enabled);
     // Inline swarm mode renders a live gallery of worker viewports in the
     // coordinator TUI; enable the per-agent output tap so this worker streams a

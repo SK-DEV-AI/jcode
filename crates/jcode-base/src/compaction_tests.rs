@@ -1646,6 +1646,43 @@ fn swarm_worker_cap_applies_from_live_config_and_survives_reset() {
     assert_eq!(interactive.token_budget(), 150_000);
 }
 
+/// A fork records a parent for lineage, but it is not a swarm lane.
+///
+/// Regression (2026-12-05): the compaction role was derived from
+/// `parent_id.is_some()`, so every fork silently ran on the uncapped worker
+/// budget (`max_context_tokens_swarm = 0`), passed the 500k interactive cap and
+/// reached 535k before the provider switch forced the emergency drop.
+#[test]
+fn a_parented_session_is_not_a_swarm_lane_by_default() {
+    let fork = crate::session::Session::create(Some("parent-session".to_string()), None);
+    assert!(fork.parent_id.is_some(), "a fork still records its source");
+    assert!(
+        !fork.is_swarm_worker,
+        "lineage alone must not grant the uncapped worker budget"
+    );
+    assert!(
+        !CompactionManager::new().is_swarm_worker(),
+        "a fresh manager is interactive"
+    );
+
+    // The role is persisted with the session, so a revived lane keeps it.
+    let mut lane = crate::session::Session::create(Some("coordinator".to_string()), None);
+    lane.is_swarm_worker = true;
+    let json = serde_json::to_string(&lane).unwrap();
+    let restored: crate::session::Session = serde_json::from_str(&json).unwrap();
+    assert!(restored.is_swarm_worker);
+
+    // An older session file without the field loads interactive.
+    let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    value.as_object_mut().unwrap().remove("is_swarm_worker");
+    let legacy: crate::session::Session = serde_json::from_value(value).unwrap();
+    assert!(!legacy.is_swarm_worker);
+
+    let mut manager = CompactionManager::new();
+    manager.set_swarm_worker(true);
+    assert!(manager.is_swarm_worker());
+}
+
 // ── Custom summary command ───────────────────────────────────────────────
 
 /// Restores touched env vars and the config cache on drop.

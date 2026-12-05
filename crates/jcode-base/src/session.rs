@@ -126,6 +126,15 @@ pub fn is_scheduled_task_message(message: &StoredMessage) -> bool {
 pub struct Session {
     pub id: String,
     pub parent_id: Option<String>,
+    /// True only for a session spawned as a swarm lane (a worker), never for a
+    /// user fork/copy, a review session or a transfer.
+    ///
+    /// `parent_id` cannot carry this meaning: every fork, review spawn and
+    /// transfer records a parent, so deriving worker status from it silently
+    /// gave every fork the uncapped `max_context_tokens_swarm = 0` budget
+    /// (2026-12-05: a fork ran past the 500k cap and took the emergency drop).
+    #[serde(default)]
+    pub is_swarm_worker: bool,
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_title: Option<String>,
@@ -794,6 +803,7 @@ impl Session {
         let mut session = Self {
             id: session_id,
             parent_id,
+            is_swarm_worker: false,
             title,
             custom_title: None,
             created_at: now,
@@ -855,6 +865,7 @@ impl Session {
         let mut session = Self {
             id,
             parent_id,
+            is_swarm_worker: false,
             title,
             custom_title: None,
             created_at: now,

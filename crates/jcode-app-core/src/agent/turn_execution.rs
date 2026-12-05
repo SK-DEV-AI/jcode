@@ -444,6 +444,15 @@ impl Agent {
         self.inline_output_tap = enabled;
     }
 
+    /// Mark this session as a swarm lane (worker) for the compaction budget.
+    ///
+    /// This is the role that unlocks the uncapped `max_context_tokens_swarm`
+    /// budget. Only the spawn paths may set it: a fork, a review session or a
+    /// transfer records a `parent_id` and must keep the interactive cap.
+    pub fn mark_swarm_worker(&mut self) {
+        self.session.is_swarm_worker = true;
+    }
+
     /// Whether this session streams an inline output tail to the bus.
     pub(crate) fn inline_output_tap(&self) -> bool {
         self.inline_output_tap

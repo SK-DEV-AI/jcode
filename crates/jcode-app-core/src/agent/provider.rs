@@ -178,7 +178,7 @@ impl Agent {
         let compaction = self.registry.compaction();
         match compaction.try_write() {
             Ok(mut manager) => {
-                manager.set_swarm_worker(self.session.parent_id.is_some());
+                manager.set_swarm_worker(self.session.is_swarm_worker);
                 manager.set_budget(self.provider.context_window())
             }
             Err(_) => crate::logging::warn(

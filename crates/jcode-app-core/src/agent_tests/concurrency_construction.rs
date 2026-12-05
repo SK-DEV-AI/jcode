@@ -82,6 +82,34 @@ async fn headless_parent_is_set_before_concurrency_tracking_begins() {
     assert!(format!("{:?}", root.concurrency_session).contains("child: false"));
 }
 
+#[tokio::test]
+async fn parented_session_is_not_seeded_as_a_swarm_lane() {
+    let _lock = crate::storage::lock_test_env();
+    let _env = IsolatedTelemetryEnv::new();
+    // A worker role also comes from this env var for a headed lane. Clear it so
+    // the test proves the parent_id path alone grants nothing.
+    crate::env::remove_var("JCODE_SPAWN_SWARM_ID");
+    let provider: Arc<dyn Provider> = Arc::new(NativeAutoCompactionProvider);
+    let registry = Registry::new(provider.clone()).await;
+    let child = Agent::new_with_parent_and_initial_working_dir(
+        provider,
+        registry,
+        None,
+        Some("coordinator-session".to_owned()),
+    );
+    assert!(child.session.parent_id.is_some());
+    assert!(
+        !child.session.is_swarm_worker,
+        "a forked child must not be marked as a lane"
+    );
+    let compaction = child.registry.compaction();
+    let manager = compaction.read().await;
+    assert!(
+        !manager.is_swarm_worker(),
+        "the seeded role must follow session.is_swarm_worker, not parent_id"
+    );
+}
+
 /// Reconnects after a reload build a provisional Agent that is immediately
 /// replaced by the resumed session. Building its session-context message forks
 /// git probes, so it is deferred until the Agent commits to a session.

@@ -612,10 +612,10 @@ impl Agent {
     ) -> Self {
         let t = Instant::now();
         provider.set_session_id(&session.id);
-        // Swarm-worker status is derived from `session.parent_id` where the
-        // budget is actually seeded (see `seed_compaction_from_session`), not
-        // here: doing it here via a fallible `try_write` could silently lose
-        // the flag and leave the manager in interactive mode forever. The
+        // Swarm-worker status is derived from `session.is_swarm_worker` where
+        // the budget is actually seeded (see `seed_compaction_from_session`),
+        // not here: doing it here via a fallible `try_write` could silently
+        // lose the flag and leave the manager in interactive mode forever. The
         // seed path holds the lock and sets the flag authoritatively.
         let skills = SkillRegistry::shared_snapshot();
         let skills_ms = t.elapsed().as_millis();
@@ -896,7 +896,17 @@ impl Agent {
         // that runs on create, attach, resume, and concurrency activation, so
         // it is the single authoritative place the role gets set. Doing it
         // after reset() (which preserves the prior flag) overrides stale state.
-        manager.set_swarm_worker(self.session.parent_id.is_some());
+        // The role is `session.is_swarm_worker`, NOT `parent_id.is_some()`:
+        // forks, review sessions and transfers all record a parent, and
+        // treating them as workers silently gave every fork the uncapped
+        // worker budget (2026-12-05: a fork ran to 535k past a 500k cap and
+        // took the emergency drop). A headed lane is launched with
+        // `JCODE_SPAWN_SWARM_ID` in its env, so a prepared visible lane adopts
+        // the role on first seed and keeps it in the session file.
+        if !self.session.is_swarm_worker && std::env::var_os("JCODE_SPAWN_SWARM_ID").is_some() {
+            self.session.is_swarm_worker = true;
+        }
+        manager.set_swarm_worker(self.session.is_swarm_worker);
         let budget = self.provider.context_window();
         manager.set_budget(budget);
         if let Some(state) = self.session.compaction.as_ref() {
@@ -1117,7 +1127,7 @@ impl Agent {
         self.session.compaction = Some(state.clone());
         let mut post_tokens = None;
         if let Ok(mut manager) = compaction.try_write() {
-            manager.set_swarm_worker(self.session.parent_id.is_some());
+            manager.set_swarm_worker(self.session.is_swarm_worker);
             manager.set_budget(self.provider.context_window());
             manager.restore_persisted_stored_state_with(&state, &self.session.messages);
             post_tokens =

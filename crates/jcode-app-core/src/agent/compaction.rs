@@ -378,7 +378,7 @@ impl Agent {
         if let Ok(mut manager) = compaction.try_write() {
             let provider_messages = self.session.messages_for_provider();
             manager.reset();
-            manager.set_swarm_worker(self.session.parent_id.is_some());
+            manager.set_swarm_worker(self.session.is_swarm_worker);
             manager.set_budget(self.provider.context_window());
             if let Some(state) = self.session.compaction.as_ref() {
                 manager.restore_persisted_state_with(state, &provider_messages);
