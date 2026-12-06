@@ -227,10 +227,21 @@ impl App {
         self.refresh_cached_pricing(&model, is_anthropic, is_openai);
 
         // Pricing in $/1M tokens. Anthropic resolves real per-model pricing in
-        // refresh_cached_pricing; other providers fall back to the generic
-        // defaults cached here.
-        let prompt_price = *self.cost.cached_prompt_price.get_or_insert(15.0);
-        let completion_price = *self.cost.cached_completion_price.get_or_insert(60.0);
+        // refresh_cached_pricing. When nothing resolves, skip the accrual rather
+        // than inventing a figure: the old fallback priced every unknown route at
+        // $15 in / $60 out per million, which renders as a precise spend number
+        // on the info widget and is not one. An unresolved price means the route
+        // is pooled/free or its catalog entry is missing, and the honest display
+        // for both is no accrued cost, not a fabricated one.
+        let (Some(prompt_price), Some(completion_price)) = (
+            self.cost.cached_prompt_price,
+            self.cost.cached_completion_price,
+        ) else {
+            crate::logging::info(&format!(
+                "cost: no pricing resolved for model '{model}', skipping per-turn accrual"
+            ));
+            return;
+        };
         let cache_read_price = self.cost.cached_cache_read_price;
 
         let pricing = ResolvedTokenPricing {
@@ -377,9 +388,18 @@ impl App {
         }
 
         self.refresh_cached_pricing(&model, is_anthropic, is_openai);
+        // No invented fallback: an unresolved price means the route is
+        // pooled/free or its catalog entry is missing, and both are better
+        // reported as "no cost known" than priced at a made-up $15/$60.
+        let (Some(prompt_price), Some(completion_price)) = (
+            self.cost.cached_prompt_price,
+            self.cost.cached_completion_price,
+        ) else {
+            return None;
+        };
         Some(ResolvedTokenPricing {
-            prompt_price: *self.cost.cached_prompt_price.get_or_insert(15.0),
-            completion_price: *self.cost.cached_completion_price.get_or_insert(60.0),
+            prompt_price,
+            completion_price,
             cache_read_price: self.cost.cached_cache_read_price,
             is_anthropic,
             is_openai,

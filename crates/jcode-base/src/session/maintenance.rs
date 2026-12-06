@@ -31,7 +31,7 @@ const BACKUP_RETENTION_DAYS: i64 = 30;
 /// mtime coordinates that across concurrently spawned processes.
 const PRUNE_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
-/// Remove stale `<id>.bak` files from the sessions directory.
+/// Remove stale `.bak` files from the jcode home.
 ///
 /// Best-effort: any I/O error is ignored so this can run on a background thread
 /// at startup without ever affecting launch. Skips cheaply (one stat) unless
@@ -39,11 +39,10 @@ const PRUNE_INTERVAL_SECS: u64 = 24 * 60 * 60;
 /// processes at once does not trigger many full directory walks.
 pub fn prune_old_session_backups() {
     if let Ok(base) = storage::jcode_dir() {
-        let sessions_dir = base.join("sessions");
         if !claim_prune_slot(&base) {
             return;
         }
-        prune_old_session_backups_in(&sessions_dir, Local::now());
+        prune_old_session_backups_in(&base, Local::now());
     }
 }
 
@@ -68,20 +67,37 @@ fn claim_prune_slot(base: &Path) -> bool {
 
 /// Core of [`prune_old_session_backups`], parameterized on the directory and
 /// "now" for unit testing.
-fn prune_old_session_backups_in(sessions_dir: &Path, now: DateTime<Local>) {
-    let Ok(entries) = std::fs::read_dir(sessions_dir) else {
-        return;
-    };
+///
+/// WALKS RECURSIVELY. It used to visit only `sessions/`, which left the other
+/// stores the atomic-write layer covers (`todos/`, `memory/`, `state/`,
+/// `selfdev-build-requests/`, `scratch/`) growing without any reclaim: measured
+/// 2026-12-06, 2,038 of the 3,668 stale `.bak` files were todo backups, i.e.
+/// more than half the waste was in directories no pruner ever visited.
+fn prune_old_session_backups_in(root: &Path, now: DateTime<Local>) {
     let cutoff = now - Duration::days(BACKUP_RETENTION_DAYS);
-    for entry in entries.flatten() {
-        let path = entry.path();
-        // Only prune the atomic-write backup files; never the .json transcripts
-        // or anything else (journals, tmp files, etc.).
-        if path.extension().map(|e| e == "bak").unwrap_or(false)
-            && let Ok(metadata) = entry.metadata()
-            && metadata.is_file()
-            && let Ok(modified) = metadata.modified()
-        {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            // Recurse into subdirectories; the stores nest (todos/, state/swarm).
+            if metadata.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            // Only prune the atomic-write backup files; never the .json payloads
+            // or anything else (journals, tmp files, rollback binaries).
+            if !metadata.is_file() || path.extension().map(|e| e == "bak") != Some(true) {
+                continue;
+            }
+            let Ok(modified) = metadata.modified() else {
+                continue;
+            };
             let modified: DateTime<Local> = modified.into();
             if modified < cutoff {
                 let _ = std::fs::remove_file(&path);
