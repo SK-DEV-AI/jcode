@@ -97,6 +97,28 @@ concurrently would make the shared plan incoherent.
 - stopped: intentionally shut down by coordinator.
 - crashed: unexpected exit (no clean shutdown).
 
+## Agent Lifetime Bounds
+
+Two independent clocks close sessions. Both are server-side and neither is visible in
+`swarm list` until the member disappears, so know them before you plan a long pause.
+
+1. **Idle spawned-worker reap.** A worker **another agent spawned**
+   (`report_back_to_session_id` set), that is not the coordinator, whose status is `ready`
+   or terminal, that holds **no non-terminal plan item**, and whose status has not changed
+   for the reap window, is closed and removed. Default window: **3 hours**
+   (`DEFAULT_SWARM_IDLE_WORKER_REAP_SECS`). `JCODE_SWARM_IDLE_WORKER_REAP_SECS=0` disables
+   it; any other number sets the window in seconds. A worker that is still `running`, or
+   that owns a `queued`/`running` plan item, is never reaped: it is mid-assignment, and
+   reaping it would only force the item through dead-member salvage.
+2. **No-client server exit.** With zero connected clients the daemon exits after
+   `IDLE_TIMEOUT_SECS` (5 minutes sustained, 10-minute tick), *unless* some live session is
+   a spawned swarm worker (headless **or** visible). This is why closing the coordinator's
+   TUI no longer kills a running swarm. A user-created session does not hold the server
+   open; the worker reaper above is what eventually lets it close.
+
+Terminal members are also pruned from the member list after 24 hours
+(`JCODE_SWARM_TERMINAL_MEMBER_RETENTION_SECS`); that is list hygiene, not a kill.
+
 ## Agent Lifecycle Notifications
 
 - Each agent emits a completion event when its assigned scope is done.

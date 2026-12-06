@@ -126,8 +126,8 @@ pub(super) type SessionAgents = Arc<RwLock<HashMap<String, Arc<Mutex<Agent>>>>>;
 pub(super) type ChannelSubscriptions =
     Arc<RwLock<HashMap<String, HashMap<String, HashSet<String>>>>>;
 
-fn idle_monitor_should_start(client_count: usize, has_live_headless_worker: bool) -> bool {
-    client_count == 0 && !has_live_headless_worker
+fn idle_monitor_should_start(client_count: usize, has_live_swarm_worker: bool) -> bool {
+    client_count == 0 && !has_live_swarm_worker
 }
 
 /// How this server treats a reload marker written by another process.
@@ -161,14 +161,28 @@ fn reload_marker_policy(socket_path: &std::path::Path) -> reload_state::ForeignM
     }
 }
 
-async fn has_live_headless_worker(sessions: &SessionAgents, swarm_state: &SwarmState) -> bool {
+/// Is any live server session a spawned swarm worker, visible or headless?
+///
+/// This gates the no-client shutdown (`IDLE_TIMEOUT_SECS`). It used to count
+/// headless workers only, so closing the coordinator's TUI while a `visible`
+/// spawn was still running let the daemon exit five minutes later and take the
+/// whole swarm with it. Every worker an agent spawned is work in progress. A
+/// user-created session is deliberately NOT covered: it exists because a client
+/// is attached to it, and if that client detaches the ordinary idle path should
+/// still apply. Coverage stays bounded because spawned workers are exactly the
+/// population the idle reaper later closes, after which this guard falls
+/// through and the server can exit normally.
+async fn has_live_swarm_worker(sessions: &SessionAgents, swarm_state: &SwarmState) -> bool {
     let live_sessions: HashSet<String> = sessions.read().await.keys().cloned().collect();
     swarm_state
         .members
         .read()
         .await
         .values()
-        .any(|member| member.is_headless && live_sessions.contains(&member.session_id))
+        .any(|member| {
+            (member.is_headless || member.report_back_to_session_id.is_some())
+                && live_sessions.contains(&member.session_id)
+        })
 }
 
 /// Remove a live server session and its process-presence marker as one
@@ -281,7 +295,8 @@ async fn reap_idle_spawned_workers(
     };
     let candidates = {
         let members = swarm_state.members.read().await;
-        swarm::idle_spawned_worker_reap_candidates(&members, idle_after)
+        let plans = swarm_state.plans.read().await;
+        swarm::idle_spawned_worker_reap_candidates(&members, &plans, idle_after)
     };
     if candidates.is_empty() {
         return 0;
@@ -289,17 +304,13 @@ async fn reap_idle_spawned_workers(
 
     let mut reaped = 0usize;
     for session_id in candidates {
-        // Re-validate under the current map: status may have changed between
-        // candidate collection and removal (a resumed/reassigned worker).
+        // Re-validate under the current maps: status or plan ownership may have
+        // changed between candidate collection and removal (a resumed or
+        // reassigned worker).
         let still_reapable = {
             let members = swarm_state.members.read().await;
-            members.get(&session_id).is_some_and(|member| {
-                member.report_back_to_session_id.is_some()
-                    && member.role != "coordinator"
-                    && (member.status == "ready"
-                        || swarm::member_status_is_terminal(&member.status))
-                    && member.last_status_change.elapsed() >= idle_after
-            })
+            let plans = swarm_state.plans.read().await;
+            swarm::idle_reap_still_applies(&members, &plans, &session_id, idle_after)
         };
         if !still_reapable {
             continue;
@@ -2061,10 +2072,10 @@ impl Server {
                     check_interval.tick().await;
 
                     let count = *idle_client_count.read().await;
-                    let has_live_headless_worker =
-                        has_live_headless_worker(&idle_sessions, &idle_swarm_state).await;
+                    let has_live_swarm_worker =
+                        has_live_swarm_worker(&idle_sessions, &idle_swarm_state).await;
 
-                    if idle_monitor_should_start(count, has_live_headless_worker) {
+                    if idle_monitor_should_start(count, has_live_swarm_worker) {
                         // No clients connected
                         if idle_since.is_none() {
                             idle_since = Some(std::time::Instant::now());

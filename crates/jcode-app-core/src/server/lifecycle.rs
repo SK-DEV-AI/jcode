@@ -178,9 +178,9 @@ pub(crate) fn spawn_temporary_lifecycle_monitor(
             }
 
             let count = *client_count.read().await;
-            let has_live_headless_worker =
-                super::has_live_headless_worker(&sessions, &swarm_state).await;
-            if super::idle_monitor_should_start(count, has_live_headless_worker) {
+            let has_live_swarm_worker =
+                super::has_live_swarm_worker(&sessions, &swarm_state).await;
+            if super::idle_monitor_should_start(count, has_live_swarm_worker) {
                 if idle_since.is_none() {
                     idle_since = Some(Instant::now());
                     crate::logging::info(&format!(

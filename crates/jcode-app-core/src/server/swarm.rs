@@ -337,7 +337,13 @@ pub(super) fn member_status_is_dead(status: &str) -> bool {
 /// coordinator calling `cleanup`, but ad hoc spawns and interrupted plans
 /// leave them behind, where each idle client holds ~80-150 MB indefinitely.
 /// The reaper is the backstop that keeps them from stacking up.
-const DEFAULT_SWARM_IDLE_WORKER_REAP_SECS: u64 = 30 * 60;
+///
+/// Three hours, not thirty minutes: a lane that finished one turn is the exact
+/// worker a coordinator wants to message again, and half an hour is shorter
+/// than a single long reasoning turn plus the coordinator's own queue. The
+/// leak this backstops is 80-150 MB per worker, which is worth paying for a
+/// working swarm. Override with `JCODE_SWARM_IDLE_WORKER_REAP_SECS`.
+const DEFAULT_SWARM_IDLE_WORKER_REAP_SECS: u64 = 3 * 60 * 60;
 
 pub(super) fn swarm_idle_worker_reap_after() -> Option<Duration> {
     let secs = std::env::var("JCODE_SWARM_IDLE_WORKER_REAP_SECS")
@@ -348,22 +354,71 @@ pub(super) fn swarm_idle_worker_reap_after() -> Option<Duration> {
 }
 
 /// Spawned workers whose work is finished (`ready` report-back or a terminal
-/// status) and whose status has not changed for at least `idle_after`.
+/// status), whose status has not changed for at least `idle_after`, and that
+/// hold no live plan assignment.
 /// Only sessions spawned by another agent (`report_back_to_session_id` set)
 /// and not holding the coordinator role are eligible; user-created sessions
 /// are never reaped.
 pub(super) fn idle_spawned_worker_reap_candidates(
     members: &HashMap<String, SwarmMember>,
+    plans: &HashMap<String, VersionedPlan>,
     idle_after: Duration,
 ) -> Vec<String> {
+    let plan_holders = sessions_holding_plan_assignments(plans);
     members
         .values()
-        .filter(|member| member.report_back_to_session_id.is_some())
-        .filter(|member| member.role != "coordinator")
-        .filter(|member| member.status == "ready" || member_status_is_terminal(&member.status))
-        .filter(|member| member.last_status_change.elapsed() >= idle_after)
+        .filter(|member| member_is_idle_reapable(member, &plan_holders, idle_after))
         .map(|member| member.session_id.clone())
         .collect()
+}
+
+/// Sessions that hold at least one non-terminal plan item in any swarm plan.
+///
+/// The idle reaper must not close a worker the scheduler still expects: a
+/// worker between turns that already owns a `queued` or `running` item is
+/// mid-assignment, not finished, and reaping it only forces that item through
+/// dead-member salvage and a reclaim.
+fn sessions_holding_plan_assignments(
+    plans: &HashMap<String, VersionedPlan>,
+) -> HashSet<String> {
+    plans
+        .values()
+        .flat_map(|plan| plan.items.iter())
+        .filter(|item| !crate::plan::is_terminal_status(&item.status))
+        .filter_map(|item| item.assigned_to.clone())
+        .collect()
+}
+
+/// The single reap predicate, shared by the candidate scan and by the
+/// re-validation that runs immediately before a worker is closed, so the two
+/// can never drift apart.
+pub(super) fn member_is_idle_reapable(
+    member: &SwarmMember,
+    plan_holders: &HashSet<String>,
+    idle_after: Duration,
+) -> bool {
+    member.report_back_to_session_id.is_some()
+        && member.role != "coordinator"
+        && (member.status == "ready" || member_status_is_terminal(&member.status))
+        && !plan_holders.contains(&member.session_id)
+        && member.last_status_change.elapsed() >= idle_after
+}
+
+/// Re-check one candidate against the current swarm maps.
+///
+/// The reaper scans candidates and then closes them one at a time; between
+/// those two points a worker can start a turn, pick up an assignment, or be
+/// promoted, and closing it anyway would strand whatever it just took on.
+pub(super) fn idle_reap_still_applies(
+    members: &HashMap<String, SwarmMember>,
+    plans: &HashMap<String, VersionedPlan>,
+    session_id: &str,
+    idle_after: Duration,
+) -> bool {
+    let plan_holders = sessions_holding_plan_assignments(plans);
+    members
+        .get(session_id)
+        .is_some_and(|member| member_is_idle_reapable(member, &plan_holders, idle_after))
 }
 
 /// Outcome of salvaging one dead member's plan assignments.
@@ -2140,12 +2195,80 @@ mod tests {
         .map(|member| (member.session_id.clone(), member))
         .collect();
 
-        let mut candidates = idle_spawned_worker_reap_candidates(&members, idle_after);
+        let mut candidates =
+            idle_spawned_worker_reap_candidates(&members, &HashMap::new(), idle_after);
         candidates.sort();
         assert_eq!(
             candidates,
             vec!["reapable".to_string(), "stopped".to_string()]
         );
+    }
+
+    /// A worker that finished its turn but still owns a queued or running plan
+    /// item is mid-assignment: reaping it would strand that item and force a
+    /// dead-member salvage plus a reclaim. Once the item is terminal the worker
+    /// becomes reapable again.
+    #[test]
+    fn idle_worker_holding_a_live_plan_item_is_not_reaped() {
+        use super::{idle_reap_still_applies, idle_spawned_worker_reap_candidates};
+        use crate::plan::PlanItem;
+
+        let idle_after = Duration::from_secs(60);
+        let mut worker = member_with_parent("holder", Some("coord"));
+        worker.status = "ready".to_string();
+        worker.last_status_change = Instant::now() - Duration::from_secs(120);
+
+        let members: HashMap<String, SwarmMember> = [(
+            worker.session_id.clone(),
+            worker,
+        )]
+        .into_iter()
+        .collect();
+
+        let item = |status: &str| PlanItem {
+            content: "task".to_string(),
+            status: status.to_string(),
+            priority: "medium".to_string(),
+            id: "t1".to_string(),
+            subsystem: None,
+            file_scope: Vec::new(),
+            blocked_by: Vec::new(),
+            assigned_to: Some("holder".to_string()),
+        };
+
+        let mut plan = VersionedPlan::new();
+        plan.items.push(item("running"));
+        let plans: HashMap<String, VersionedPlan> =
+            [("swarm-1".to_string(), plan)].into_iter().collect();
+
+        assert!(
+            idle_spawned_worker_reap_candidates(&members, &plans, idle_after).is_empty(),
+            "a worker holding a running item must not be reaped"
+        );
+        assert!(!idle_reap_still_applies(
+            &members,
+            &plans,
+            "holder",
+            idle_after
+        ));
+
+        // The same item completed: now the finished worker is reapable again.
+        let mut done_plan = VersionedPlan::new();
+        done_plan.items.push(item("completed"));
+        let done_plans: HashMap<String, VersionedPlan> = [("swarm-1".to_string(), done_plan)]
+            .into_iter()
+            .collect();
+
+        assert_eq!(
+            idle_spawned_worker_reap_candidates(&members, &done_plans, idle_after),
+            vec!["holder".to_string()]
+        );
+        assert!(idle_reap_still_applies(
+            &members,
+            &done_plans,
+            "holder",
+            idle_after
+        ));
     }
 
     #[test]
