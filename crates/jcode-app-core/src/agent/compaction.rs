@@ -461,7 +461,15 @@ impl Agent {
         cache_read_input_tokens: Option<u64>,
         cache_creation_input_tokens: Option<u64>,
     ) {
-        if !self.provider.uses_jcode_compaction() || input_tokens == 0 {
+        // Record the provider-reported size on EVERY route, including routes
+        // that do not use jcode compaction. The number is a fact about the
+        // transcript, not a property of the compaction strategy, and a model
+        // switch (OpenAI native -> a jcode-compaction route) reads it on the
+        // very next preflight. Gating it meant the first such turn decided
+        // "critical" from the char estimate alone: 2026-12-03 logged 535,184
+        // estimated against 426,359 provider-reported, and dropped 585
+        // messages instead of summarizing.
+        if input_tokens == 0 {
             return;
         }
         let observed = self.effective_context_tokens_from_usage(

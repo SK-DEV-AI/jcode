@@ -1538,6 +1538,38 @@ impl Provider for NativeAutoCompactionProvider {
     }
 }
 
+/// Regression (2026-12-03): the provider-reported input size was recorded only
+/// on routes that use jcode compaction. On an OpenAI-native route the manager
+/// therefore never learned the real size, and the first turn after switching to
+/// a jcode-compaction route decided "critical" from the char estimate alone
+/// (535,184 estimated against 426,359 reported) and dropped 585 messages
+/// instead of summarizing.
+#[tokio::test]
+async fn observed_input_tokens_are_recorded_without_jcode_compaction() {
+    let _lock = crate::storage::lock_test_env();
+    let provider: Arc<dyn Provider> = Arc::new(NativeAutoCompactionProvider);
+    assert!(
+        !provider.uses_jcode_compaction(),
+        "this test is only meaningful on a route that does not use jcode compaction"
+    );
+    let mut agent = Agent::new(provider, Registry::empty());
+    agent.update_compaction_usage_from_stream(426_359, None, None);
+    {
+        let compaction = agent.registry.compaction();
+        let manager = compaction.read().await;
+        assert!(
+            manager.effective_token_count() >= 426_359,
+            "the reported size must be recorded even when the route does not use jcode compaction"
+        );
+    }
+    // A later report replaces it, so the number tracks the provider, not the
+    // first observation.
+    agent.update_compaction_usage_from_stream(500_001, None, None);
+    let compaction = agent.registry.compaction();
+    let manager = compaction.read().await;
+    assert!(manager.effective_token_count() >= 500_001);
+}
+
 #[async_trait]
 impl Provider for NativeCompactionStreamProvider {
     async fn complete(

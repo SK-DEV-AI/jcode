@@ -1217,7 +1217,12 @@ impl App {
     }
 
     pub(super) fn update_compaction_usage_from_stream(&mut self) {
-        if self.is_remote || !self.provider.uses_jcode_compaction() {
+        // `is_remote` only: the manager belongs to the server in that shape, so
+        // this copy would be a different instance. The provider gate is
+        // deliberately absent for the same reason as the server path: the
+        // reported size is a fact about the transcript, and it must be warm
+        // before a model switch to a jcode-compaction route.
+        if self.is_remote {
             return;
         }
         let Some(tokens) = self.current_stream_context_tokens() else {
