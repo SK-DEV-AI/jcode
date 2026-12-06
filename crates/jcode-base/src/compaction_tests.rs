@@ -2981,3 +2981,97 @@ fn fixture_refusals_never_reach_the_real_log_dir() {
         "a test that named a temp home may still verify the on-disk file"
     );
 }
+
+/// The threshold decision must be made on the view the transport sends.
+///
+/// Tool-result clearing runs AFTER the decision and replaces old bodies with
+/// short placeholders, so an unclamped estimate describes a request larger than
+/// the one that goes out (2026-12-03: 535,184 estimated against 426,359
+/// reported, which is how a recoverable overage read as critical).
+#[test]
+fn estimate_is_clamped_to_the_view_the_transport_sends() {
+    let mut manager = CompactionManager::new().with_budget(1_000_000);
+    let big_result = "line of tool output\n".repeat(10_000);
+    let messages = vec![
+        make_text_message(Role::User, "cat the big log"),
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "tool_1".to_string(),
+                name: "bash".to_string(),
+                input: serde_json::json!({"command": "cat big.log"}),
+                thought_signature: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        },
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "tool_1".to_string(),
+                content: big_result,
+                is_error: Some(false),
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        },
+        make_text_message(Role::Assistant, "that is the log"),
+        make_text_message(Role::User, "thanks"),
+    ];
+    for _ in &messages {
+        manager.notify_message_added();
+    }
+
+    let unclamped = manager.effective_token_count_with(&messages);
+
+    // The same transcript as the transport sends it: identical message count,
+    // the tool body replaced by the retention placeholder.
+    let mut cleared = messages.clone();
+    cleared[2].content = vec![ContentBlock::ToolResult {
+        tool_use_id: "tool_1".to_string(),
+        content: "[cleared tool result by retention]".to_string(),
+        is_error: Some(false),
+    }];
+    let cleared_estimate = manager.token_estimate_with(&cleared);
+    assert!(
+        cleared_estimate * 2 < unclamped,
+        "the fixture must make clearing matter (cleared={cleared_estimate}, unclamped={unclamped})"
+    );
+
+    manager.set_estimate_view(Some(&cleared));
+    let clamped = manager.effective_token_count_with(&messages);
+    assert!(
+        clamped <= cleared_estimate,
+        "the clamped estimate must not exceed the wire view (clamped={clamped}, wire={cleared_estimate})"
+    );
+    assert!(clamped < unclamped, "the clamp must lower the estimate");
+
+    // No lossy transform this turn: the estimate goes back to the full history.
+    manager.set_estimate_view(None);
+    assert_eq!(manager.effective_token_count_with(&messages), unclamped);
+}
+
+/// The rescue deadline has to cover the passes it is allowed to run.
+///
+/// At 180 s across `SHRINK_RESCUE_MAX_PASSES` passes a slow free summarizer got
+/// ~45 s per pass, so the rescue timed out mid-way and the caller dropped 585
+/// messages (2026-12-03). Two minutes per pass is the floor that keeps a slow
+/// route from turning a recoverable overage into a drop, and a single pass now
+/// has its own ceiling so it cannot eat the whole chain budget.
+#[test]
+fn rescue_deadline_gives_every_chained_pass_two_minutes() {
+    let per_pass_ms = SHRINK_RESCUE_DEADLINE_MS / SHRINK_RESCUE_MAX_PASSES as u64;
+    assert!(
+        per_pass_ms >= 120_000,
+        "deadline {SHRINK_RESCUE_DEADLINE_MS}ms over {SHRINK_RESCUE_MAX_PASSES} passes is only {per_pass_ms}ms per pass"
+    );
+    assert!(
+        SHRINK_RESCUE_PASS_DEADLINE_MS >= 120_000,
+        "a single pass gets {}ms, below the two-minute floor",
+        SHRINK_RESCUE_PASS_DEADLINE_MS
+    );
+    assert!(
+        SHRINK_RESCUE_PASS_DEADLINE_MS <= SHRINK_RESCUE_DEADLINE_MS,
+        "one pass must not outlive the whole rescue"
+    );
+}

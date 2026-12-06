@@ -867,6 +867,23 @@ pub(super) async fn handle_client(
                             }
                         });
                     }
+                    Ok(BusEvent::CompactionStarted {
+                        session_id,
+                        trigger,
+                        pre_tokens,
+                        budget,
+                    }) => {
+                        // Only the session that is compacting tells its own
+                        // client. The bus is global, so without this filter every
+                        // attached window would announce another session's work.
+                        if session_id == client_session_id {
+                            let _ = client_event_tx.send(ServerEvent::CompactionStarted {
+                                trigger,
+                                pre_tokens: Some(pre_tokens),
+                                budget: Some(budget),
+                            });
+                        }
+                    }
                     _ => {}
                 }
                 continue;

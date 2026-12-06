@@ -322,6 +322,32 @@ pub(super) fn handle_bus_event(
         }
         Ok(BusEvent::VoiceInputWake) => app.handle_voice_input_wake_local(),
         Ok(BusEvent::CompactionFinished) => app.poll_compaction_completion(),
+        Ok(BusEvent::CompactionStarted {
+            session_id,
+            trigger,
+            pre_tokens,
+            budget,
+        }) => {
+            if session_id != app.session.id {
+                return false;
+            }
+            let detail = match budget {
+                0 => format!("~{}k tokens", pre_tokens / 1000),
+                _ => format!(
+                    "{:.0}% of the {}k budget",
+                    pre_tokens as f64 / budget as f64 * 100.0,
+                    budget / 1000
+                ),
+            };
+            if trigger == "critical" {
+                app.push_display_message(DisplayMessage::system(format!(
+                    "📦 Compacting context (critical, {detail}) — the session continues after this finishes."
+                )));
+            }
+            app.status = ProcessingStatus::RunningTool("Compacting context".to_string());
+            app.set_status_notice(format!("📦 Compacting context ({detail})"));
+            true
+        }
         Ok(BusEvent::SidePanelUpdated(update)) => {
             if update.session_id == app.session.id {
                 app.set_side_panel_snapshot(update.snapshot);

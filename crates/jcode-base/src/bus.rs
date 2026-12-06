@@ -472,6 +472,16 @@ pub enum BusEvent {
     VoiceInputWake,
     /// Background compaction task finished (check_and_apply should be called)
     CompactionFinished,
+    /// A compaction pass is starting for `session_id` and will block that
+    /// session's turn until it finishes. Clients filter on the session id so one
+    /// session compacting never paints a notice in another.
+    CompactionStarted {
+        session_id: String,
+        /// "reactive" or "critical"
+        trigger: String,
+        pre_tokens: u64,
+        budget: u64,
+    },
     /// Provider's available models list may have changed
     ModelsUpdated,
     /// A single route's usage changed. Carries its snapshot so busy agents do

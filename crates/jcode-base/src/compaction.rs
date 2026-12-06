@@ -71,11 +71,32 @@ const SHRINK_RESCUE_TRIGGER: &str = "budget_shrink";
 /// reachable on ordinary growth, which it never was under a 1M window.
 const CRITICAL_RESCUE_TRIGGER: &str = "critical_rescue";
 
-/// Hard ceiling on how long a budget-shrink rescue may block the caller before
-/// falling back to the emergency drop. One-time cost of a model switch, so it
-/// is generous rather than snappy: the alternative on timeout is losing the
-/// un-summarized span.
-const SHRINK_RESCUE_DEADLINE_MS: u64 = 180_000;
+/// Hard ceiling on how long a rescue may block the caller before falling back
+/// to the emergency drop. One-time cost of a model switch, so it is generous
+/// rather than snappy: the alternative on timeout is losing the un-summarized
+/// span.
+///
+/// This bounds the WHOLE chained rescue; one pass inside it is bounded
+/// separately by `SHRINK_RESCUE_PASS_DEADLINE_MS`. Both used to share 180 s,
+/// which was too tight to be useful: the 2026-12-03 incident logged
+/// `summarize pass did not finish within 180000ms` for a single pass over a
+/// 535k-token span on a free route, then dropped 585 messages. The pass is
+/// announced on the wire (`CompactionStarted`) so a long wait is visible
+/// instead of silent.
+///
+/// Deliberately NOT `MAX_PASSES x PASS_DEADLINE` (20 min): the rescue runs only
+/// at the critical line, and a turn blocked for 20 minutes is its own defect.
+/// Two slow 5-minute passes cover the realistic shape (a 535k span needs 1-2
+/// folds); anything beyond that drops only the remainder, which the first
+/// passes have already summarized.
+const SHRINK_RESCUE_DEADLINE_MS: u64 = 600_000;
+
+/// Ceiling for ONE chained summarize pass.
+///
+/// Separate from the whole-rescue budget on purpose: sharing one constant made
+/// each pass able to consume the entire chain budget, so a single slow pass
+/// could starve the passes behind it.
+const SHRINK_RESCUE_PASS_DEADLINE_MS: u64 = 300_000;
 
 /// Maximum chained summarize passes in one shrink rescue. A transcript much
 /// larger than one summarization request needs several passes (each one folds
@@ -242,6 +263,18 @@ pub struct CompactionManager {
     /// Used to trigger compaction with real token counts instead of only heuristics.
     observed_input_tokens: Option<u64>,
 
+    /// Upper bound on the char-based estimate, taken from the message view the
+    /// transport will actually send.
+    ///
+    /// `apply_tool_result_clearing` runs AFTER the threshold decision and swaps
+    /// old tool results and images for short placeholders, so the estimate can
+    /// describe a request larger than the one that goes out (2026-12-03:
+    /// estimate 535,184 against a provider-reported 426,359). A lossy transform
+    /// can only shrink the request, so clamping is the safe direction: it can
+    /// never talk the manager out of a compaction the history needs, only stop
+    /// it counting bytes the provider never sees.
+    estimate_ceiling: Option<usize>,
+
     /// Last compaction event (if any)
     last_compaction: Option<CompactionEvent>,
 
@@ -343,6 +376,7 @@ impl CompactionManager {
             model_token_budget: DEFAULT_TOKEN_BUDGET,
             pending_shrink_from_budget: None,
             observed_input_tokens: None,
+            estimate_ceiling: None,
             last_compaction: None,
             applied_summarizer: None,
             applied_trigger: None,
@@ -1000,11 +1034,23 @@ impl CompactionManager {
 
     /// Get current token estimate using the caller's message list
     pub fn token_estimate_with(&self, all_messages: &[Message]) -> usize {
-        estimate_compaction_tokens(
+        let estimate = estimate_compaction_tokens(
             self.active_summary.as_ref(),
             self.active_message_chars_with(all_messages),
             self.token_budget,
-        )
+        );
+        match self.estimate_ceiling {
+            Some(ceiling) => estimate.min(ceiling),
+            None => estimate,
+        }
+    }
+
+    /// Bound the estimate by the message view the transport will send.
+    ///
+    /// `None` clears the bound (the caller is not applying a lossy transform
+    /// this turn). See [`CompactionManager::estimate_ceiling`].
+    pub fn set_estimate_view(&mut self, wire_messages: Option<&[Message]>) {
+        self.estimate_ceiling = wire_messages.map(|view| self.active_message_chars_with(view));
     }
 
     /// Get current token estimate (backward compat — uses 0 messages, only summary + observed)
@@ -1753,7 +1799,7 @@ impl CompactionManager {
     fn wait_for_pending_shrink_pass(&mut self, all_messages: &[Message]) -> Result<usize, String> {
         let cutoff = self.pending_cutoff;
         let start = Instant::now();
-        let deadline = Duration::from_millis(SHRINK_RESCUE_DEADLINE_MS);
+        let deadline = Duration::from_millis(SHRINK_RESCUE_PASS_DEADLINE_MS);
         let poll = Duration::from_millis(SHRINK_RESCUE_POLL_MS);
 
         while start.elapsed() < deadline {
@@ -1775,7 +1821,7 @@ impl CompactionManager {
         }
 
         Err(format!(
-            "summarize pass did not finish within {SHRINK_RESCUE_DEADLINE_MS}ms (cutoff={cutoff})"
+            "summarize pass did not finish within {SHRINK_RESCUE_PASS_DEADLINE_MS}ms (cutoff={cutoff})"
         ))
     }
 

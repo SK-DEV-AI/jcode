@@ -469,6 +469,24 @@ pub enum ServerEvent {
         active_messages: Option<usize>,
     },
 
+    /// A compaction pass is starting and will block the turn until it finishes.
+    ///
+    /// Sent BEFORE the blocking summarize call, unlike [`Event::Compaction`]
+    /// which only describes the finished work. A synchronous critical rescue
+    /// can hold the turn for minutes; without this the client sits on
+    /// `status=Sending` with nothing on screen to explain the wait.
+    #[serde(rename = "compaction_started")]
+    CompactionStarted {
+        /// What is starting it: "reactive" or "critical"
+        trigger: String,
+        /// Tokens (measured when available, else estimated) as the pass begins
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pre_tokens: Option<u64>,
+        /// Token budget the pass compacts against
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        budget: Option<u64>,
+    },
+
     /// Message/turn completed
     #[serde(rename = "done")]
     Done { id: u64 },
@@ -1015,4 +1033,37 @@ pub enum ServerEvent {
         /// Tool call ID this is associated with
         tool_call_id: String,
     },
+}
+
+#[cfg(test)]
+mod compaction_started_tests {
+    use super::*;
+
+    #[test]
+    fn compaction_started_roundtrips_under_its_own_tag() {
+        let event = ServerEvent::CompactionStarted {
+            trigger: "critical".to_string(),
+            pre_tokens: Some(535_184),
+            budget: Some(500_000),
+        };
+        let encoded = serde_json::to_value(&event).expect("serialize");
+        assert_eq!(
+            encoded.get("type").and_then(|v| v.as_str()),
+            Some("compaction_started"),
+            "the start signal must not be confused with the after-the-fact `compaction` event"
+        );
+        let decoded: ServerEvent = serde_json::from_value(encoded).expect("deserialize");
+        match decoded {
+            ServerEvent::CompactionStarted {
+                trigger,
+                pre_tokens,
+                budget,
+            } => {
+                assert_eq!(trigger, "critical");
+                assert_eq!(pre_tokens, Some(535_184));
+                assert_eq!(budget, Some(500_000));
+            }
+            other => panic!("expected CompactionStarted, got {other:?}"),
+        }
+    }
 }

@@ -3466,6 +3466,33 @@ pub(in crate::tui::app) fn handle_server_event(
             app.set_status_notice(crate::message::input_shell_status_notice(&result));
             false
         }
+        ServerEvent::CompactionStarted {
+            trigger,
+            pre_tokens,
+            budget,
+        } => {
+            // The server announces a pass BEFORE it blocks the turn, so the wait
+            // is visible instead of the window sitting on `Sending` (2026-12-03:
+            // 180 s of silence followed by a 585-message drop).
+            let detail = match (pre_tokens, budget) {
+                (Some(pre), Some(budget)) if budget > 0 => {
+                    format!("{:.0}% of the {}k budget", pre as f64 / budget as f64 * 100.0, budget / 1000)
+                }
+                (Some(pre), _) => format!("~{}k tokens", pre / 1000),
+                _ => "older messages".to_string(),
+            };
+            // A critical rescue can hold the turn for minutes, so it earns a
+            // transcript line; the ordinary reactive pass stays in the status bar
+            // to avoid spraying a row every turn while a session sits over budget.
+            if trigger == "critical" {
+                app.push_display_message(DisplayMessage::system(format!(
+                    "📦 Compacting context (critical, {detail}) — the session continues after this finishes."
+                )));
+            }
+            app.status = ProcessingStatus::RunningTool("Compacting context".to_string());
+            app.set_status_notice(format!("📦 Compacting context ({detail})"));
+            true
+        }
         ServerEvent::Compaction {
             trigger,
             pre_tokens,

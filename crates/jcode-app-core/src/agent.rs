@@ -1528,6 +1528,48 @@ impl Agent {
                     let messages = {
                         let all_messages = self.session.provider_messages();
                         if self.provider.uses_jcode_compaction() {
+                            // Announce BEFORE the blocking call. `ensure_context_fits`
+                            // can run a synchronous critical rescue that holds this
+                            // turn for minutes; without an event the client sits on
+                            // `status=Sending` with nothing explaining the wait
+                            // (2026-12-03: 180 s of silence, then a 585-message drop).
+                            // The bus event is session-scoped so one session
+                            // compacting never paints a notice in another.
+                            // Decide on the view the transport will send. Tool-result
+                            // clearing is a lossy transform applied after this point,
+                            // so without the clamp the estimate can describe a request
+                            // larger than the one that goes out (2026-12-03: 535,184
+                            // estimated against 426,359 reported).
+                            let wire_view = crate::config::config()
+                                .compaction
+                                .clear_tool_results_older_than
+                                .is_some()
+                                .then(|| {
+                                    Self::apply_tool_result_clearing(
+                                        all_messages.to_vec(),
+                                        &hook_session,
+                                    )
+                                });
+                            manager.set_estimate_view(wire_view.as_deref());
+                            let pre_usage = manager.context_usage_with(all_messages);
+                            let critical =
+                                pre_usage >= crate::compaction::CRITICAL_THRESHOLD;
+                            if critical || manager.should_compact_with(all_messages) {
+                                jcode_base::bus::Bus::global().publish(
+                                    jcode_base::bus::BusEvent::CompactionStarted {
+                                        session_id: hook_session.clone(),
+                                        trigger: if critical {
+                                            "critical".to_string()
+                                        } else {
+                                            "reactive".to_string()
+                                        },
+                                        pre_tokens: manager
+                                            .effective_token_count_with(all_messages)
+                                            as u64,
+                                        budget: manager.token_budget() as u64,
+                                    },
+                                );
+                            }
                             let action =
                                 manager.ensure_context_fits(all_messages, self.provider.clone());
                             match action {
