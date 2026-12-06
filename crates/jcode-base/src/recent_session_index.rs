@@ -18,6 +18,7 @@ pub struct RecentSessionMetadata {
     pub generated_title: Option<String>,
     pub custom_title: Option<String>,
     pub todo_title: Option<String>,
+    pub purpose: Option<String>,
     pub saved: bool,
     pub save_label: Option<String>,
     pub updated_at_ms: i64,
@@ -102,6 +103,7 @@ fn open_at(path: &std::path::Path) -> Result<Connection> {
         [],
     );
     let _ = connection.execute("ALTER TABLE recent_sessions ADD COLUMN save_label TEXT", []);
+    let _ = connection.execute("ALTER TABLE recent_sessions ADD COLUMN purpose TEXT", []);
     Ok(connection)
 }
 
@@ -112,7 +114,7 @@ pub fn recent(limit: usize) -> Result<Vec<RecentSessionMetadata>> {
 fn recent_with(connection: &Connection, limit: usize) -> Result<Vec<RecentSessionMetadata>> {
     let mut statement = connection.prepare(
         "SELECT session_id, working_dir, generated_title, custom_title,
-                todo_title, saved, updated_at_ms, last_active_at_ms, save_label
+                todo_title, saved, updated_at_ms, last_active_at_ms, save_label, purpose
          FROM recent_sessions
          ORDER BY COALESCE(last_active_at_ms, updated_at_ms) DESC
          LIMIT ?1",
@@ -129,6 +131,7 @@ fn recent_with(connection: &Connection, limit: usize) -> Result<Vec<RecentSessio
                 updated_at_ms: row.get(6)?,
                 last_active_at_ms: row.get(7)?,
                 save_label: row.get(8)?,
+                purpose: row.get(9)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -143,6 +146,7 @@ pub fn upsert_session(session: &Session) -> Result<()> {
         generated_title: session.title.clone(),
         custom_title: session.custom_title.clone(),
         todo_title: crate::todo::load_session_title(&session.id),
+        purpose: None,
         saved: session.saved,
         save_label: session.save_label.clone(),
         updated_at_ms: session.updated_at.timestamp_millis(),
@@ -158,8 +162,8 @@ fn upsert_with(connection: &Connection, entry: &RecentSessionMetadata) -> Result
     connection.execute(
         "INSERT INTO recent_sessions (
              session_id, working_dir, generated_title, custom_title, todo_title,
-             saved, updated_at_ms, last_active_at_ms, save_label
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             saved, updated_at_ms, last_active_at_ms, save_label, purpose
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(session_id) DO UPDATE SET
              working_dir = excluded.working_dir,
              generated_title = excluded.generated_title,
@@ -168,7 +172,8 @@ fn upsert_with(connection: &Connection, entry: &RecentSessionMetadata) -> Result
              saved = excluded.saved,
              updated_at_ms = excluded.updated_at_ms,
              last_active_at_ms = excluded.last_active_at_ms,
-             save_label = excluded.save_label",
+             save_label = excluded.save_label,
+             purpose = COALESCE(excluded.purpose, recent_sessions.purpose)",
         params![
             entry.session_id,
             entry.working_dir,
@@ -179,9 +184,24 @@ fn upsert_with(connection: &Connection, entry: &RecentSessionMetadata) -> Result
             entry.updated_at_ms,
             entry.last_active_at_ms,
             entry.save_label,
+            entry.purpose,
         ],
     )?;
     Ok(())
+}
+
+/// Set or clear the one-line purpose shown in session discovery.
+pub fn set_purpose(session_id: &str, purpose: Option<&str>) -> Result<()> {
+    with_connection(|connection| {
+        connection.execute(
+            "UPDATE recent_sessions SET purpose = ?2 WHERE session_id = ?1",
+            params![
+                session_id,
+                purpose.map(str::trim).filter(|text| !text.is_empty())
+            ],
+        )?;
+        Ok(())
+    })
 }
 
 /// Refresh only the derived title after the todo or plan file changes.
@@ -210,6 +230,8 @@ fn refresh_todo_title_with(connection: &Connection, session_id: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
+    use tempfile::tempdir;
 
     #[test]
     fn display_title_uses_custom_then_todo_then_generated() {
@@ -219,6 +241,7 @@ mod tests {
             generated_title: Some("Generated".into()),
             custom_title: None,
             todo_title: Some("Todo goal".into()),
+            purpose: None,
             saved: false,
             save_label: None,
             updated_at_ms: 1,
@@ -237,6 +260,7 @@ mod tests {
             generated_title: Some("Generated".into()),
             custom_title: None,
             todo_title: Some("Todo goal".into()),
+            purpose: None,
             saved: true,
             save_label: Some("yc mcp".into()),
             updated_at_ms: 1,
@@ -248,5 +272,53 @@ mod tests {
         entry.custom_title = None;
         entry.saved = false;
         assert_eq!(entry.display_title(), Some("Todo goal"));
+    }
+
+    #[test]
+    fn migrates_old_index_without_losing_rows_and_roundtrips_purpose() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("old.sqlite3");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE recent_sessions (
+                 session_id TEXT PRIMARY KEY NOT NULL,
+                 working_dir TEXT,
+                 generated_title TEXT,
+                 custom_title TEXT,
+                 todo_title TEXT,
+                 updated_at_ms INTEGER NOT NULL,
+                 last_active_at_ms INTEGER
+             );
+             INSERT INTO recent_sessions(session_id, generated_title, updated_at_ms)
+             VALUES ('legacy', 'Legacy title', 123);",
+        )
+        .unwrap();
+        drop(old);
+
+        let connection = open_at(&path).unwrap();
+        let entries = recent_with(&connection, 10).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].session_id, "legacy");
+        assert_eq!(entries[0].generated_title.as_deref(), Some("Legacy title"));
+        assert_eq!(entries[0].purpose, None);
+        let columns: Vec<String> = connection
+            .prepare("PRAGMA table_info(recent_sessions)")
+            .unwrap()
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(columns.iter().any(|column| column == "purpose"));
+
+        connection
+            .execute(
+                "UPDATE recent_sessions SET purpose = ?1 WHERE session_id = ?2",
+                params!["index migration", "legacy"],
+            )
+            .unwrap();
+        assert_eq!(
+            recent_with(&connection, 10).unwrap()[0].purpose.as_deref(),
+            Some("index migration")
+        );
     }
 }

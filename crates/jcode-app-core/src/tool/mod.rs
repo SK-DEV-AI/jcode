@@ -42,10 +42,11 @@ mod open;
 mod panel;
 mod patch;
 mod read;
-pub(crate) mod sdk;
 mod repomap;
+pub(crate) mod sdk;
 pub mod selfdev;
 pub(crate) mod serde_coerce;
+mod session_directory;
 mod session_search;
 pub(crate) mod session_search_index;
 mod side_panel;
@@ -503,6 +504,12 @@ impl Registry {
             );
             Self::insert_tool_timed(&mut m, &mut timings, "todo", todo::TodoTool::new);
             Self::insert_tool_timed(&mut m, &mut timings, "bg", bg::BgTool::new);
+            Self::insert_tool_timed(
+                &mut m,
+                &mut timings,
+                "session_directory",
+                session_directory::SessionDirectoryTool::new,
+            );
             Self::insert_tool_timed(
                 &mut m,
                 &mut timings,
