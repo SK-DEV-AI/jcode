@@ -30,3 +30,7 @@ captures/
 # run artifacts (timestamped); only committed green references are kept
 harness/ledger/*.jsonl
 !harness/ledger/2026-09-26-184635.jsonl
+
+# ORT (cqs / onnxruntime) links its execution-provider libraries into the process CWD.
+# Running `cqs index` from this directory leaves these three dangling symlinks behind.
+libonnxruntime_providers_*.so
