@@ -2052,11 +2052,40 @@ impl CompactionManager {
 
                 let active = self.active_messages(all_messages);
                 let span = &active[..self.pending_cutoff.min(active.len())];
-                let stored = crate::compaction_excerpts::attach_bounded_sections(
+                let mut stored = crate::compaction_excerpts::attach_bounded_sections(
                     merged_text,
                     span,
                     previous_text.as_deref(),
                 );
+                // Deterministic verbatim anchors (model-lab handoff §2A/§2C): append the
+                // exact paths, `file:line` refs, versions, flags and quantities the span
+                // carried but the summary dropped. This is the same post-accept seam the
+                // excerpts use, and `attach_anchors` strips its own previous block first,
+                // so a re-compaction replaces rather than stacks it. The 3k cap is fitted
+                // inside whatever the shared append budget left, so the 40k payload
+                // ceiling (24k model + 16k append) is unchanged.
+                let appended_before_anchors = stored
+                    .constraints_chars
+                    .saturating_add(stored.excerpts_chars)
+                    .saturating_add(stored.reentry_chars)
+                    .saturating_add(stored.handoff_chars);
+                let anchors_budget = crate::compaction_anchors::ANCHORS_MAX_CHARS.min(
+                    jcode_compaction_core::APPENDED_SECTIONS_BUDGET_CHARS
+                        .saturating_sub(appended_before_anchors),
+                );
+                let (anchored_text, anchor_stats) = crate::compaction_anchors::attach_anchors(
+                    &stored.text,
+                    span,
+                    anchors_budget,
+                );
+                stored.text = anchored_text;
+                crate::logging::info(&format!(
+                    "[compaction] anchors: kept={} dropped={} chars={} ratio={:.3}",
+                    anchor_stats.kept,
+                    anchor_stats.dropped,
+                    anchor_stats.chars,
+                    anchor_stats.ratio(),
+                ));
                 let ceiling = crate::evidence_fluent::compaction_summary_ceiling_with(
                     crate::config::config().compaction.summary_max_chars,
                 );

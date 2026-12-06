@@ -2039,13 +2039,26 @@ fn a_real_bulleted_summary_is_stored_and_applied() {
     manager.check_and_apply_compaction_with(&messages);
 
     let state = manager.persisted_state().expect("state applied");
-    // Trailing whitespace is normalised by `strip_generated_sections` (it trims the
-    // base before appending sections); everything else must be byte-identical.
+    // The model text must be byte-identical apart from trailing whitespace. The
+    // harness now appends a deterministic anchor block (`compaction_anchors`) after
+    // acceptance, so the whole payload is no longer byte-identical: the correct
+    // claim is that stripping the generated block returns the model's own summary.
     assert_eq!(
-        state.summary_text,
+        crate::compaction_excerpts::strip_generated_sections(
+            crate::compaction_anchors::strip_anchors(&state.summary_text)
+        ),
         REAL_BULLETED_SUMMARY.trim_end(),
-        "an accepted summary must be stored verbatim apart from trailing whitespace"
+        "the model summary must be stored verbatim apart from trailing whitespace"
     );
+    if state.summary_text.len() > REAL_BULLETED_SUMMARY.trim_end().len() {
+        assert!(
+            state
+                .summary_text
+                .contains(crate::compaction_anchors::ANCHORS_HEADER),
+            "the only addition may be the anchor block: {}",
+            state.summary_text
+        );
+    }
     assert_eq!(manager.compacted_count, 6, "the compacted count must advance");
     assert_eq!(manager.summary_refusal_count(), 0);
     // The summary reaches the provider, and the compacted messages do not.

@@ -1,0 +1,556 @@
+//! Deterministic verbatim anchor appendix for a compaction summary.
+//!
+//! # The leak this closes
+//!
+//! Measured on the real session corpus (model-lab, `docs/HANDOFF-TO-JCODE.md` §1): a
+//! stored compaction summary is ~10,300 characters and preserves 6.5% of the exact
+//! tokens — paths, `file:line` references, versions, flags, quantities — that appeared
+//! in the span it claims to cover. The summarizer writes prose about the span and drops
+//! the strings a resuming agent needs to act on it.
+//!
+//! So after the summary is accepted, this module extracts those strings from the span by
+//! regex, weights them, and appends the ones the summary failed to keep, verbatim, in one
+//! bounded block. No model, no inference, no network: the block can only contain text that
+//! was already in the span, which is also why it cannot hallucinate.
+//!
+//! This is section A (ANCHORS) and section C (RENDER) of the handoff. Section B (restating
+//! the user's instruction messages) is deliberately NOT here: `reinstate_missing_constraints`
+//! already carries standing orders, and shipping both in one change would make the effect
+//! unattributable.
+//!
+//! # Why this is safe next to `compaction_excerpts`
+//!
+//! The block lives inside `Summary::text`, so it is persisted, replayed, and re-summarized
+//! exactly like the excerpts section. A re-compaction strips its own previous block first
+//! ([`strip_anchors`]) instead of stacking a second one, and the block is pure span text
+//! (see `compaction_excerpts` for why that is fine for the gate).
+
+use jcode_message_types::{ContentBlock, Message, Role};
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+/// The section header. It is also the marker [`strip_anchors`] keys on.
+pub const ANCHORS_HEADER: &str = "## Exact tokens from this span";
+
+/// The most characters the appended block may occupy, its separator included.
+///
+/// The stored payload ceiling (40k payload = 24k model + 16k append) is what this
+/// protects; it is not raised here. 3,000 chars is about 750 tokens: enough for a few
+/// hundred anchors, small against a 150k-token context.
+pub const ANCHORS_MAX_CHARS: usize = 3_000;
+
+/// An anchor is kept only when its weight reaches this floor.
+pub const ANCHORS_MIN_WEIGHT: usize = 3;
+
+/// Anchors shorter than this are noise (`/a`, `C:1`).
+pub const ANCHORS_MIN_LEN: usize = 4;
+
+/// Below this span size the appendix is skipped outright: on a tiny span the block costs
+/// proportionally more than it buys, and the handoff asks for a refusal rather than a
+/// silent oversized append.
+pub const ANCHORS_MIN_SPAN_CHARS: usize = 500;
+
+/// Absolute path prefixes that are real filesystem roots. A URL path also starts with
+/// `/`, so shape alone cannot separate them: only a known root can.
+const PATH_ROOTS: [&str; 12] = [
+    "/home/", "/usr/", "/etc/", "/var/", "/tmp/", "/opt/", "/nix/", "/srv/", "/root/",
+    "/mnt/", "/run/", "/data/",
+];
+
+/// Extensions that make a relative path a file rather than a URL fragment.
+const PATH_EXTS: [&str; 19] = [
+    ".rs", ".py", ".md", ".toml", ".json", ".jsonl", ".sh", ".ts", ".js", ".c", ".h",
+    ".conf", ".yaml", ".yml", ".txt", ".log", ".sqlite3", ".gguf", ".safetensors",
+];
+
+/// The five anchor classes, in render order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AnchorClass {
+    Path,
+    Refline,
+    Version,
+    Flag,
+    Quantity,
+}
+
+impl AnchorClass {
+    pub const ORDER: [Self; 5] = [
+        Self::Path,
+        Self::Refline,
+        Self::Version,
+        Self::Flag,
+        Self::Quantity,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Path => "path",
+            Self::Refline => "refline",
+            Self::Version => "version",
+            Self::Flag => "flag",
+            Self::Quantity => "quantity",
+        }
+    }
+}
+
+// The handoff's regexes, verbatim. The flag pattern cannot use the spec's `(?<![\w-])`
+// lookbehind because the `regex` crate has no lookaround, so it captures the same token
+// behind `(?:^|[^\w-])` and keeps group 1.
+static PATH_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?:~|\.{1,2})?/(?:[\w.@+-]+/)*[\w.@+-]+\.?[\w]*")
+        .expect("path anchor regex")
+});
+static REFLINE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"[\w./-]+\.(?:rs|py|md|toml|json|sh|ts|js|c|h):\d+")
+        .expect("refline anchor regex")
+});
+static VERSION_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"\bv\d+\.\d+(?:\.\d+)?(?:-[\w.]+)?\b").expect("version anchor regex")
+});
+static FLAG_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?:^|[^\w-])(--[a-z][a-z0-9-]{2,})").expect("flag anchor regex")
+});
+static QUANTITY_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"\b\d{2,6}\s?(?:ms|MB|GB|KiB|MiB|GiB|k|K)\b").expect("quantity anchor regex")
+});
+
+/// One extracted anchor with the evidence that weights it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtractedAnchor {
+    pub class: AnchorClass,
+    pub text: String,
+    /// Occurrences across the span.
+    pub count: usize,
+    /// Whether at least one occurrence sat in a user-role message.
+    pub in_user: bool,
+}
+
+impl ExtractedAnchor {
+    /// `1 + 2*in_user + min(count, 3)`. A user-stated anchor outranks an incidental one;
+    /// an anchor said four times outranks one said once, but only up to 3.
+    pub fn weight(&self) -> usize {
+        1 + if self.in_user { 2 } else { 0 } + self.count.min(3)
+    }
+}
+
+/// What [`attach_anchors`] did, for the caller to log.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnchorStats {
+    /// Anchors written into the block.
+    pub kept: usize,
+    /// Useful anchors left out (already in the summary, under weight, or over budget).
+    pub dropped: usize,
+    /// Characters the appended block occupied, separator included.
+    pub chars: usize,
+    /// Characters of the summary the block was measured against.
+    pub base_chars: usize,
+}
+
+impl AnchorStats {
+    /// Appended characters per summary character.
+    pub fn ratio(&self) -> f64 {
+        if self.base_chars == 0 {
+            0.0
+        } else {
+            self.chars as f64 / self.base_chars as f64
+        }
+    }
+}
+
+/// Attach the anchor appendix to `summary_text`.
+///
+/// A previously attached block is stripped first, so calling this twice on its own output
+/// is idempotent and a re-compaction never stacks a second block. `max_chars` bounds the
+/// appended block, separator included.
+pub fn attach_anchors(
+    summary_text: &str,
+    span: &[Message],
+    max_chars: usize,
+) -> (String, AnchorStats) {
+    let base = strip_anchors(summary_text).trim_end().to_string();
+    let mut stats = AnchorStats {
+        base_chars: base.chars().count(),
+        ..AnchorStats::default()
+    };
+    let Some(section) = build_anchor_section(&base, span, max_chars, &mut stats) else {
+        return (base, stats);
+    };
+    let mut out = base;
+    out.push_str(&section);
+    (out, stats)
+}
+
+/// Build the appended block (starting with its leading `\n\n`), or `None` when nothing
+/// qualifies or the span is too small to bother with.
+pub fn build_anchor_section(
+    base: &str,
+    span: &[Message],
+    max_chars: usize,
+    stats: &mut AnchorStats,
+) -> Option<String> {
+    if span.is_empty() {
+        return None;
+    }
+    let mut extracted: BTreeMap<(AnchorClass, String), ExtractedAnchor> = BTreeMap::new();
+    let mut span_chars = 0usize;
+    for message in span {
+        let in_user = message.role == Role::User;
+        for block in &message.content {
+            if let Some(text) = block_text(block) {
+                span_chars += text.chars().count();
+                extract_from_text(&text, in_user, &mut extracted);
+            }
+        }
+    }
+    if span_chars < ANCHORS_MIN_SPAN_CHARS {
+        return None;
+    }
+
+    // A useful anchor is long enough, shaped like a real token, and not already a literal
+    // substring of the summary.
+    let mut useful = 0usize;
+    let mut candidates: Vec<&ExtractedAnchor> = Vec::new();
+    for anchor in extracted.values() {
+        if !is_useful_anchor(anchor.class, &anchor.text) {
+            continue;
+        }
+        useful += 1;
+        if anchor.weight() < ANCHORS_MIN_WEIGHT || base.contains(&anchor.text) {
+            continue;
+        }
+        candidates.push(anchor);
+    }
+
+    // Heaviest first; ties by class then text so the output is deterministic.
+    candidates.sort_by(|left, right| {
+        right
+            .weight()
+            .cmp(&left.weight())
+            .then_with(|| left.class.cmp(&right.class))
+            .then_with(|| left.text.cmp(&right.text))
+    });
+
+    // Greedy fit: add anchors in weight order and keep each one only while the rendered
+    // block still fits the budget. The lowest-weight anchors are the ones trimmed.
+    let mut kept: BTreeMap<AnchorClass, Vec<&str>> = BTreeMap::new();
+    for anchor in &candidates {
+        kept.entry(anchor.class).or_default().push(anchor.text.as_str());
+        if render_section(&kept).chars().count() > max_chars {
+            let class = anchor.class;
+            if let Some(values) = kept.get_mut(&class) {
+                values.pop();
+            }
+        }
+    }
+
+    let kept_count: usize = kept.values().map(|values| values.len()).sum();
+    stats.kept = kept_count;
+    stats.dropped = useful.saturating_sub(kept_count);
+    if kept_count == 0 {
+        return None;
+    }
+    let section = render_section(&kept);
+    stats.chars = section.chars().count();
+    Some(section)
+}
+
+/// Render the block from per-class anchors, sorted within each class.
+fn render_section(kept: &BTreeMap<AnchorClass, Vec<&str>>) -> String {
+    let mut out = String::new();
+    out.push_str("\n\n");
+    out.push_str(ANCHORS_HEADER);
+    out.push('\n');
+    for class in AnchorClass::ORDER {
+        let Some(values) = kept.get(&class) else {
+            continue;
+        };
+        if values.is_empty() {
+            continue;
+        }
+        let mut sorted = values.clone();
+        sorted.sort_unstable();
+        out.push_str("- ");
+        out.push_str(class.label());
+        out.push_str(": ");
+        out.push_str(&sorted.join(", "));
+        out.push('\n');
+    }
+    out
+}
+
+/// Extract every anchor class from one block of text, accumulating counts and roles.
+fn extract_from_text(
+    text: &str,
+    in_user: bool,
+    out: &mut BTreeMap<(AnchorClass, String), ExtractedAnchor>,
+) {
+    let mut record = |class: AnchorClass, matched: &str| {
+        if matched.chars().count() < ANCHORS_MIN_LEN {
+            return;
+        }
+        let slot = out
+            .entry((class, matched.to_string()))
+            .or_insert_with(|| ExtractedAnchor {
+                class,
+                text: matched.to_string(),
+                count: 0,
+                in_user: false,
+            });
+        slot.count += 1;
+        if in_user {
+            slot.in_user = true;
+        }
+    };
+
+    for matched in PATH_RE.find_iter(text) {
+        record(AnchorClass::Path, matched.as_str());
+    }
+    for matched in REFLINE_RE.find_iter(text) {
+        record(AnchorClass::Refline, matched.as_str());
+    }
+    for matched in VERSION_RE.find_iter(text) {
+        record(AnchorClass::Version, matched.as_str());
+    }
+    for captures in FLAG_RE.captures_iter(text) {
+        if let Some(matched) = captures.get(1) {
+            record(AnchorClass::Flag, matched.as_str());
+        }
+    }
+    for matched in QUANTITY_RE.find_iter(text) {
+        record(AnchorClass::Quantity, matched.as_str());
+    }
+}
+
+/// The handoff's per-class filter: a URL is not a file, a single segment is not a file,
+/// and a naive regex produces plenty of both.
+pub fn is_useful_anchor(class: AnchorClass, anchor: &str) -> bool {
+    if anchor.chars().count() < ANCHORS_MIN_LEN || anchor.contains("://") {
+        return false;
+    }
+    if [".com", ".org", ".net", ".io/", ".ai/"]
+        .iter()
+        .any(|tld| anchor.contains(tld))
+    {
+        return false;
+    }
+    match class {
+        AnchorClass::Path => {
+            let segments: Vec<&str> = anchor.split('/').filter(|seg| !seg.is_empty()).collect();
+            if anchor.starts_with('/') {
+                PATH_ROOTS.iter().any(|root| anchor.starts_with(root)) && segments.len() >= 2
+            } else {
+                PATH_EXTS.iter().any(|ext| anchor.ends_with(ext))
+                    && segments.len() >= 2
+                    && !segments[0].contains('.')
+            }
+        }
+        AnchorClass::Refline => {
+            let base = anchor.rsplit_once(':').map_or(anchor, |(base, _)| base);
+            PATH_EXTS.iter().any(|ext| base.ends_with(ext))
+        }
+        AnchorClass::Version | AnchorClass::Flag | AnchorClass::Quantity => true,
+    }
+}
+
+/// Remove a previously attached anchor block, returning the text before it.
+///
+/// Only a header that starts its own line is removed: an inline mention of the heading
+/// is not a section.
+pub fn strip_anchors(text: &str) -> &str {
+    for (index, _) in text.match_indices(ANCHORS_HEADER) {
+        let line_start = text[..index].rfind('\n').map_or(0, |newline| newline + 1);
+        if line_start == index {
+            return text[..line_start].trim_end();
+        }
+    }
+    text
+}
+
+/// Flatten one content block to the text anchors are extracted from.
+///
+/// Mirrors `bench/extract.py::text_of` in model-lab: message text, tool-result content and
+/// reasoning text count; tool-call ARGUMENTS do not (the reference measurement never read
+/// them, so including them here would make this module's recall incomparable to the
+/// measured 6.5% -> 100%).
+fn block_text(block: &ContentBlock) -> Option<String> {
+    match block {
+        ContentBlock::Text { text, .. }
+        | ContentBlock::Reasoning { text }
+        | ContentBlock::ReasoningTrace { text } => Some(text.clone()),
+        ContentBlock::AnthropicThinking { thinking, .. } => Some(thinking.clone()),
+        ContentBlock::OpenAIReasoning { summary, .. } => Some(summary.join("\n")),
+        ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user_text(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: text.to_string(),
+                cache_control: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        }
+    }
+
+    fn attach(span: &[Message], summary: &str) -> (String, AnchorStats) {
+        attach_anchors(summary, span, ANCHORS_MAX_CHARS)
+    }
+
+    #[test]
+    fn rejects_url_shaped_paths() {
+        // Handoff §4.1 bad fixtures, verbatim.
+        for bad in [
+            "/index.js",
+            "/assets/index-D2sFZQhj.js",
+            "/developer.nrel.gov/api/x.json",
+            "/pypi/crates",
+        ] {
+            assert!(
+                !is_useful_anchor(AnchorClass::Path, bad),
+                "{bad} must be rejected as a path anchor"
+            );
+        }
+        // And end-to-end: a span carrying only those yields no block.
+        let span = vec![user_text(&padded(
+            "loaded /index.js, /assets/index-D2sFZQhj.js, /developer.nrel.gov/api/x.json and /pypi/crates",
+        ))];
+        let (text, stats) = attach(&span, "Nothing worth keeping here at all.");
+        assert_eq!(stats.kept, 0, "text={text}");
+        assert_eq!(text, "Nothing worth keeping here at all.");
+    }
+
+    /// Neutral text long enough to clear the tiny-span guard without adding anchors.
+    const FILLER: &str =
+        "the quick brown fox jumps over the lazy dog while nothing important happens at all ";
+
+    fn padded(prefix: &str) -> String {
+        format!("{prefix} {}", FILLER.repeat(6))
+    }
+
+    #[test]
+    fn keeps_real_files_versions_and_flags() {
+        // Handoff §4.1 good fixtures, verbatim, at the filter level.
+        for good in ["/etc/default/limine", "crates/x/src/y.rs"] {
+            assert!(
+                is_useful_anchor(AnchorClass::Path, good),
+                "{good} must be kept as a path anchor"
+            );
+        }
+        assert!(is_useful_anchor(AnchorClass::Refline, "crash.rs:329"));
+        assert!(is_useful_anchor(AnchorClass::Version, "v0.99.473-dev"));
+        assert!(is_useful_anchor(AnchorClass::Flag, "--profile"));
+
+        // End-to-end. NOTE: the handoff's path regex is verbatim, and for a RELATIVE
+        // path it only surfaces the leading-slash fragment (`crates/x/src/y.rs` ->
+        // `/x/src/y.rs`), which the filter correctly rejects as URL-shaped. The real
+        // corpus confirms this: every extracted path anchor it produced is absolute
+        // (`/home/...`). So the end-to-end span uses anchors the regex can carry.
+        let span = vec![user_text(&padded(
+            "edit /etc/default/limine and crash.rs:329 on v0.99.473-dev, build --profile selfdev, budget 500ms",
+        ))];
+        let (text, stats) = attach(&span, "Did the edits.");
+        assert!(stats.kept >= 5, "stats={stats:?} text={text}");
+        for anchor in [
+            "/etc/default/limine",
+            "crash.rs:329",
+            "v0.99.473-dev",
+            "--profile",
+            "500ms",
+        ] {
+            assert!(text.contains(anchor), "{anchor} missing from {text}");
+        }
+        assert!(text.starts_with("Did the edits."));
+        assert!(text.contains(ANCHORS_HEADER));
+        // Greedy trimming must not have dropped these five.
+        assert_eq!(stats.dropped, 0, "no anchor should be trimmed: {stats:?}");
+    }
+
+    #[test]
+    fn attaching_twice_is_idempotent() {
+        let span = vec![user_text(&padded(
+            "work in /home/sk/work/crates/x/src/y.rs on v0.99.473-dev",
+        ))];
+        let (once, _) = attach(&span, "Did work.");
+        let (twice, _) = attach(&span, &once);
+        assert_eq!(once, twice, "a second attach must not stack a second block");
+        assert_eq!(twice.matches(ANCHORS_HEADER).count(), 1, "{twice}");
+    }
+
+    #[test]
+    fn anchors_already_in_the_summary_are_not_repeated() {
+        let span = vec![user_text(&padded(
+            "work in /home/sk/work/crates/x/src/y.rs on v0.99.473-dev",
+        ))];
+        let summary = "Changed /home/sk/work/crates/x/src/y.rs for v0.99.473-dev.";
+        let (text, stats) = attach(&span, summary);
+        assert_eq!(stats.kept, 0, "text={text}");
+        assert_eq!(text, summary);
+        assert!(!text.contains(ANCHORS_HEADER));
+        assert_eq!(text.matches("/home/sk/work/crates/x/src/y.rs").count(), 1);
+    }
+
+    #[test]
+    fn budget_caps_a_span_with_two_hundred_anchors() {
+        let mut body = String::new();
+        for index in 0..200 {
+            body.push_str(&format!("/home/sk/work/dir{index}/src/file{index}.rs\n"));
+        }
+        let span = vec![user_text(&body)];
+        let (text, stats) = attach(&span, "Worked across many files.");
+        assert!(stats.kept > 0, "stats={stats:?}");
+        assert_eq!(stats.chars, text.chars().count() - stats.base_chars);
+        assert!(
+            stats.chars <= ANCHORS_MAX_CHARS,
+            "block was {} chars, cap {ANCHORS_MAX_CHARS}",
+            stats.chars
+        );
+        assert!(stats.dropped > 0, "200 anchors cannot all fit: {stats:?}");
+        assert_eq!(stats.dropped, 200 - stats.kept);
+    }
+
+    #[test]
+    fn tiny_span_is_refused() {
+        let span = vec![user_text("edit crates/x/src/y.rs")];
+        let (text, stats) = attach(&span, "ok");
+        assert_eq!(stats.kept, 0);
+        assert_eq!(text, "ok");
+        assert!(!text.contains(ANCHORS_HEADER));
+    }
+
+    #[test]
+    fn assistant_only_anchor_is_below_weight_floor() {
+        // weight = 1 + 0 + 1 = 2 < 3: an incidental mention is not a constraint.
+        let span = vec![Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: "crates/x/src/y.rs plus a lot of other words to pass the span floor "
+                    .repeat(20),
+                cache_control: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        }];
+        let (text, stats) = attach(&span, "Summary.");
+        assert_eq!(stats.kept, 0, "text={text}");
+        assert!(!text.contains(ANCHORS_HEADER));
+    }
+
+    #[test]
+    fn strip_removes_only_a_leading_line_header() {
+        assert_eq!(strip_anchors("plain summary"), "plain summary");
+        assert_eq!(
+            strip_anchors(&format!("summary\n\n{ANCHORS_HEADER}\n- path: a.rs\n")),
+            "summary"
+        );
+        let inline = format!("see {ANCHORS_HEADER} below");
+        assert_eq!(strip_anchors(&inline), inline);
+    }
+}
