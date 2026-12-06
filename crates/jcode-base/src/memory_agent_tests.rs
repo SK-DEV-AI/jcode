@@ -109,6 +109,22 @@ async fn retained_recall_pipeline_uses_jev_http_without_embeddings_or_sidecar() 
     use std::io::{Read, Write};
     let _lock = crate::storage::lock_test_env();
     let dir = tempfile::tempdir().unwrap();
+    // The local embedder resolves its weights under JCODE_HOME. This sandbox is
+    // empty, and `jcode-embedding` downloads a missing model on first use with a
+    // 300 s timeout, so a write here would spend the whole fixture window on a
+    // network fetch and report a misleading "no Decisions request reached".
+    // Seed the sandbox from the real cache when it exists (the same read-only
+    // symlink the D2 fixtures use); without it the historical
+    // download-on-demand behaviour is unchanged.
+    #[cfg(unix)]
+    if let Some(home) = dirs::home_dir() {
+        let real = home.join(".jcode/models/all-MiniLM-L6-v2");
+        if real.join("model.onnx").is_file() {
+            let sandbox = dir.path().join("models");
+            std::fs::create_dir_all(&sandbox).unwrap();
+            std::os::unix::fs::symlink(&real, sandbox.join("all-MiniLM-L6-v2")).unwrap();
+        }
+    }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -129,7 +145,9 @@ async fn retained_recall_pipeline_uses_jev_http_without_embeddings_or_sidecar() 
     // the `always` above is what this recall actually reads.
     crate::config::Config::invalidate_cache();
     let server = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // Long enough for the first local-model load plus the Decisions round
+        // trip; the 10 s it used to be measured model warmup, not the contract.
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut decisions_seen = false;
         while !decisions_seen && Instant::now() < deadline {
             let (mut stream, _) = match listener.accept() {
@@ -266,7 +284,11 @@ async fn retained_recall_pipeline_uses_jev_http_without_embeddings_or_sidecar() 
     assert_eq!(pending.memory_ids, vec![id]);
     assert!(pending.prompt.contains("cargo test"));
     assert!(!pending.prompt.contains("red flowers"));
-    assert!(!dir.path().join("embeddings").exists());
+    // No `<JCODE_HOME>/embeddings` sidecar exists to assert on (the model lives
+    // under `models/`), so the old `!dir/embeddings.exists()` line was vacuous.
+    // The real contract is asserted above: the fixture shows the Decisions
+    // payload carries NO candidate embeddings, and the judge's answer alone
+    // selects the row.
     memory::clear_pending_memory(sid);
     memory::clear_injected_memories(sid);
 }
