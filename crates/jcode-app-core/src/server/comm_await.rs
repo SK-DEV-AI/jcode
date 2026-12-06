@@ -2,13 +2,217 @@ use super::await_members_state::{
     PersistedAwaitMembersState, all_pending_await_members_including_expired, ensure_pending_state,
     load_state, persist_final_response, request_key, save_state,
 };
-use super::{AwaitMembersRuntime, SwarmEvent, SwarmMember};
+use super::{AwaitMembersRuntime, SwarmEvent, SwarmEventType, SwarmMember};
 use crate::bus::{Bus, BusEvent, SwarmAwaitCompleted, UiActivity};
 use crate::protocol::{AwaitedMemberStatus, ServerEvent, format_comm_awaited_members_with_reports};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{RwLock, broadcast, mpsc};
+
+/// How often a background await watcher re-reads member state even when no
+/// swarm event arrives. A completion report can land without a status
+/// transition (the `report` action writes the slot on an already-ready
+/// member), so events alone are not a complete wakeup source.
+const RECHECK_INTERVAL: Duration = Duration::from_millis(250);
+
+/// A direct message that carries a question, recorded when the DM is
+/// delivered so the asker's watcher can tell a *fresh* answer from the
+/// target's pre-existing `latest_completion_report`.
+///
+/// The nonce is process-local and intentionally lives here: `SwarmEvent` and
+/// `AwaitedMemberStatus` are shared wire types owned elsewhere, so the
+/// question identity is carried in comm-layer state and gates acceptance
+/// instead of travelling on the event.
+#[derive(Debug, Clone)]
+struct PendingQuestion {
+    nonce: u64,
+    baseline_report: Option<String>,
+    asked_at: std::time::Instant,
+    /// The target was observed mid-turn, or ended a turn, after the question
+    /// was recorded. Without this, a pre-existing report must not be accepted.
+    saw_activity: bool,
+}
+
+fn pending_questions() -> &'static StdMutex<HashMap<(String, String), PendingQuestion>> {
+    static QUESTIONS: OnceLock<StdMutex<HashMap<(String, String), PendingQuestion>>> =
+        OnceLock::new();
+    QUESTIONS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn with_questions<R>(
+    f: impl FnOnce(&mut HashMap<(String, String), PendingQuestion>) -> R,
+) -> R {
+    let mut guard = pending_questions()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&mut guard)
+}
+
+/// Record that `asker` just delivered a question to `target`. Returns the
+/// nonce identifying this question/answer pair for logs and tests.
+///
+/// `baseline_status` is the target's status at delivery time. A target that
+/// was already mid-turn answers this question with the turn it is running, so
+/// that state counts as activity from the start.
+pub(super) fn record_pending_question(
+    asker: &str,
+    target: &str,
+    baseline_status: Option<&str>,
+    baseline_report: Option<&str>,
+) -> u64 {
+    static NONCE: AtomicU64 = AtomicU64::new(1);
+    let nonce = NONCE.fetch_add(1, Ordering::SeqCst);
+    let target_was_active = baseline_status
+        .is_some_and(|status| matches!(status, "running" | "streaming" | "thinking"));
+    with_questions(|questions| {
+        // Questions are short-lived by nature; bound the table so a DM whose
+        // asker never awaits cannot accumulate forever.
+        questions.retain(|_, question| question.asked_at.elapsed() < Duration::from_secs(3600));
+        questions.insert(
+            (target.to_string(), asker.to_string()),
+            PendingQuestion {
+                nonce,
+                baseline_report: baseline_report.map(str::to_string),
+                asked_at: std::time::Instant::now(),
+                saw_activity: target_was_active,
+            },
+        );
+    });
+    crate::logging::info(&format!(
+        "comm question nonce {} recorded: {} -> {}",
+        nonce, asker, target
+    ));
+    nonce
+}
+
+/// Drop every question `asker` still has outstanding. Called when the asker's
+/// await finalizes (resolved or timed out) so a later await is not gated by a
+/// stale question.
+pub(super) fn clear_pending_questions_for_asker(asker: &str) {
+    with_questions(|questions| {
+        questions.retain(|(_, asker_id), _| asker_id != asker);
+    });
+}
+
+/// Observe a swarm event and mark the matching question's target as active if
+/// the event shows a turn starting or ending after the question was asked.
+fn note_question_event(asker: &str, event: &SwarmEvent) {
+    let SwarmEventType::StatusChange {
+        old_status,
+        new_status,
+    } = &event.event
+    else {
+        return;
+    };
+    let is_active = |status: &str| matches!(status, "running" | "streaming" | "thinking");
+    let is_terminal = |status: &str| {
+        matches!(
+            status,
+            "ready" | "completed" | "done" | "failed" | "crashed" | "stopped"
+        )
+    };
+    let turn_started = is_active(new_status);
+    let turn_ended = is_active(old_status) && is_terminal(new_status);
+    if !turn_started && !turn_ended {
+        return;
+    }
+    let key = (event.session_id.clone(), asker.to_string());
+    with_questions(|questions| {
+        if let Some(question) = questions.get_mut(&key)
+            && event.timestamp >= question.asked_at
+        {
+            question.saw_activity = true;
+        }
+    });
+}
+
+/// Gate a target's `done` flag on question evidence: once a question is
+/// pending, the target only counts as answered when it has run a turn (or
+/// produced a different report) since the question was delivered.
+fn apply_question_gate(asker: &str, member: &mut AwaitedMemberStatus) {
+    let key = (member.session_id.clone(), asker.to_string());
+    let mut resolved = false;
+    with_questions(|questions| {
+        let Some(question) = questions.get_mut(&key) else {
+            return;
+        };
+        if matches!(member.status.as_str(), "running" | "streaming" | "thinking") {
+            question.saw_activity = true;
+        }
+        let fresh_report = member.completion_report != question.baseline_report;
+        if fresh_report || question.saw_activity {
+            resolved = true;
+        } else {
+            // Not answered yet: suppress the pre-existing report so it can
+            // never be read as this question's answer.
+            member.done = false;
+            member.completion_report = None;
+        }
+    });
+    if resolved {
+        let nonce = with_questions(|questions| {
+            questions
+                .remove(&key)
+                .map(|question| question.nonce)
+                .unwrap_or(0)
+        });
+        if nonce != 0 {
+            crate::logging::info(&format!(
+                "comm question nonce {} answered: {} -> {}",
+                nonce, asker, member.session_id
+            ));
+        }
+    }
+}
+
+fn apply_question_gate_to_all(asker: &str, member_statuses: &mut [AwaitedMemberStatus]) {
+    for member in member_statuses.iter_mut() {
+        apply_question_gate(asker, member);
+    }
+}
+
+/// Resolve each watched id's swarm from the member registry. Whole-swarm
+/// watches use the asker's swarm; explicit ids may live in another swarm
+/// (cross-swarm DM), which is exactly why the event filter cannot be keyed on
+/// the asker's swarm alone.
+async fn resolve_watched_ids(
+    req_session_id: &str,
+    swarm_id: &str,
+    requested_ids: &[String],
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    swarms_by_id: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
+) -> (HashSet<String>, Vec<(String, Option<String>)>) {
+    if requested_ids.is_empty() {
+        let mut ids: Vec<String> = {
+            let swarms = swarms_by_id.read().await;
+            swarms
+                .get(swarm_id)
+                .map(|sessions| {
+                    sessions
+                        .iter()
+                        .filter(|session_id| session_id.as_str() != req_session_id)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        ids.sort();
+        let resolved = ids
+            .iter()
+            .map(|id| (id.clone(), Some(swarm_id.to_string())))
+            .collect::<Vec<_>>();
+        return (ids.into_iter().collect(), resolved);
+    }
+
+    let members = swarm_members.read().await;
+    let resolved = requested_ids
+        .iter()
+        .map(|id| (id.clone(), members.get(id).and_then(|member| member.swarm_id.clone())))
+        .collect::<Vec<_>>();
+    (requested_ids.iter().cloned().collect(), resolved)
+}
 
 pub(super) async fn awaited_member_statuses(
     req_session_id: &str,
@@ -205,6 +409,9 @@ async fn finalize_await(
     }
 
     respond_to_waiters(runtime, &state.key, completed, members, summary).await;
+    // The question/answer pair is finished (resolved or timed out): drop the
+    // nonce so a later await is not gated by it.
+    clear_pending_questions_for_asker(&state.session_id);
 }
 
 pub(super) async fn spawn_or_resume_await_members(
@@ -224,9 +431,38 @@ pub(super) async fn spawn_or_resume_await_members(
     tokio::spawn(async move {
         let mut event_rx = swarm_event_tx.subscribe();
         let deadline = deadline_to_instant(state.deadline_unix_ms);
+        // Every explicit id may live in a different swarm (cross-swarm DM is
+        // the normal case for independent sessions), so the watch set is the
+        // requested ids themselves, not the asker's swarm membership.
+        let (watched_ids, target_swarms) = resolve_watched_ids(
+            &req_session_id,
+            &swarm_id,
+            &requested_ids,
+            &swarm_members,
+            &swarms_by_id,
+        )
+        .await;
+        crate::logging::info(&format!(
+            "await_members watcher armed: asker={} swarm={} watching={:?}",
+            req_session_id,
+            swarm_id,
+            target_swarms
+                .iter()
+                .map(|(id, target_swarm)| format!(
+                    "{}@{}",
+                    id,
+                    target_swarm.as_deref().unwrap_or("unknown-swarm")
+                ))
+                .collect::<Vec<_>>()
+        ));
+        // Events are the fast path; this tick is the completeness path for a
+        // report that lands without a status transition.
+        let mut recheck = tokio::time::interval(RECHECK_INTERVAL);
+        recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        recheck.tick().await; // consume the immediate first tick
 
         loop {
-            let member_statuses = awaited_member_statuses(
+            let mut member_statuses = awaited_member_statuses(
                 &req_session_id,
                 &swarm_id,
                 &requested_ids,
@@ -235,6 +471,10 @@ pub(super) async fn spawn_or_resume_await_members(
                 &swarms_by_id,
             )
             .await;
+            // A pending question suppresses a pre-existing completion report:
+            // the target must have run a turn (or published a different
+            // report) since the question was delivered.
+            apply_question_gate_to_all(&req_session_id, &mut member_statuses);
 
             if member_statuses.is_empty() {
                 let summary = "No other members in swarm to wait for.".to_string();
@@ -275,12 +515,24 @@ pub(super) async fn spawn_or_resume_await_members(
                     finalize_await(&await_members_runtime, &state, false, member_statuses, summary).await;
                     return;
                 }
+                _ = recheck.tick() => {
+                    // Periodic completeness check: fall through and re-read
+                    // member state at the top of the loop.
+                }
                 event = event_rx.recv() => {
                     match event {
                         Ok(event) => {
-                            if event.swarm_id.as_deref() != Some(swarm_id.as_str()) {
+                            // A member belongs to its own swarm, which for an
+                            // explicit cross-swarm target is not the asker's.
+                            // Accept anything that concerns a watched member,
+                            // plus anything from the asker's own swarm so
+                            // whole-swarm watches keep their old semantics.
+                            let concerns_watched = watched_ids.contains(&event.session_id);
+                            let same_swarm = event.swarm_id.as_deref() == Some(swarm_id.as_str());
+                            if !concerns_watched && !same_swarm {
                                 continue;
                             }
+                            note_question_event(&req_session_id, &event);
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             // Dropped events are recoverable: the loop re-reads
@@ -344,7 +596,7 @@ pub(super) async fn handle_comm_await_members(
         );
         let mut persisted = load_state(&key);
 
-        let initial_statuses = awaited_member_statuses(
+        let mut initial_statuses = awaited_member_statuses(
             &req_session_id,
             &swarm_id,
             &requested_ids,
@@ -353,6 +605,10 @@ pub(super) async fn handle_comm_await_members(
             ctx.swarms_by_id,
         )
         .await;
+        // A pending question means the target's pre-existing report is not the
+        // answer yet, so the inline "already satisfied" fast path must not
+        // fire on it.
+        apply_question_gate_to_all(&req_session_id, &mut initial_statuses);
 
         if let Some(final_response) = persisted
             .as_ref()
