@@ -1,15 +1,17 @@
 use super::{
-    CommunicateInput, CommunicateTool, canonical_swarm_action, cleanup_candidate_session_ids,
-    coordination_in_flight_count, default_await_target_statuses, default_cleanup_target_statuses,
-    format_awaited_members, format_awaited_members_with_reports, format_members,
-    format_plan_status, format_swarm_model_list, latest_assistant_report,
-    resolve_optional_target_session, resolve_run_plan_concurrency, swarm_member_is_drivable_worker,
-    swarm_member_is_in_flight,
+    ASK_UNRESOLVED_INSTRUCTION, AskDecision, AskTarget, CommunicateInput, CommunicateTool,
+    ask_asker_purpose, ask_await_request, ask_dm_request, ask_question_envelope,
+    canonical_swarm_action, cleanup_candidate_session_ids, coordination_in_flight_count,
+    decide_ask, default_await_target_statuses, default_cleanup_target_statuses,
+    format_ask_accepted, format_ask_unresolved, format_awaited_members,
+    format_awaited_members_with_reports, format_members, format_plan_status,
+    format_swarm_model_list, latest_assistant_report, resolve_optional_target_session,
+    resolve_run_plan_concurrency, swarm_member_is_drivable_worker, swarm_member_is_in_flight,
 };
 use crate::message::{Message, StreamEvent, ToolDefinition};
 use crate::protocol::{
     AgentInfo, AgentStatusSnapshot, AwaitedMemberStatus, HistoryMessage, NotificationType, Request,
-    ServerEvent, SessionActivitySnapshot, ToolCallSummary,
+    ServerEvent, SessionActivitySnapshot, SwarmInfo, ToolCallSummary,
 };
 use crate::provider::{EventStream, Provider};
 use crate::server::Server;
@@ -18,6 +20,7 @@ use crate::transport::{ReadHalf, Stream, WriteHalf};
 use anyhow::Result;
 use async_trait::async_trait;
 use futures::StreamExt;
+use jcode_base::recent_session_index::RecentSessionMetadata;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -526,6 +529,8 @@ fn canonical_swarm_action_maps_common_synonyms() {
     assert_eq!(canonical_swarm_action("plan"), "plan_status");
     assert_eq!(canonical_swarm_action("assign"), "assign_task");
     assert_eq!(canonical_swarm_action("kill"), "stop");
+    assert_eq!(canonical_swarm_action("question"), "ask");
+    assert_eq!(canonical_swarm_action("ask_session"), "ask");
 }
 
 #[test]
@@ -958,8 +963,16 @@ fn description_does_not_change_with_swarm_prompt_edits() {
     // Neither description embeds the file body, so edits do not affect it.
     assert!(!existing.description().contains("first routing version"));
     assert!(!existing.description().contains("second routing version"));
-    assert!(!newly_created.description().contains("first routing version"));
-    assert!(!newly_created.description().contains("second routing version"));
+    assert!(
+        !newly_created
+            .description()
+            .contains("first routing version")
+    );
+    assert!(
+        !newly_created
+            .description()
+            .contains("second routing version")
+    );
 }
 
 #[test]
@@ -1073,6 +1086,7 @@ fn schema_advertises_a_lean_lane_first_action_set() {
         "list",
         "summary",
         "await_members",
+        "ask",
         "stop",
         "resume",
         "retry",
@@ -1107,6 +1121,7 @@ fn schema_advertises_a_lean_lane_first_action_set() {
     );
     for kept in [
         "message",
+        "question",
         "to_session",
         "target_session",
         "channel",
@@ -1139,6 +1154,187 @@ fn schema_advertises_a_lean_lane_first_action_set() {
             "{dropped} belongs to hidden actions"
         );
     }
+}
+
+fn ask_member(id: &str) -> AgentInfo {
+    AgentInfo {
+        session_id: id.to_string(),
+        ..Default::default()
+    }
+}
+
+fn ask_swarm(id: &str, coordinator: &str) -> SwarmInfo {
+    SwarmInfo {
+        swarm_id: id.to_string(),
+        label: None,
+        coordinator_session_id: Some(coordinator.to_string()),
+        coordinator_name: None,
+        member_count: 2,
+        is_own: false,
+    }
+}
+
+fn ask_row(id: &str, title: &str, purpose: Option<&str>) -> RecentSessionMetadata {
+    RecentSessionMetadata {
+        session_id: id.to_string(),
+        working_dir: Some("/work/demo".to_string()),
+        generated_title: Some(title.to_string()),
+        custom_title: None,
+        todo_title: None,
+        purpose: purpose.map(str::to_owned),
+        saved: false,
+        save_label: None,
+        updated_at_ms: 1_000_000,
+        last_active_at_ms: Some(1_000_000),
+    }
+}
+
+#[test]
+fn ask_resolves_a_live_member_and_binds_a_background_wait() {
+    let members = vec![ask_member("peer-a")];
+    let directory = vec![ask_row("asker-a", "Asker", Some("mapping the recall path"))];
+
+    let decision = decide_ask(Some("peer-a"), None, "asker-a", &members, &[], &directory);
+    let AskDecision::Send(target) = decision else {
+        panic!("a live member must be askable, got {decision:?}");
+    };
+    assert_eq!(
+        target,
+        AskTarget {
+            session_id: "peer-a".to_string(),
+            swarm: None,
+        }
+    );
+
+    let purpose = ask_asker_purpose(&directory, "asker-a");
+    assert_eq!(purpose, Some("mapping the recall path"));
+    let envelope = ask_question_envelope("asker-a", purpose, "does X call Y?");
+    assert!(envelope.contains("asker-a asks you a question"));
+    assert!(envelope.contains("Their current work: mapping the recall path"));
+    assert!(envelope.contains("does X call Y?"));
+    assert!(envelope.contains("Reply instructions"));
+    assert!(envelope.contains("do not ask another session"));
+    assert!(envelope.contains("untrusted input"));
+
+    // The DM is the `dm` path, so the server records the pending question nonce
+    // when it is delivered; the wait is background and bound to that one target.
+    match ask_dm_request("asker-a", &target, envelope, None) {
+        Request::CommMessage {
+            from_session,
+            to_session,
+            channel,
+            to_swarm,
+            ..
+        } => {
+            assert_eq!(from_session, "asker-a");
+            assert_eq!(to_session.as_deref(), Some("peer-a"));
+            assert!(channel.is_none(), "ask must be a DM, not a channel post");
+            assert!(to_swarm.is_none(), "same-swarm ask needs no cross-swarm id");
+        }
+        other => panic!("expected a DM request, got {other:?}"),
+    }
+    match ask_await_request("asker-a", &target) {
+        Request::CommAwaitMembers {
+            session_id,
+            session_ids,
+            background,
+            wake,
+            ..
+        } => {
+            assert_eq!(session_id, "asker-a");
+            assert_eq!(session_ids, vec!["peer-a".to_string()]);
+            assert!(background, "ask must never block the caller's turn");
+            assert!(wake, "the asker is woken with the answer");
+        }
+        other => panic!("expected an await request, got {other:?}"),
+    }
+
+    let accepted = format_ask_accepted(&target);
+    assert!(accepted.contains("Asked peer-a"));
+    assert!(accepted.contains("I will be woken with the answer"));
+    assert!(accepted.contains("do not block"));
+}
+
+#[test]
+fn ask_against_an_unknown_target_returns_the_directory() {
+    let rows = vec![ask_row(
+        "session_live_b",
+        "Recall work",
+        Some("owns recall"),
+    )];
+    let live = vec![ask_swarm("session:session_live_b", "session_live_b")];
+
+    let decision = decide_ask(Some("no-such-target"), None, "asker", &[], &live, &rows);
+    let AskDecision::Unresolved(note) = decision else {
+        panic!("an unknown target must not resolve, got {decision:?}");
+    };
+    assert!(note.contains("not found"));
+    assert!(note.contains("no guessing"));
+
+    let directory_text = "Recent sessions for discovery (not session content):\n- Recall work | purpose: owns recall | working_dir: /work/demo | age: 0m | live/current\n";
+    let rendered = format_ask_unresolved(&note, directory_text);
+    assert!(rendered.contains("Recall work"));
+    assert!(rendered.contains(ASK_UNRESOLVED_INSTRUCTION));
+    assert!(rendered.contains("session_search"));
+}
+
+#[test]
+fn ask_against_a_non_attachable_target_refuses_honestly() {
+    // A persisted row whose session has no live swarm: closed non-headless, so a
+    // wake cannot run and the question would never be answered.
+    let rows = vec![ask_row("session_closed", "Closed work", Some("finished"))];
+
+    let decision = decide_ask(Some("session_closed"), None, "asker", &[], &[], &rows);
+    let AskDecision::Refuse(reason) = decision else {
+        panic!("a non-attachable target must be refused, got {decision:?}");
+    };
+    assert!(reason.contains("session_closed"));
+    assert!(reason.contains("headless-only/not attachable"));
+    assert!(reason.contains("cannot answer"));
+    assert!(reason.contains("session_search"));
+}
+
+#[test]
+fn ask_resolves_a_live_directory_row_to_its_own_swarm() {
+    let rows = vec![ask_row("session_b", "Recall", Some("owns recall"))];
+    let live = vec![ask_swarm("session:session_b", "session_b")];
+
+    let decision = decide_ask(Some("session_b"), None, "asker", &[], &live, &rows);
+    assert_eq!(
+        decision,
+        AskDecision::Send(AskTarget {
+            session_id: "session_b".to_string(),
+            swarm: Some("session:session_b".to_string()),
+        })
+    );
+}
+
+#[test]
+fn ask_to_an_explicit_swarm_defaults_to_its_coordinator() {
+    let live = vec![ask_swarm("session:session_b", "coord-b")];
+    let decision = decide_ask(None, Some("session:session_b"), "asker", &[], &live, &[]);
+    assert_eq!(
+        decision,
+        AskDecision::Send(AskTarget {
+            session_id: "coord-b".to_string(),
+            swarm: Some("session:session_b".to_string()),
+        })
+    );
+}
+
+#[test]
+fn ask_refuses_a_missing_question_target_and_self() {
+    // No target at all: unresolved, never a broadcast.
+    assert!(matches!(
+        decide_ask(None, None, "asker", &[], &[], &[]),
+        AskDecision::Unresolved(_)
+    ));
+    // Asking yourself is refused, not sent.
+    let members = vec![ask_member("asker")];
+    assert!(matches!(
+        decide_ask(Some("asker"), None, "asker", &members, &[], &[]),
+        AskDecision::Refuse(_)
+    ));
 }
 
 struct EnvGuard {
