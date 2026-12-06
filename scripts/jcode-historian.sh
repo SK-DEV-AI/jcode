@@ -216,16 +216,17 @@ wait_if_paused() {
   done
 }
 
-# Route tiers, updated 2026-11-30 on the user's order. `reflection/beam:free` is GONE
-# from the gateway (verified 2026-11-29/30: no longer served), and the old
-# `poolside/laguna-s-2.1-free` fallback went with it. The free set is exactly two
-# routes now, and both are used before anything else:
-#   flint first  - 262k window, keeps multi-step consolidation coherent
-#   glyph second - 256k window, stalled once on a long multi-step job, so it is the
+# Route tiers, updated 2026-12-06 against the live upstream catalogue. `recursive/flint-v1.0:free`,
+# `reflection/beam:free` and `poolside/laguna-s-2.1-free` are RETIRED: upstream answers 403
+# ("Flint has been retired", "The free Beam 1.0 tier has ended"), so naming them costs a failover
+# round on every run. The free set is now three routes, used before anything else:
+#   flint 1.1    - 262k window, keeps multi-step consolidation coherent
+#   glyph        - 256k window, stalled once on a long multi-step job, so it is the
 #                  retry tier, not the primary
+# beam-contrib - 1M window successor to beam 1.0, third free tier
 # ds-v4.1-flash stays the LAST resort (paid tier) and is only reached when
-# ALLOW_PAID=1. Never reach it by accident: the two free tiers are tried first.
-HIST_MODEL="${JCODE_HISTORIAN_MODEL:-cmdcode2api:recursive/flint-v1.0:free}"
+# ALLOW_PAID=1. Never reach it by accident: the free tiers are tried first.
+HIST_MODEL="${JCODE_HISTORIAN_MODEL:-cmdcode2api:recursive/flint-v1.1:free}"
 HIST_FALLBACK_MODEL="${JCODE_HISTORIAN_FALLBACK_MODEL:-cmdcode2api:stealth/glyph-cluster:free}"
 if [ "$ALLOW_PAID" = "0" ]; then
   HIST_LAST_MODEL="${JCODE_HISTORIAN_LAST_MODEL:-cmdcode2api:stealth/glyph-cluster:free}"
