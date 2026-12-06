@@ -1949,7 +1949,11 @@ impl Agent {
 
                     match result {
                         Ok(output) => {
-                            let output = cap_tool_output_for_history(&tc.name, output);
+                            let output = cap_tool_output_for_history(
+                                &tc.name,
+                                output,
+                                Some((&self.session.id, &tc.id)),
+                            );
                             let _ = event_tx.send(ServerEvent::ToolDone {
                                 id: tc.id.clone(),
                                 name: tc.name.clone(),

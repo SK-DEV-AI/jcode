@@ -43,7 +43,11 @@ fn truncate_tool_output_head_tail(content: &str, max_chars: usize) -> (String, u
     (format!("{}{}{}", head, marker, tail), elided)
 }
 
-pub(super) fn cap_tool_output_for_history(tool_name: &str, mut output: ToolOutput) -> ToolOutput {
+pub(super) fn cap_tool_output_for_history(
+    tool_name: &str,
+    mut output: ToolOutput,
+    offload: Option<(&str, &str)>,
+) -> ToolOutput {
     // Content-aware compression for log-shaped tool output (bash first).
     // Off by default (JCODE_TOOL_COMPRESS); byte-for-byte preservation of
     // surviving lines; long linear files pass through untouched. Runs before
@@ -57,9 +61,39 @@ pub(super) fn cap_tool_output_for_history(tool_name: &str, mut output: ToolOutpu
     }
 
     let (kept, elided) = truncate_tool_output_head_tail(&output.output, cap);
+    // Truncation used to DELETE the seam. For a log-shaped result that is where
+    // the error usually is, and the old note told the model to "redirect large
+    // logs to a file" — advice it can no longer follow, because the run already
+    // happened. `read` is excluded: its source file still exists and a targeted
+    // re-read is cheaper than a second copy on disk. Everything else is
+    // offloaded in full (chunks + a readable path) so the cap costs tokens, not
+    // information.
+    let recovery = match offload {
+        Some((session_id, tool_use_id)) if tool_name != "read" => {
+            match super::Agent::offload_chunk_result(
+                session_id,
+                tool_use_id,
+                Some(tool_name),
+                &output.output,
+            ) {
+                Some((path, _substitution, chunks)) => format!(
+                    " The full result is recoverable: {} chunk(s) starting at {}. Read the exact section you need from that file.",
+                    chunks,
+                    path.display()
+                ),
+                None => String::new(),
+            }
+        }
+        _ => String::new(),
+    };
     output.output = format!(
-        "{}\n\n[Tool output truncated by jcode: tool `{}` produced {} chars; kept head+tail ({} chars total, {} chars elided at seam) to protect the remote protocol, session history, and prompt cache. Redirect large logs to a file and read targeted sections.]",
-        kept, tool_name, original_chars, kept.chars().count(), elided,
+        "{}\n\n[Tool output truncated by jcode: tool `{}` produced {} chars; kept head+tail ({} chars total, {} chars elided at seam) to protect the remote protocol, session history, and prompt cache.{}]",
+        kept,
+        tool_name,
+        original_chars,
+        kept.chars().count(),
+        elided,
+        recovery
     );
     output
 }
@@ -215,12 +249,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn oversized_output_is_recoverable_not_deleted() {
+        // The cap used to truncate and DISCARD the seam, which for a log is
+        // where the error is. With an offload context the full body must land
+        // on disk and the note must name the path.
+        let _guard = crate::storage::lock_test_env();
+        let home = tempfile::tempdir().unwrap();
+        struct RestoreHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreHome {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(home) => crate::env::set_var("JCODE_HOME", home),
+                    None => crate::env::remove_var("JCODE_HOME"),
+                }
+                crate::config::Config::invalidate_cache();
+            }
+        }
+        let _restore = RestoreHome(std::env::var_os("JCODE_HOME"));
+        crate::env::set_var("JCODE_HOME", home.path());
+        crate::config::Config::invalidate_cache();
+
+        let body = format!(
+            "first line\n{0}ERROR 42 at the seam: it broke\n{0}last line\n",
+            "filler line for the middle of a long log\n".repeat(4_000)
+        );
+        let capped = cap_tool_output_for_history(
+            "bash",
+            ToolOutput::new(body.clone()),
+            Some(("session_offload_test", "call_1")),
+        );
+        assert!(
+            capped.output.contains("recoverable"),
+            "the note must say the body is recoverable: {}",
+            &capped.output[..capped.output.len().min(400)]
+        );
+        assert!(
+            !capped.output.contains("ERROR 42 at the seam"),
+            "the inline copy is still bounded by the cap"
+        );
+
+        // The full body is on disk and readable.
+        let mut recovered = String::new();
+        let mut stack = vec![home.path().join("sessions").join("offloaded")];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(text) = std::fs::read_to_string(&path) {
+                    recovered.push_str(&text);
+                }
+            }
+        }
+        assert!(
+            recovered.contains("ERROR 42 at the seam"),
+            "the elided seam must be recoverable from the offload files"
+        );
+        assert_eq!(
+            recovered.replace('\r', "").chars().filter(|c| *c != '\u{0}').count() > body.len() / 2,
+            true,
+            "and it must be essentially the whole body"
+        );
+    }
+
+    #[test]
     fn authoritative_diff_text_survives_history_conversion_and_serialization() {
         let text =
             "Edited f\n\nFile diff:\n```diff\n--- f\n+++ f\n@@ -39,1 +39,1 @@\n-old\n+new\n```\n";
         let blocks = tool_output_to_content_blocks(
             "edit-call".into(),
-            cap_tool_output_for_history("edit", ToolOutput::new(text)),
+            cap_tool_output_for_history("edit", ToolOutput::new(text), None),
         );
         let serialized = serde_json::to_string(&blocks).unwrap();
         let restored: Vec<ContentBlock> = serde_json::from_str(&serialized).unwrap();
@@ -233,14 +334,14 @@ mod tests {
     #[test]
     fn cap_tool_output_leaves_small_output_unchanged() {
         let output = ToolOutput::new("short output");
-        let capped = cap_tool_output_for_history("bash", output.clone());
+        let capped = cap_tool_output_for_history("bash", output.clone(), None);
         assert_eq!(capped.output, output.output);
     }
 
     #[test]
     fn cap_tool_output_leaves_exact_cap_unchanged() {
         let output = ToolOutput::new("x".repeat(MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY));
-        let capped = cap_tool_output_for_history("bash", output.clone());
+        let capped = cap_tool_output_for_history("bash", output.clone(), None);
         assert_eq!(capped.output, output.output);
     }
 
@@ -252,13 +353,18 @@ mod tests {
             "M".repeat(MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY),
             "TAIL".repeat(100)
         );
-        let capped = cap_tool_output_for_history("bash", ToolOutput::new(content.clone()));
+        let capped = cap_tool_output_for_history("bash", ToolOutput::new(content.clone()), None);
         assert!(capped.output.len() < content.len());
         assert!(capped.output.contains("Tool output truncated by jcode"));
         assert!(capped.output.contains("tool `bash` produced"));
         assert!(capped.output.contains("kept head+tail"));
         assert!(capped.output.contains("chars elided"));
-        assert!(capped.output.contains("Redirect large logs to a file"));
+        // No offload context here, so there is nothing to point at and nothing
+        // is claimed: the note must not promise a recovery path that does not
+        // exist (`Redirect large logs to a file` was advice the run had already
+        // made impossible).
+        assert!(!capped.output.contains("recoverable"));
+        assert!(!capped.output.contains("Redirect large logs"));
         assert!(capped.output.starts_with("HEAD"));
         assert!(capped.output.contains("TAILTAIL"));
     }
