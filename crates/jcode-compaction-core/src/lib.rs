@@ -501,7 +501,18 @@ pub fn compacted_summary_text_block(summary: &str, compacted_messages: usize) ->
              what was dropped, so treat any path, number, or decision you cannot quote as unread._"
         )
     };
-    format!("## Previous Conversation Summary\n\n{notice}\n\n{summary}\n\n---\n\n")
+    // An empty summary is a real state, not an error: the span may have been dropped by the
+    // emergency path with nothing worth carrying, or the provider's native compaction payload
+    // may have been unreadable. Say so, instead of rendering a blank section that a reader
+    // has to interpret, and instead of ever storing a notice IN the summary (model-lab
+    // handoff §6).
+    let body = if summary.trim().is_empty() {
+        "_No summary is available for the compacted span. The full transcript remains on disk; \
+         recover any exact path, command, or decision from it rather than from this block._"
+    } else {
+        summary
+    };
+    format!("## Previous Conversation Summary\n\n{notice}\n\n{body}\n\n---\n\n")
 }
 
 /// Build the compaction prompt.
@@ -1425,10 +1436,32 @@ pub fn build_emergency_summary_text(
 ) -> String {
     let mut summary_parts: Vec<String> = Vec::new();
 
+    let had_existing = existing_summary.is_some_and(|existing| !existing.is_empty());
     if let Some(existing) = existing_summary
         && !existing.is_empty()
     {
         summary_parts.push(existing.to_string());
+    }
+
+    let mut file_mentions = Vec::new();
+    let mut tool_names = HashSet::new();
+    for msg in dropped_messages {
+        collect_emergency_summary_hints(msg, &mut tool_names, &mut file_mentions);
+    }
+
+    // The user's own words are the most valuable thing in any dropped span, and they are
+    // the one thing a salvage pass can always carry. Without this, a plain conversation
+    // (no tools, no file paths) salvaged to a record whose only content was the "messages
+    // were dropped" sentence -- a notice stored as a summary, which is the defect the
+    // model-lab handoff §6 names. Verbatim, newest last, each capped.
+    let user_quotes = collect_emergency_user_quotes(dropped_messages);
+
+    // Nothing real to carry at all: return empty and let the absence be the signal. The
+    // drop itself is already reported by the compaction event, the started notice, and
+    // the log.
+    if !had_existing && tool_names.is_empty() && file_mentions.is_empty() && user_quotes.is_empty()
+    {
+        return String::new();
     }
 
     summary_parts.push(format!(
@@ -1439,10 +1472,15 @@ pub fn build_emergency_summary_text(
         token_budget / 1000,
     ));
 
-    let mut file_mentions = Vec::new();
-    let mut tool_names = HashSet::new();
-    for msg in dropped_messages {
-        collect_emergency_summary_hints(msg, &mut tool_names, &mut file_mentions);
+    if !user_quotes.is_empty() {
+        summary_parts.push(format!(
+            "User messages in the dropped span, verbatim (oldest first):\n{}",
+            user_quotes
+                .iter()
+                .map(|quote| format!("- {quote}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
     }
 
     if !tool_names.is_empty() {
@@ -1459,6 +1497,51 @@ pub fn build_emergency_summary_text(
     }
 
     summary_parts.join("\n\n")
+}
+
+/// How many dropped user messages the emergency salvage quotes, and how much of each.
+const EMERGENCY_USER_QUOTES: usize = 6;
+const EMERGENCY_USER_QUOTE_CHARS: usize = 400;
+
+/// Verbatim user messages from a dropped span, keeping the most recent ones in order.
+///
+/// Deterministic, model-free, and always available: the user's own words are the one
+/// salvage that exists even when the span contains no tool calls and no file paths. That
+/// is what stops an emergency record from being a bare "N messages were dropped" notice.
+fn collect_emergency_user_quotes(messages: &[Message]) -> Vec<String> {
+    let mut quotes: Vec<String> = Vec::new();
+    for msg in messages {
+        if msg.role != Role::User {
+            continue;
+        }
+        let text = msg
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        // A URL is noise in a salvage record, and the same rule the anchor extractor uses:
+        // anything containing `://` is not a token worth carrying.
+        let text = text
+            .split_whitespace()
+            .filter(|word| !word.contains("://"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if text.trim().is_empty() {
+            continue;
+        }
+        let mut quote: String = text.chars().take(EMERGENCY_USER_QUOTE_CHARS).collect();
+        if text.chars().count() > EMERGENCY_USER_QUOTE_CHARS {
+            quote.push('…');
+        }
+        quotes.push(quote);
+    }
+    let keep_from = quotes.len().saturating_sub(EMERGENCY_USER_QUOTES);
+    quotes.drain(..keep_from);
+    quotes
 }
 
 fn collect_emergency_summary_hints(
@@ -2442,6 +2525,50 @@ the code. It previously described the cut in terms the reader could not check."
         assert!(summary.contains("Tools used: read"));
         assert!(summary.contains("Files referenced: Cargo.toml, src/compaction.rs"));
         assert!(!summary.contains("https://example.com"));
+    }
+
+    #[test]
+    fn emergency_summary_carries_the_user_words_when_nothing_else_exists() {
+        // A plain conversation: no tool calls, no file paths, no inherited summary. The old
+        // behaviour produced a record whose only content was "N messages were dropped", i.e. a
+        // notice stored in the summary field (model-lab handoff §6).
+        let messages = vec![
+            Message::user("please make the retry loop stop after three attempts"),
+            Message::user("and never touch the vendored directory"),
+        ];
+        let summary = build_emergency_summary_text(None, 2, 201_000, 200_000, &messages);
+
+        assert!(summary.contains("2 messages were dropped"), "{summary}");
+        assert!(
+            summary.contains("please make the retry loop stop after three attempts"),
+            "the user's own words must survive the salvage: {summary}"
+        );
+        assert!(
+            summary.contains("and never touch the vendored directory"),
+            "{summary}"
+        );
+        // Ordering is oldest first, so the later instruction comes later.
+        assert!(
+            summary.find("retry loop").unwrap() < summary.find("vendored").unwrap(),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn emergency_summary_is_empty_when_there_is_nothing_to_carry() {
+        // Only assistant prose, nothing inherited: there is no summary here, only a notice, so
+        // the field stays empty and the absence is the signal.
+        let messages = vec![Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: "I will look into it.".to_string(),
+                cache_control: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        }];
+        let summary = build_emergency_summary_text(None, 3, 201_000, 200_000, &messages);
+        assert_eq!(summary, "");
     }
 
     #[test]

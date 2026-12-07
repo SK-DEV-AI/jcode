@@ -2147,7 +2147,7 @@ async fn messages_for_provider_replays_persisted_native_compaction_in_auto_mode(
 }
 
 #[tokio::test]
-async fn oversized_openai_native_compaction_is_persisted_as_text_fallback() {
+async fn oversized_openai_native_compaction_persists_absence_not_a_notice() {
     let provider: Arc<dyn Provider> = Arc::new(NativeAutoCompactionProvider);
     let registry = Registry::new(provider.clone()).await;
     let mut agent = Agent::new(provider, registry);
@@ -2179,10 +2179,13 @@ async fn oversized_openai_native_compaction_is_persisted_as_text_fallback() {
         .as_ref()
         .expect("compaction should be persisted");
     assert!(state.openai_encrypted_content.is_none());
+    // A discard notice is NOT a summary: the field stays empty and absence is the signal
+    // (model-lab handoff §6). Storing the notice here made 42 of 220 records unreadable as
+    // summaries.
     assert!(
-        state
-            .summary_text
-            .contains("OpenAI native compaction state was discarded")
+        state.summary_text.trim().is_empty(),
+        "discard notice must not be stored as a summary: {:?}",
+        state.summary_text
     );
 
     let (messages, event) = agent.messages_for_provider();
@@ -2197,7 +2200,16 @@ async fn oversized_openai_native_compaction_is_persisted_as_text_fallback() {
     match &messages[0].content[0] {
         ContentBlock::Text { text, .. } => {
             assert!(text.contains("Previous Conversation Summary"));
-            assert!(text.contains("OpenAI native compaction state was discarded"));
+            // The reader is told the truth about the missing summary, in the renderer's
+            // words, not in a stored notice masquerading as one.
+            assert!(
+                text.contains("No summary is available for the compacted span"),
+                "expected an honest empty-summary block, got {text}"
+            );
+            assert!(
+                !text.contains("OpenAI native compaction state was discarded"),
+                "the discard notice leaked into the summary block: {text}"
+            );
         }
         other => panic!("expected text fallback summary, got {other:?}"),
     }

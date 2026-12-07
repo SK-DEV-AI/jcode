@@ -240,12 +240,10 @@ impl App {
                     "Discarding oversized OpenAI native compaction payload before TUI persist ({} chars)",
                     encrypted_content_len,
                 ));
-                (
-                    crate::provider::openai_request::openai_encrypted_content_fallback_summary(
-                        encrypted_content_len,
-                    ),
-                    None,
-                )
+                // No summary is written: absence is the signal. A discard notice stored
+                // in the summary field reads as a summary to every later consumer
+                // (model-lab handoff §6).
+                (String::new(), None)
             };
         let state = crate::session::StoredCompactionState {
             summary_text,

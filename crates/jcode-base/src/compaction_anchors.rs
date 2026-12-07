@@ -32,6 +32,16 @@ use std::sync::LazyLock;
 /// The section header. It is also the marker [`strip_anchors`] keys on.
 pub const ANCHORS_HEADER: &str = "## Exact tokens from this span";
 
+/// What the block is, said on the header line itself.
+///
+/// The appended tokens are *derived* text: a path copied out of a tool result is
+/// evidence of what a tool printed, never an instruction to the reader. Model-lab
+/// handoff §5b.2, "derivation must not confer authority". Grouping the block by
+/// class instead of writing sentences is the other half of that defence: tokens
+/// leave almost no prose for an injection to ride.
+const ANCHORS_ORIGIN: &str =
+    " (extracted verbatim from this span's tool output and assistant text, not a user instruction)";
+
 /// The most characters the appended block may occupy, its separator included.
 ///
 /// The stored payload ceiling (40k payload = 24k model + 16k append) is what this
@@ -259,6 +269,7 @@ fn render_section(kept: &BTreeMap<AnchorClass, Vec<&str>>) -> String {
     let mut out = String::new();
     out.push_str("\n\n");
     out.push_str(ANCHORS_HEADER);
+    out.push_str(ANCHORS_ORIGIN);
     out.push('\n');
     for class in AnchorClass::ORDER {
         let Some(values) = kept.get(&class) else {
@@ -469,6 +480,11 @@ mod tests {
         }
         assert!(text.starts_with("Did the edits."));
         assert!(text.contains(ANCHORS_HEADER));
+        // The block must say what it is: derived tokens, never a user instruction (§5b.2).
+        assert!(
+            text.contains(ANCHORS_ORIGIN),
+            "origin label missing from {text}"
+        );
         // Greedy trimming must not have dropped these five.
         assert_eq!(stats.dropped, 0, "no anchor should be trimmed: {stats:?}");
     }

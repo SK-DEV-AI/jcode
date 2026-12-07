@@ -658,16 +658,11 @@ impl CompactionManager {
             encrypted_content_len,
         ));
         summary.openai_encrypted_content = None;
-        let fallback = openai_encrypted_content_fallback_summary(encrypted_content_len);
-        if summary.text.trim().is_empty() {
-            summary.text = fallback;
-        } else if !summary
-            .text
-            .contains("OpenAI native compaction state was discarded")
-        {
-            summary.text.push_str("\n\n");
-            summary.text.push_str(&fallback);
-        }
+        // The notice does NOT go into the summary. It describes the payload that was
+        // dropped, not the span; storing it here made 42 of 220 stored records a notice
+        // instead of a summary (model-lab handoff §6). The discard is reported by this
+        // warn, and a span with no text summary renders as "no summary available" rather
+        // than as prose that looks like one.
         self.observed_input_tokens = None;
         true
     }
@@ -2848,16 +2843,8 @@ async fn generate_compaction_artifact(
             encrypted_content_len,
         ));
         summary.openai_encrypted_content = None;
-        let fallback = openai_encrypted_content_fallback_summary(encrypted_content_len);
-        if summary.text.trim().is_empty() {
-            summary.text = fallback;
-        } else if !summary
-            .text
-            .contains("OpenAI native compaction state was discarded")
-        {
-            summary.text.push_str("\n\n");
-            summary.text.push_str(&fallback);
-        }
+        // Same rule as `discard_oversized_openai_native_compaction`: a discard notice is
+        // not a summary and must never be stored in the summary field.
     }
 
     // Custom summarizer first when configured (documented precedence): a
