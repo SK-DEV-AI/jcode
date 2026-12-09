@@ -35,11 +35,16 @@ HIST_SOURCE="${JCODE_HOOK_SOURCE:-close}"
 # fallback tiers were never tried. A slow free model must cost its tier, not the run.
 HIST_TIMEOUT="${JCODE_HISTORIAN_TIMEOUT:-900}"
 HIST_MAX_TURNS="${JCODE_HISTORIAN_MAX_TURNS:-6}"
+HIST_CHUNK_MESSAGES="${JCODE_HISTORIAN_CHUNK_MESSAGES:-200}"
+HIST_DRY_RUN="${JCODE_HISTORIAN_DRY_RUN:-0}"
+case "$HIST_CHUNK_MESSAGES" in ''|*[!0-9]*|0) HIST_CHUNK_MESSAGES=200 ;; esac
+[ "$HIST_CHUNK_MESSAGES" -gt 10000 ] && HIST_CHUNK_MESSAGES=10000
 HIST_STALE_MIN="$(( HIST_TIMEOUT * 2 / 60 ))"
 
 # ---- corruption gate ----
 CORRUPT_MARKER="$HOME/.jcode/sessions/$SID.corrupt"
 if [ -f "$CORRUPT_MARKER" ]; then
+  [ "$HIST_DRY_RUN" = "1" ] && exit 0
   hlog "skip reason=corrupt-marked $V2TAG"
   exit 0
 fi
@@ -66,6 +71,7 @@ PY
 case "$VALIDATE_OUT" in
   ok) : ;;
   bad-shape)
+    [ "$HIST_DRY_RUN" = "1" ] && exit 0
     hlog "skip reason=corrupt-shape sid=$SID $V2TAG"
     mkdir -p "$QUARANTINE_DIR" 2>/dev/null || true
     ts="$(date -u '+%Y%m%dT%H%M%SZ')"
@@ -73,6 +79,7 @@ case "$VALIDATE_OUT" in
     printf '%s reason=bad-shape quarantine=%s\n' "$ts" "$QUARANTINE_DIR/$SID.$ts.json" > "$CORRUPT_MARKER" 2>/dev/null || true
     exit 0 ;;
   corrupt:*)
+    [ "$HIST_DRY_RUN" = "1" ] && exit 0
     hlog "skip reason=corrupt-session detail=${VALIDATE_OUT#corrupt:} $V2TAG"
     mkdir -p "$QUARANTINE_DIR" 2>/dev/null || true
     ts="$(date -u '+%Y%m%dT%H%M%SZ')"
@@ -89,14 +96,49 @@ esac
 
 # worker skip
 if grep -q '"parent_id": *"[^"]' "$SESS_FILE" 2>/dev/null; then
+  [ "$HIST_DRY_RUN" = "1" ] && exit 0
   hlog "skip reason=worker-parent-id $V2TAG"
   exit 0
 fi
 
 SESS_BYTES="$(wc -c < "$SESS_FILE" 2>/dev/null | tr -d ' ' || echo 0)"
 SESS_BYTES="${SESS_BYTES:-0}"
-if [ "$SESS_BYTES" -ge 524288000 ]; then
+if [ "$SESS_BYTES" -ge 524288000 ] && [ "$HIST_DRY_RUN" != "1" ]; then
   hlog "skip reason=runaway-size bytes=$SESS_BYTES $V2TAG"
+  exit 0
+fi
+MESSAGE_COUNT="$(python3 - "$SESS_FILE" <<'PY'
+import json,sys
+try: print(len(json.load(open(sys.argv[1])).get('messages', [])))
+except Exception: print(0)
+PY
+)"
+MESSAGE_COUNT="${MESSAGE_COUNT:-0}"
+CHUNK_COUNT=$(( (MESSAGE_COUNT + HIST_CHUNK_MESSAGES - 1) / HIST_CHUNK_MESSAGES ))
+[ "$CHUNK_COUNT" -lt 1 ] && CHUNK_COUNT=1
+if [ "$HIST_DRY_RUN" = "1" ]; then
+  if [ "${JCODE_HISTORIAN_DRY_RUN_SELF_TEST:-0}" = "1" ]; then
+    python3 - "$MESSAGE_COUNT" "$HIST_CHUNK_MESSAGES" <<'PY'
+import sys
+n, size = map(int, sys.argv[1:])
+assert size > 0
+spans=[(i,min(n,i+size)) for i in range(0,n,size)] or [(0,0)]
+assert spans[0][0] == 0 and spans[-1][1] == n
+assert all(a < b for a,b in spans) if n else spans == [(0,0)]
+assert all(spans[i][1] == spans[i+1][0] for i in range(len(spans)-1))
+assert all(b-a <= size for a,b in spans)
+print(f"self-test=pass messages={n} chunks={len(spans)}");
+PY
+  fi
+  python3 - "$MESSAGE_COUNT" "$HIST_CHUNK_MESSAGES" <<'PY'
+import sys
+n, size = map(int, sys.argv[1:])
+count = max(1, (n + size - 1) // size)
+print(f"dry-run messages={n} chunk_messages={size} chunks={count}")
+for i in range(count):
+    start, end = i * size, min(n, (i + 1) * size)
+    print(f"chunk={i+1}/{count} messages=[{start},{end}) count={end-start} coverage={end}/{n}")
+PY
   exit 0
 fi
 ROLES="$({ grep -o '"role"[ ]*:[ ]*"\(user\|assistant\)"' "$SESS_FILE" 2>/dev/null || true; } | wc -l | tr -d ' ')"
@@ -188,7 +230,7 @@ trap 'rc=$?; rmdir "$LOCKDIR" 2>/dev/null || true; if [ "$rc" -ne 0 ]; then hlog
 # checkpoint init (state dir is NOT the lock dir, so the lock stays releasable)
 mkdir -p "$STATEDIR" 2>/dev/null || true
 if [ ! -f "$CKPT" ]; then
-  printf '{"schema_version":1,"session_id":"%s","mode":"%s","bytes":%s,"started_at":"%s","last_heartbeat_at":"%s","candidates":[],"next_cursor":0,"completed":false}\n' \
+  printf '{"schema_version":1,"session_id":"%s","mode":"%s","bytes":%s,"started_at":"%s","last_heartbeat_at":"%s","candidates":[],"next_cursor":0,"covered_messages":0,"completed":false}\n' \
     "$SID" "$HIST_MODE" "$SESS_BYTES" "$(date -u '+%FT%TZ')" "$(date -u '+%FT%TZ')" > "$CKPT" 2>/dev/null || true
 fi
 touch "$HEARTBEAT" 2>/dev/null || true
@@ -214,6 +256,24 @@ wait_if_paused() {
       *) return 0 ;;
     esac
   done
+}
+
+checkpoint_coverage() {
+  local covered="$1" complete="$2"
+  python3 - "$CKPT" "$covered" "$complete" "$MESSAGE_COUNT" <<'PY' 2>/dev/null || true
+import json,sys,datetime,os
+p,covered,complete,total=sys.argv[1:]
+try:
+    d=json.load(open(p))
+    d['covered_messages']=int(covered)
+    d['message_count']=int(total)
+    d['completed']=(complete == '1' and int(covered) == int(total))
+    d['last_heartbeat_at']=datetime.datetime.now(datetime.timezone.utc).isoformat()
+    tmp=p+'.tmp'
+    with open(tmp,'w') as f: json.dump(d,f); f.flush(); os.fsync(f.fileno())
+    os.replace(tmp,p)
+except Exception: pass
+PY
 }
 
 # Route tiers, updated 2026-12-06 against the live upstream catalogue. `recursive/flint-v1.0:free`,
@@ -251,20 +311,31 @@ START=$(date +%s)
 (
   CODE=0
   run_hist() {
+    RUN_OUTPUT="$(mktemp "$STATEDIR/chunk-output.XXXXXX")" || return 1
     JCODE_HOOKS_DISABLED=1 JCODE_RUN_AUTO_POKE_MAX_TURNS="$HIST_MAX_TURNS" \
       timeout "$RUN_TIMEOUT" "$HOME/.jcode/builds/custom" \
-      run --parent "$SID" -m "$1" "$HIST_PROMPT" \
-      >/dev/null 2>&1
+      run --parent "$SID" -m "$1" "$2" \
+      >"$RUN_OUTPUT" 2>&1
   }
   USED_MODEL="$HIST_MODEL"
   ATTEMPT=0
+  COVERED="$(python3 - "$CKPT" "$MESSAGE_COUNT" <<'PY'
+import json,sys
+try:
+ d=json.load(open(sys.argv[1])); n=int(d.get('covered_messages',0)); total=int(sys.argv[2]); print(n if d.get('message_count')==total and 0<=n<=total else 0)
+except Exception: print(0)
+PY
+)"
+  CHUNK_INDEX=$(( COVERED / HIST_CHUNK_MESSAGES ))
+  if [ "$COVERED" -eq "$MESSAGE_COUNT" ]; then CHUNK_INDEX="$CHUNK_COUNT"; fi
   run_tier() {
-    local model="$1" tries="$2" i=1
+    local model="$1" tries="$2" prompt="$3" i=1
     while :; do
       ATTEMPT=$i
-      wait_if_paused || { CODE=0; return 0; }
-      c="$(check_control)"; [ "$c" = "cancel" ] && { CODE=0; return 0; }
-      if run_hist "$model"; then
+      wait_if_paused || { CODE=0; return 2; }
+      c="$(check_control)"; case "$c" in cancel|yield) CODE=0; return 2 ;; esac
+      [ "$c" = "finish_fast" ] && { CODE=0; return 2; }
+      if run_hist "$model" "$prompt"; then
         CODE=0; USED_MODEL="$model"; return 0
       else
         CODE=$?
@@ -281,32 +352,42 @@ START=$(date +%s)
       i=$((i + 1))
     done
   }
-  if run_tier "$HIST_MODEL" "$HIST_ATTEMPTS"; then
-    :
-  else
-    hlog "tier-exhausted tier=1 model=$HIST_MODEL attempts=$ATTEMPT last_exit=$CODE -> $HIST_FALLBACK_MODEL $V2TAG"
-    if run_tier "$HIST_FALLBACK_MODEL" "$HIST_ATTEMPTS"; then
-      :
+  while [ "$CHUNK_INDEX" -lt "$CHUNK_COUNT" ]; do
+    if ! wait_if_paused; then CODE=0; break; fi
+    control="$(check_control)"
+    case "$control" in cancel|yield) CODE=0; break ;; finish_fast) CODE=0; break ;; esac
+    chunk_start=$(( CHUNK_INDEX * HIST_CHUNK_MESSAGES ))
+    chunk_end=$(( chunk_start + HIST_CHUNK_MESSAGES )); [ "$chunk_end" -gt "$MESSAGE_COUNT" ] && chunk_end="$MESSAGE_COUNT"
+    CHUNK_PROMPT="$HIST_PROMPT Process ONLY transcript messages [${chunk_start},${chunk_end}) of ${MESSAGE_COUNT}. Confirm coverage by writing memory for every verified candidate from this span, then emit exact final marker HISTORIAN_COVERED=${chunk_end}/${MESSAGE_COUNT}; do not claim coverage unless all messages in this span were inspected."
+    CHUNK_OK=0
+    if [ "$CHUNK_COUNT" -eq 1 ]; then
+      # Preserve the legacy prompt and run path for ordinary sessions.
+      CHUNK_PROMPT="$HIST_PROMPT"
+    fi
+    if run_tier "$HIST_MODEL" "$HIST_ATTEMPTS" "$CHUNK_PROMPT"; then
+      CHUNK_OK=1
     else
-      if [ "$ALLOW_PAID" = "1" ]; then
+      hlog "tier-exhausted tier=1 model=$HIST_MODEL attempts=$ATTEMPT last_exit=$CODE -> $HIST_FALLBACK_MODEL $V2TAG"
+      if run_tier "$HIST_FALLBACK_MODEL" "$HIST_ATTEMPTS" "$CHUNK_PROMPT"; then
+        CHUNK_OK=1
+      elif [ "$ALLOW_PAID" = "1" ]; then
         hlog "tier-exhausted tier=2 model=$HIST_FALLBACK_MODEL attempts=$ATTEMPT last_exit=$CODE -> $HIST_LAST_MODEL (paid, last resort) $V2TAG"
-        run_tier "$HIST_LAST_MODEL" 1 || :
+        if run_tier "$HIST_LAST_MODEL" 1 "$CHUNK_PROMPT"; then CHUNK_OK=1; fi
       fi
     fi
-  fi
+    [ "$CHUNK_OK" = "1" ] || break
+    # Exit 0 is insufficient: completion requires a child-supplied exact coverage marker.
+    if ! grep -Fq "HISTORIAN_COVERED=${chunk_end}/${MESSAGE_COUNT}" "$RUN_OUTPUT" 2>/dev/null; then
+      hlog "chunk-unconfirmed index=$((CHUNK_INDEX+1)) expected=${chunk_end}/${MESSAGE_COUNT} $V2TAG"
+      CODE=1; break
+    fi
+    COVERED="$chunk_end"
+    checkpoint_coverage "$COVERED" 0
+    rm -f "$RUN_OUTPUT" 2>/dev/null || true
+    CHUNK_INDEX=$((CHUNK_INDEX + 1))
+  done
   # heartbeat touch + lock release happen in the parent trap after this subshell
-  if [ "$CODE" -eq 0 ]; then
-    python3 - "$CKPT" <<'PY' 2>/dev/null || true
-import json,sys
-p=sys.argv[1]
-try:
-    d=json.load(open(p))
-    d['completed']=True
-    d['last_heartbeat_at']=__import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat()
-    json.dump(d,open(p,'w'))
-except Exception: pass
-PY
-  fi
+  if [ "$COVERED" -eq "$MESSAGE_COUNT" ] && [ "$CHUNK_INDEX" -ge "$CHUNK_COUNT" ]; then checkpoint_coverage "$COVERED" 1; fi
   END=$(date +%s)
   if [ "$CODE" -eq 124 ]; then
     hlog "finished exit=124 dur=$((END - START))s timeout-bounded-incomplete mode=$HIST_MODE source=$HIST_SOURCE model=$USED_MODEL power=$POWER_MODE $V2TAG (not a crash)"
@@ -314,4 +395,5 @@ PY
     hlog "finished exit=$CODE dur=$((END - START))s mode=$HIST_MODE source=$HIST_SOURCE model=$USED_MODEL attempts_at_that_tier=$ATTEMPT power=$POWER_MODE $V2TAG"
   fi
 ) &
+trap 'rc=$?; kill "$HB_PID" 2>/dev/null || true; rm -f "$STATEDIR"/chunk-output.* 2>/dev/null || true; rmdir "$LOCKDIR" 2>/dev/null || true; if [ "$rc" -ne 0 ]; then hlog "aborted code=$rc $V2TAG"; fi; exit 0' EXIT
 exit 0
