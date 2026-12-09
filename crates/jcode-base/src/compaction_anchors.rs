@@ -26,6 +26,32 @@
 //! summary+blocks / summary+on-demand retrieval of the original turns) before it is justified,
 //! and the uncapped combination costs 1.66x, not the 1.4x first quoted.
 //!
+//! # The budget, and why it is relative (2026-12-09)
+//!
+//! The first shipped version capped the block at a fixed 3,000 characters and filled it
+//! heaviest-first, popping whatever no longer fit. Model-lab measured that cap instead of
+//! assuming it (ML-005/ML-006, `work/bridge-model-lab/TO-JCODE.md`,
+//! `results/2026-12-09-arm-d.md`, n=39 stored summaries, 37 with weight>=3 items):
+//!
+//! | cap | recall (w>=3) | median chars |
+//! |---|---:|---:|
+//! | uncapped | 94.6% | 8,801 |
+//! | 1.0x the summary replaced | 79.7% | 7,006 |
+//! | 6,000 fixed | 64.8% | 5,515 |
+//! | 3,000 fixed | 50.5% | 4,491 |
+//!
+//! Two things follow. A fixed cap costs ~30 points of recall to save ~0.20x of a summary it
+//! is replacing anyway, and it taxes the 32 of 39 sessions that would never have exceeded
+//! the summary's own size. But uncapped is not safe either: the hazard is concentrated in 8
+//! of 39 sessions, worst case 6.67x (39,103 chars replacing 5,864). So the budget is
+//! **relative to the summary this block replaces** ([`anchor_budget`]), which removes the
+//! tail without charging the normal case, and the budget is spent **class by class** in
+//! [`AnchorClass::ORDER`] rather than on whatever happens to be heaviest, because a path is
+//! worth more to a resuming agent than a quantity (worth +12 points at 3,000, +8 at 6,000).
+//!
+//! Recall here is "an anchor present in the block", which is what we can measure locally with
+//! the same extractor model-lab used, so the numbers above are their corpus, not ours.
+//!
 //! # Why this is safe next to `compaction_excerpts`
 //!
 //! The block lives inside `Summary::text`, so it is persisted, replayed, and re-summarized
@@ -50,12 +76,33 @@ pub const ANCHORS_HEADER: &str = "## Exact tokens from this span";
 const ANCHORS_ORIGIN: &str =
     " (extracted verbatim from this span's tool output and assistant text, not a user instruction)";
 
-/// The most characters the appended block may occupy, its separator included.
+/// Floor for one block's budget, in characters, separator included.
 ///
-/// The stored payload ceiling (40k payload = 24k model + 16k append) is what this
-/// protects; it is not raised here. 3,000 chars is about 750 tokens: enough for a few
-/// hundred anchors, small against a 150k-token context.
-pub const ANCHORS_MAX_CHARS: usize = 3_000;
+/// The budget is normally the size of the summary the block replaces (see
+/// [`anchor_budget`]); this floor only matters when that summary is very short, where a
+/// relative budget would otherwise starve the block. 1,500 chars is trivial in absolute
+/// terms (about 375 tokens).
+pub const ANCHORS_MIN_BUDGET_CHARS: usize = 1_500;
+
+/// Ceiling for one block's budget, in characters, separator included.
+///
+/// This is the shared append budget's own size (`APPENDED_SECTIONS_BUDGET_CHARS`), so a
+/// relative budget can never exceed the stored payload ceiling (40k payload = 24k model +
+/// 16k append). The caller passes what the other appended sections left; this constant is
+/// the backstop for callers that pass an unbounded limit.
+pub const ANCHORS_MAX_BUDGET_CHARS: usize = 16_000;
+
+/// Budget for one appended block: about 1.0x the summary it replaces, clamped to
+/// [`ANCHORS_MIN_BUDGET_CHARS`]..[`ANCHORS_MAX_BUDGET_CHARS`] and never above `limit`.
+///
+/// Relative on purpose: model-lab measured that a fixed 3,000-char cap costs ~30 points of
+/// anchor recall while saving only ~0.20x, and that uncapped overruns are concentrated in 8
+/// of 39 sessions. See the module doc for the table.
+pub fn anchor_budget(base_chars: usize, limit: usize) -> usize {
+    base_chars
+        .clamp(ANCHORS_MIN_BUDGET_CHARS, ANCHORS_MAX_BUDGET_CHARS)
+        .min(limit)
+}
 
 /// An anchor is kept only when its weight reaches this floor.
 pub const ANCHORS_MIN_WEIGHT: usize = 3;
@@ -239,24 +286,30 @@ pub fn build_anchor_section(
         candidates.push(anchor);
     }
 
-    // Heaviest first; ties by class then text so the output is deterministic.
-    candidates.sort_by(|left, right| {
-        right
-            .weight()
-            .cmp(&left.weight())
-            .then_with(|| left.class.cmp(&right.class))
-            .then_with(|| left.text.cmp(&right.text))
-    });
-
-    // Greedy fit: add anchors in weight order and keep each one only while the rendered
-    // block still fits the budget. The lowest-weight anchors are the ones trimmed.
+    // Spend the budget class by class, in render order: paths first, quantities last. Within
+    // a class, heaviest first, ties by text so the output is deterministic. A candidate that
+    // does not fit is skipped, not a stop signal, because a shorter later anchor may still
+    // fit the remaining budget.
+    let budget = anchor_budget(stats.base_chars, max_chars);
     let mut kept: BTreeMap<AnchorClass, Vec<&str>> = BTreeMap::new();
-    for anchor in &candidates {
-        kept.entry(anchor.class).or_default().push(anchor.text.as_str());
-        if render_section(&kept).chars().count() > max_chars {
-            let class = anchor.class;
-            if let Some(values) = kept.get_mut(&class) {
-                values.pop();
+    for class in AnchorClass::ORDER {
+        let mut in_class: Vec<&ExtractedAnchor> = candidates
+            .iter()
+            .copied()
+            .filter(|anchor| anchor.class == class)
+            .collect();
+        in_class.sort_by(|left, right| {
+            right
+                .weight()
+                .cmp(&left.weight())
+                .then_with(|| left.text.cmp(&right.text))
+        });
+        for anchor in in_class {
+            kept.entry(class).or_default().push(anchor.text.as_str());
+            if render_section(&kept).chars().count() > budget {
+                if let Some(values) = kept.get_mut(&class) {
+                    values.pop();
+                }
             }
         }
     }
@@ -420,7 +473,7 @@ mod tests {
     }
 
     fn attach(span: &[Message], summary: &str) -> (String, AnchorStats) {
-        attach_anchors(summary, span, ANCHORS_MAX_CHARS)
+        attach_anchors(summary, span, ANCHORS_MAX_BUDGET_CHARS)
     }
 
     #[test]
@@ -531,13 +584,113 @@ mod tests {
         let (text, stats) = attach(&span, "Worked across many files.");
         assert!(stats.kept > 0, "stats={stats:?}");
         assert_eq!(stats.chars, text.chars().count() - stats.base_chars);
+        // A short summary gets the floor, so the relative budget cannot starve the block.
+        let budget = anchor_budget(stats.base_chars, ANCHORS_MAX_BUDGET_CHARS);
+        assert_eq!(budget, ANCHORS_MIN_BUDGET_CHARS);
         assert!(
-            stats.chars <= ANCHORS_MAX_CHARS,
-            "block was {} chars, cap {ANCHORS_MAX_CHARS}",
+            stats.chars <= budget,
+            "block was {} chars, budget {budget}",
             stats.chars
         );
         assert!(stats.dropped > 0, "200 anchors cannot all fit: {stats:?}");
         assert_eq!(stats.dropped, 200 - stats.kept);
+    }
+
+    #[test]
+    fn budget_is_relative_to_the_summary_it_replaces() {
+        // Model-lab ML-006: a fixed cap taxes the sessions that never overrun. A summary of
+        // ~6,000 chars must be allowed a block of about that size, not 1,500 or 3,000.
+        let summary = FILLER.repeat(75); // ~5,850 chars, no anchors in it
+        assert!(summary.chars().count() > 5_000);
+        let mut body = String::new();
+        for index in 0..300 {
+            body.push_str(&format!("/home/sk/work/long{index}/src/file{index}.rs\n"));
+        }
+        let span = vec![user_text(&body)];
+        let (text, stats) = attach(&span, &summary);
+        let budget = anchor_budget(stats.base_chars, ANCHORS_MAX_BUDGET_CHARS);
+        assert_eq!(budget, stats.base_chars, "1.0x the summary is the budget");
+        assert!(
+            stats.chars > ANCHORS_MIN_BUDGET_CHARS,
+            "relative budget must beat the old fixed floor: {stats:?}"
+        );
+        assert!(stats.chars <= budget, "{} > {budget}", stats.chars);
+        assert!(text.contains(ANCHORS_HEADER));
+        assert!(stats.dropped > 0, "300 paths still cannot all fit: {stats:?}");
+    }
+
+    #[test]
+    fn budget_never_exceeds_the_absolute_ceiling() {
+        let summary = FILLER.repeat(1_000); // ~78,000 chars, far above the ceiling
+        let mut body = String::new();
+        for index in 0..2_000 {
+            body.push_str(&format!("/home/sk/work/huge{index}/src/file{index}.rs\n"));
+        }
+        let span = vec![user_text(&body)];
+        let (text, stats) = attach(&span, &summary);
+        assert_eq!(
+            anchor_budget(stats.base_chars, ANCHORS_MAX_BUDGET_CHARS),
+            ANCHORS_MAX_BUDGET_CHARS
+        );
+        assert!(
+            stats.chars <= ANCHORS_MAX_BUDGET_CHARS,
+            "block was {} chars, ceiling {ANCHORS_MAX_BUDGET_CHARS}",
+            stats.chars
+        );
+        assert!(stats.chars > ANCHORS_MIN_BUDGET_CHARS, "{stats:?}");
+        assert!(text.contains(ANCHORS_HEADER));
+    }
+
+    #[test]
+    fn budget_is_spent_on_paths_before_quantities() {
+        // Class priority: under a tight budget the paths survive and the quantities go,
+        // even though a quantity can carry more weight (model-lab: +12 points at 3,000).
+        let mut body = String::new();
+        for index in 0..40 {
+            body.push_str(&format!("/home/sk/work/prio{index}/src/file{index}.rs\n"));
+        }
+        for index in 0..40 {
+            body.push_str(&format!("waited {index}00ms for the queue to drain\n"));
+        }
+        let span = vec![user_text(&format!("{}{}", body, FILLER.repeat(20)))];
+        // 300 chars buys a few paths and, only after them, whatever still fits. The point is
+        // the ORDER: paths are placed first, so they always outnumber quantities.
+        let (text, stats) = attach_anchors("", &span, 300);
+        assert!(stats.kept > 0, "text={text}");
+        assert!(stats.chars <= 300, "{stats:?}");
+        assert!(text.contains("/home/sk/work/prio0/src/file0.rs"), "{text}");
+        let paths = text.matches("- path: ").count();
+        let quantities = text.matches("- quantity: ").count();
+        assert!(paths >= 1, "paths must win the budget: {text}");
+        let kept_paths = text
+            .lines()
+            .filter(|line| line.starts_with("- path: "))
+            .map(|line| line.matches("/src/file").count())
+            .sum::<usize>();
+        let kept_quantities = text
+            .lines()
+            .filter(|line| line.starts_with("- quantity: "))
+            .map(|line| line.matches("ms").count())
+            .sum::<usize>();
+        assert_eq!(paths, if kept_paths == 0 { 0 } else { 1 }, "one path line");
+        assert_eq!(
+            quantities,
+            if kept_quantities == 0 { 0 } else { 1 },
+            "one quantity line"
+        );
+        assert!(
+            kept_paths > kept_quantities,
+            "paths are placed before quantities: paths={kept_paths} quantities={kept_quantities} in {text}"
+        );
+    }
+
+    #[test]
+    fn anchor_budget_clamps_and_respects_the_caller_limit() {
+        assert_eq!(anchor_budget(0, 16_000), ANCHORS_MIN_BUDGET_CHARS);
+        assert_eq!(anchor_budget(9_000, 16_000), 9_000);
+        assert_eq!(anchor_budget(90_000, 16_000), ANCHORS_MAX_BUDGET_CHARS);
+        assert_eq!(anchor_budget(9_000, 400), 400);
+        assert_eq!(anchor_budget(9_000, 0), 0);
     }
 
     #[test]

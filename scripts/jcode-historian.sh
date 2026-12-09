@@ -39,6 +39,18 @@ HIST_CHUNK_MESSAGES="${JCODE_HISTORIAN_CHUNK_MESSAGES:-200}"
 HIST_DRY_RUN="${JCODE_HISTORIAN_DRY_RUN:-0}"
 case "$HIST_CHUNK_MESSAGES" in ''|*[!0-9]*|0) HIST_CHUNK_MESSAGES=200 ;; esac
 [ "$HIST_CHUNK_MESSAGES" -gt 10000 ] && HIST_CHUNK_MESSAGES=10000
+# Total wall clock for ONE invocation. Chunking turns a large session into many chunks (a
+# 47k-message session is 240 chunks at 200 messages), and a per-chunk timeout multiplied by
+# an unbounded chunk count would hold the session_end hook and its lock for tens of hours.
+# The budget stops cleanly between chunks; confirmed coverage is already durable, so the next
+# run resumes where this one stopped. 0 is rejected: an unbounded run is the bug.
+HIST_RUN_BUDGET="${JCODE_HISTORIAN_RUN_BUDGET:-1800}"
+case "$HIST_RUN_BUDGET" in ''|*[!0-9]*|0) HIST_RUN_BUDGET=1800 ;; esac
+# Characters of one chunk handed to the model. The chunk is sliced here, never by the model:
+# asking a child to inspect 200 of 47,000 messages by reading the session JSON is exactly the
+# overflow chunking exists to remove, so the child gets a bounded file instead.
+HIST_CHUNK_CHARS="${JCODE_HISTORIAN_CHUNK_CHARS:-400000}"
+case "$HIST_CHUNK_CHARS" in ''|*[!0-9]*|0) HIST_CHUNK_CHARS=400000 ;; esac
 HIST_STALE_MIN="$(( HIST_TIMEOUT * 2 / 60 ))"
 
 # ---- corruption gate ----
@@ -276,6 +288,58 @@ except Exception: pass
 PY
 }
 
+# Write messages [start,end) of the session to a bounded plain-text file and print the count.
+#
+# The slice is done here so the model never has to load the whole transcript to inspect part of
+# it. Every message in the span appears, so coverage stays a property of the span, and long
+# bodies are truncated with an explicit marker instead of being dropped silently.
+slice_chunk() {
+  python3 - "$SESS_FILE" "$1" "$2" "$3" "$HIST_CHUNK_CHARS" <<'PY'
+import json,sys
+src,start,end,out,budget=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]),sys.argv[4],int(sys.argv[5])
+try:
+    data=json.load(open(src))
+except Exception:
+    sys.exit(1)
+messages=data.get('messages') or []
+if not isinstance(messages,list):
+    sys.exit(1)
+chunk=messages[start:end]
+def text_of(content):
+    parts=[]
+    if isinstance(content,str):
+        parts.append(content)
+    elif isinstance(content,list):
+        for block in content:
+            if isinstance(block,str):
+                parts.append(block); continue
+            if not isinstance(block,dict):
+                continue
+            for key in ('text','content','thinking','summary'):
+                value=block.get(key)
+                if isinstance(value,str):
+                    parts.append(value)
+                elif isinstance(value,list):
+                    for item in value:
+                        if isinstance(item,str):
+                            parts.append(item)
+    return "\n".join(parts)
+per_message=max(400,min(8000,budget//max(1,len(chunk))))
+with open(out,'w') as handle:
+    handle.write(f"# session {data.get('id','?')} messages [{start},{end}) of {len(messages)}\n")
+    for index,message in enumerate(chunk,start=start):
+        body=text_of(message.get('content'))
+        handle.write(f"\n===== message {index} role={message.get('role','?')} =====\n")
+        if len(body)>per_message:
+            handle.write(body[:per_message])
+            handle.write(f"\n[truncated {len(body)-per_message} chars of this message]\n")
+        else:
+            handle.write(body)
+            handle.write("\n")
+print(len(chunk))
+PY
+}
+
 # Route tiers, updated 2026-12-06 against the live upstream catalogue. `recursive/flint-v1.0:free`,
 # `reflection/beam:free` and `poolside/laguna-s-2.1-free` are RETIRED: upstream answers 403
 # ("Flint has been retired", "The free Beam 1.0 tier has ended"), so naming them costs a failover
@@ -353,6 +417,15 @@ PY
     done
   }
   while [ "$CHUNK_INDEX" -lt "$CHUNK_COUNT" ]; do
+    ELAPSED=$(( $(date +%s) - START ))
+    if [ "$ELAPSED" -ge "$HIST_RUN_BUDGET" ]; then
+      hlog "run-budget-exhausted elapsed=${ELAPSED}s budget=${HIST_RUN_BUDGET}s covered=$COVERED/$MESSAGE_COUNT chunks=$CHUNK_INDEX/$CHUNK_COUNT $V2TAG"
+      CODE=0; break
+    fi
+    REMAINING=$(( HIST_RUN_BUDGET - ELAPSED ))
+    if [ "$REMAINING" -lt "$RUN_TIMEOUT" ]; then
+      RUN_TIMEOUT="$REMAINING"; [ "$RUN_TIMEOUT" -lt 60 ] && RUN_TIMEOUT=60
+    fi
     if ! wait_if_paused; then CODE=0; break; fi
     control="$(check_control)"
     case "$control" in cancel|yield) CODE=0; break ;; finish_fast) CODE=0; break ;; esac
@@ -363,6 +436,15 @@ PY
     if [ "$CHUNK_COUNT" -eq 1 ]; then
       # Preserve the legacy prompt and run path for ordinary sessions.
       CHUNK_PROMPT="$HIST_PROMPT"
+    else
+      # Hand the model the slice, not the transcript: reading a 47k-message session to
+      # inspect one 200-message span is the overflow this chunking exists to remove.
+      CHUNK_FILE="$STATEDIR/chunk-input.txt"
+      if ! slice_chunk "$chunk_start" "$chunk_end" "$CHUNK_FILE" >/dev/null 2>&1; then
+        hlog "chunk-slice-failed index=$((CHUNK_INDEX+1)) span=[${chunk_start},${chunk_end}) $V2TAG"
+        CODE=1; break
+      fi
+      CHUNK_PROMPT="$CHUNK_PROMPT The span is pre-sliced for you at $CHUNK_FILE - read that file and NOTHING else; never open $SESS_FILE to inspect the span and do not page through it. Long messages inside the slice carry an explicit '[truncated N chars]' marker, and a truncated message still counts as inspected for coverage."
     fi
     if run_tier "$HIST_MODEL" "$HIST_ATTEMPTS" "$CHUNK_PROMPT"; then
       CHUNK_OK=1
@@ -384,6 +466,7 @@ PY
     COVERED="$chunk_end"
     checkpoint_coverage "$COVERED" 0
     rm -f "$RUN_OUTPUT" 2>/dev/null || true
+    rm -f "$CHUNK_FILE" 2>/dev/null || true
     CHUNK_INDEX=$((CHUNK_INDEX + 1))
   done
   # heartbeat touch + lock release happen in the parent trap after this subshell
@@ -395,5 +478,5 @@ PY
     hlog "finished exit=$CODE dur=$((END - START))s mode=$HIST_MODE source=$HIST_SOURCE model=$USED_MODEL attempts_at_that_tier=$ATTEMPT power=$POWER_MODE $V2TAG"
   fi
 ) &
-trap 'rc=$?; kill "$HB_PID" 2>/dev/null || true; rm -f "$STATEDIR"/chunk-output.* 2>/dev/null || true; rmdir "$LOCKDIR" 2>/dev/null || true; if [ "$rc" -ne 0 ]; then hlog "aborted code=$rc $V2TAG"; fi; exit 0' EXIT
+trap 'rc=$?; kill "$HB_PID" 2>/dev/null || true; rm -f "$STATEDIR"/chunk-output.* "$STATEDIR"/chunk-input.* 2>/dev/null || true; rmdir "$LOCKDIR" 2>/dev/null || true; if [ "$rc" -ne 0 ]; then hlog "aborted code=$rc $V2TAG"; fi; exit 0' EXIT
 exit 0

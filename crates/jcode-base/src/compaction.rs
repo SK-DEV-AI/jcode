@@ -2056,18 +2056,18 @@ impl CompactionManager {
                 // exact paths, `file:line` refs, versions, flags and quantities the span
                 // carried but the summary dropped. This is the same post-accept seam the
                 // excerpts use, and `attach_anchors` strips its own previous block first,
-                // so a re-compaction replaces rather than stacks it. The 3k cap is fitted
-                // inside whatever the shared append budget left, so the 40k payload
-                // ceiling (24k model + 16k append) is unchanged.
+                // so a re-compaction replaces rather than stacks it. The block's own budget
+                // is relative to the summary it replaces (model-lab ML-006: a fixed 3k cap
+                // cost ~30 points of anchor recall), and it is fitted inside whatever the
+                // shared append budget left, so the 40k payload ceiling (24k model + 16k
+                // append) is unchanged.
                 let appended_before_anchors = stored
                     .constraints_chars
                     .saturating_add(stored.excerpts_chars)
                     .saturating_add(stored.reentry_chars)
                     .saturating_add(stored.handoff_chars);
-                let anchors_budget = crate::compaction_anchors::ANCHORS_MAX_CHARS.min(
-                    jcode_compaction_core::APPENDED_SECTIONS_BUDGET_CHARS
-                        .saturating_sub(appended_before_anchors),
-                );
+                let anchors_budget = jcode_compaction_core::APPENDED_SECTIONS_BUDGET_CHARS
+                    .saturating_sub(appended_before_anchors);
                 let (anchored_text, anchor_stats) = crate::compaction_anchors::attach_anchors(
                     &stored.text,
                     span,
