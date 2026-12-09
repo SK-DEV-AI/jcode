@@ -14,9 +14,17 @@
 //! was already in the span, which is also why it cannot hallucinate.
 //!
 //! This is section A (ANCHORS) and section C (RENDER) of the handoff. Section B (restating
-//! the user's instruction messages) is deliberately NOT here: `reinstate_missing_constraints`
-//! already carries standing orders, and shipping both in one change would make the effect
-//! unattributable.
+//! the user's instruction messages) is deliberately NOT here, and the reason first written
+//! here was wrong: `reinstate_missing_constraints` does NOT cover it. That function returns
+//! early when there is no previous summary, so it is a no-op on a first compaction, and it
+//! reads bullets from the previous summary's Constraints section, never from the span. It
+//! stops summary-to-summary drift; section B would carry an instruction that was in the span
+//! and in no summary at all. Corrected 2026-12-09 after model-lab's ML-001
+//! (`work/bridge-model-lab/TO-JCODE.md`), verified at `compaction-core/src/lib.rs:4291` and
+//! `:4194` and at the call site `compaction.rs:2031`. Section B stays unshipped for a
+//! different and still-valid reason: handoff §5b.1 requires a three-arm measurement (summary /
+//! summary+blocks / summary+on-demand retrieval of the original turns) before it is justified,
+//! and the uncapped combination costs 1.66x, not the 1.4x first quoted.
 //!
 //! # Why this is safe next to `compaction_excerpts`
 //!
