@@ -238,8 +238,14 @@ jcode-selfdev-types = { path = "crates/jcode-selfdev-types" }
 tempfile = "3"
 
 [features]
-# Memory recall uses Jev Decisions and needs no local inference stack.
-# Keep embeddings opt-in for historical benchmarks/debugging only.
+# Memory recall does NOT use Jev Decisions here: the live prefilter is
+# `hybrid-topk`, fusing the local all-MiniLM-L6-v2 dense embedding with BM25
+# (memory.rs hybrid_prefilter_rank). Without the `embeddings` feature the
+# embedding backend compiles to a stub that rejects every embed with
+# "Embeddings feature not compiled in this build", so recall degrades to
+# BM25-only and writes bank vectorless rows. `embeddings` remains opt-in in
+# this default set, but any deployable build with working recall must pass
+# `--features embeddings`.
 default = ["pdf", "bedrock"]
 dev-bins = ["jcode-tui/dev-bins"]
 jemalloc = [

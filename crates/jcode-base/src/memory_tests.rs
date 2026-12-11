@@ -972,14 +972,21 @@ fn score_and_filter_prioritizes_matching_skill_memories() {
 
 #[test]
 fn hybrid_fuse_rescues_lexical_match_dense_would_miss() {
-    // A memory that is the obvious lexical answer (shares the rare identifier
-    // `find_similar_hybrid`) but is given a deliberately ORTHOGONAL embedding so
-    // pure dense cosine ranks it last. BM25 must rescue it into the top result.
+    // Dense weight 3.0 vs sparse 1.0 (defaults, `memory_rrf_dense_weight`):
+    // RRF score is `w/(k+rank+1)`. With k=60 a dense rank-0 row scores
+    // 3/61 = 0.0492, a sparse rank-0 row only 1/61 = 0.0164. So BM25 cannot
+    // lift a row whose cosine is ZERO (also dropped by the cos-floor) above
+    // the densest row; that expectation was simply wrong for this weighting.
+    //
+    // The rescue property that does hold: a row with a poor but positive
+    // cosine (dense rank 2 below) that owns the rare query identifier gets
+    // sparse rank 0, giving 3/63 + 1/61 = 0.0640, which beats the densest
+    // row's 3/61 = 0.0492. Lexical evidence lifts a dense-last row to first.
     let target = MemoryEntry::new(
         MemoryCategory::Fact,
         "The function find_similar_hybrid fuses dense and bm25 with RRF.",
     )
-    .with_embedding(vec![0.0, 1.0]);
+    .with_embedding(vec![0.1, 0.995]);
 
     let distractor_a = MemoryEntry::new(
         MemoryCategory::Fact,
@@ -5459,7 +5466,7 @@ fn twoscope_legacy_graph_migrates_with_tombstone_intact() {
         let dead_id = manager
             .remember_project(MemoryEntry::new(
                 MemoryCategory::Fact,
-                "twoscope migrated dead fact alpha",
+                "twoscope migrated dead tombstoneonly fact alpha",
             ))
             .expect("remember dead");
         assert!(manager.forget(&dead_id).expect("tombstone dead"));
@@ -5490,8 +5497,13 @@ fn twoscope_legacy_graph_migrates_with_tombstone_intact() {
             legacy.exists(),
             "legacy file preserved as tombstone for downgrades"
         );
+        // `memory_matches_search` ORs the query terms (commit 02d2f1d59), so
+        // the old query `twoscope migrated dead` stopped discriminating: the
+        // live row also contains `twoscope` and `migrated` and matched. Query a
+        // token only the tombstoned row contains, so an empty result proves the
+        // tombstone itself stays dead rather than that the live row was missed.
         let dead_hits = manager2
-            .search_scoped("twoscope migrated dead", MemoryScope::Project)
+            .search_scoped("tombstoneonly", MemoryScope::Project)
             .expect("dead search");
         assert!(
             dead_hits.is_empty(),
