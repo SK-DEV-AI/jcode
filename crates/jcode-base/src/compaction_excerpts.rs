@@ -348,7 +348,11 @@ pub fn strip_verbatim_excerpts(text: &str) -> &str {
 /// re-compaction after re-compaction buries the summary.
 pub fn strip_generated_sections(text: &str) -> &str {
     let mut end = text.len();
-    for header in [REENTRY_HEADER, VERBATIM_EXCERPTS_HEADER] {
+    for header in [
+        REENTRY_HEADER,
+        VERBATIM_EXCERPTS_HEADER,
+        crate::compaction_decisions::DECISIONS_HEADER,
+    ] {
         for (index, _) in text.match_indices(header) {
             let line_start = text[..index].rfind('\n').map_or(0, |newline| newline + 1);
             if line_start == index && index < end {
@@ -1225,10 +1229,11 @@ mod tests {
         let appended = bounded.constraints_chars
             + bounded.excerpts_chars
             + bounded.reentry_chars
+            + bounded.decisions_chars
             + bounded.handoff_chars;
         assert!(
             appended <= jcode_compaction_core::APPENDED_SECTIONS_BUDGET_CHARS,
-            "constraints+excerpts+reentry+handoff={appended} exceeds budget={} (text={})",
+            "constraints+excerpts+reentry+decisions+handoff={appended} exceeds budget={} (text={})",
             jcode_compaction_core::APPENDED_SECTIONS_BUDGET_CHARS,
             bounded.text.chars().count()
         );
@@ -1328,6 +1333,8 @@ pub struct BoundedSections {
     pub constraints_chars: usize,
     pub excerpts_chars: usize,
     pub reentry_chars: usize,
+    /// Decision appendix characters attached after this bounded-section pass.
+    pub decisions_chars: usize,
     pub handoff_chars: usize,
     pub excerpt_stats: VerbatimExcerptStats,
 }
@@ -1401,6 +1408,7 @@ pub fn attach_bounded_sections(
         constraints_chars,
         excerpts_chars,
         reentry_chars,
+        decisions_chars: 0,
         handoff_chars,
         excerpt_stats,
     }

@@ -4393,8 +4393,10 @@ pub fn reinstate_missing_constraints(
 pub const LAST_ASSISTANT_MESSAGE_CAP: usize = 2_000;
 
 /// Total budget (chars) for harness-appended sections on the stored compaction
-/// payload: constraints, excerpts, re-entry index, and handoff. Spent in that
-/// priority order; each section also has its own cap. Nothing rolls over.
+/// payload: constraints, excerpts, re-entry index, user decisions, anchors, and
+/// handoff. Constraints/excerpts/re-entry spend first; decisions spend before
+/// anchors from the remainder, while handoff space is reserved up front. Each
+/// section also has its own cap. Nothing rolls over.
 pub const APPENDED_SECTIONS_BUDGET_CHARS: usize = 16_000;
 /// Maximum chars for reinstated/carry-forward constraints (priority 1).
 pub const CONSTRAINTS_SECTION_MAX_CHARS: usize = 6_000;

@@ -32,6 +32,7 @@ pub mod client_focus;
 pub mod client_input;
 pub mod compaction;
 pub mod compaction_anchors;
+pub mod compaction_decisions;
 pub mod compaction_excerpts;
 pub mod companion_client;
 pub mod config;

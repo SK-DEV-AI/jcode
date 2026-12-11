@@ -2052,6 +2052,34 @@ impl CompactionManager {
                     span,
                     previous_text.as_deref(),
                 );
+                // Deterministic user-decision carry-forward (model-lab ML-007/008/010):
+                // preserve uncovered user instructions in their normalized words, with
+                // source indices and an explicit supersession warning. The block is capped
+                // at 25% of the model summary and consumes the same shared append budget as
+                // anchors; it is attached first so anchors use only what remains.
+                let appended_before_decisions = stored
+                    .constraints_chars
+                    .saturating_add(stored.excerpts_chars)
+                    .saturating_add(stored.reentry_chars)
+                    .saturating_add(stored.handoff_chars);
+                let decisions_budget = jcode_compaction_core::APPENDED_SECTIONS_BUDGET_CHARS
+                    .saturating_sub(appended_before_decisions);
+                let (decisions_text, decision_stats) =
+                    crate::compaction_decisions::attach_decisions(
+                        &stored.text,
+                        span,
+                        decisions_budget,
+                    );
+                stored.text = decisions_text;
+                stored.decisions_chars = decision_stats.chars;
+                crate::logging::info(&format!(
+                    "[compaction] decisions: candidates={} lost={} kept={} chars={} ratio={:.3}",
+                    decision_stats.candidates,
+                    decision_stats.lost,
+                    decision_stats.kept,
+                    decision_stats.chars,
+                    decision_stats.ratio(),
+                ));
                 // Deterministic verbatim anchors (model-lab handoff §2A/§2C): append the
                 // exact paths, `file:line` refs, versions, flags and quantities the span
                 // carried but the summary dropped. This is the same post-accept seam the
@@ -2065,6 +2093,7 @@ impl CompactionManager {
                     .constraints_chars
                     .saturating_add(stored.excerpts_chars)
                     .saturating_add(stored.reentry_chars)
+                    .saturating_add(stored.decisions_chars)
                     .saturating_add(stored.handoff_chars);
                 let anchors_budget = jcode_compaction_core::APPENDED_SECTIONS_BUDGET_CHARS
                     .saturating_sub(appended_before_anchors);
@@ -2096,11 +2125,11 @@ impl CompactionManager {
                 if payload_chars > payload_ceiling {
                     self.summary_over_ceiling = self.summary_over_ceiling.saturating_add(1);
                     crate::logging::warn(&format!(
-                        "[compaction] final stored payload over ceiling (stored anyway): payload_chars={}, ceiling={}, over_by={}, model_ceiling={}, model_chars={}, constraints_chars={}, excerpts_chars={}, reentry_chars={}, handoff_chars={}",
+                        "[compaction] final stored payload over ceiling (stored anyway): payload_chars={}, ceiling={}, over_by={}, model_ceiling={}, model_chars={}, constraints_chars={}, excerpts_chars={}, reentry_chars={}, decisions_chars={}, handoff_chars={}",
                         payload_chars, payload_ceiling, payload_chars.saturating_sub(payload_ceiling),
                         ceiling,
                         stored.model_chars, stored.constraints_chars, stored.excerpts_chars,
-                        stored.reentry_chars, stored.handoff_chars,
+                        stored.reentry_chars, stored.decisions_chars, stored.handoff_chars,
                     ));
                 } else {
                     // A healthy payload used to leave NO record: the only line carrying the
@@ -2109,11 +2138,11 @@ impl CompactionManager {
                     // answer was "it overflowed". Log the same fields at INFO whenever the
                     // payload fits, so the composition of a normal compaction is provable.
                     crate::logging::info(&format!(
-                        "[compaction] final stored payload within ceiling: payload_chars={}, ceiling={}, headroom={}, model_ceiling={}, model_chars={}, constraints_chars={}, excerpts_chars={}, reentry_chars={}, handoff_chars={}",
+                        "[compaction] final stored payload within ceiling: payload_chars={}, ceiling={}, headroom={}, model_ceiling={}, model_chars={}, constraints_chars={}, excerpts_chars={}, reentry_chars={}, decisions_chars={}, handoff_chars={}",
                         payload_chars, payload_ceiling, payload_ceiling.saturating_sub(payload_chars),
                         ceiling,
                         stored.model_chars, stored.constraints_chars, stored.excerpts_chars,
-                        stored.reentry_chars, stored.handoff_chars,
+                        stored.reentry_chars, stored.decisions_chars, stored.handoff_chars,
                     ));
                 }
                 let summary = Summary {
