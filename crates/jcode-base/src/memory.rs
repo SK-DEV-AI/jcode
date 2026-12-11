@@ -41,9 +41,9 @@ pub use crate::memory_types::{
     is_contradicted, is_elevated,
 };
 use crate::memory_types::{
-    bm25_token_stream, collect_skill_query_terms, format_entries_for_prompt, memory_matches_search,
-    normalize_memory_search_text, normalize_search_text, recall_visible, safety_penalty,
-    skill_retrieval_bonus,
+    EmbeddingDeferred, LEGACY_EMBEDDING_MODEL, bm25_token_stream, collect_skill_query_terms,
+    format_entries_for_prompt, memory_matches_search, normalize_memory_search_text,
+    normalize_search_text, recall_visible, safety_penalty, skill_retrieval_bonus,
 };
 pub use activity::{
     activity_snapshot, add_event, apply_remote_activity_snapshot, check_staleness, clear_activity,
@@ -173,30 +173,38 @@ fn emit_memory_activity(event_tx: Option<&MemoryEventSink>) {
 }
 
 trait MemoryEntryEmbeddingExt {
-    fn ensure_embedding(&mut self) -> bool;
+    fn ensure_embedding(&mut self);
+    fn finish_embedding_write(&mut self, missing_reason: EmbeddingDeferred);
 }
 
 impl MemoryEntryEmbeddingExt for MemoryEntry {
-    /// Generate and set embedding if not already present.
-    /// Returns true if embedding was generated, false if already exists or failed.
-    fn ensure_embedding(&mut self) -> bool {
-        if self.embedding.is_some() {
-            return false;
+    /// Prepare a record for banking before taking the graph lock. A failed
+    /// backend must not lose the memory or leave an unexplained vector gap.
+    fn ensure_embedding(&mut self) {
+        if self.embedding.is_none() {
+            match crate::embedding_backend::embed_passage_active(&self.content) {
+                Ok((embedding, model_id)) => self.set_embedding(Some(embedding), Some(model_id)),
+                Err(err) => {
+                    crate::logging::info(&format!("Failed to generate embedding: {err}"));
+                    self.embedding_deferred = Some(EmbeddingDeferred::BackendError);
+                }
+            }
         }
+        self.finish_embedding_write(EmbeddingDeferred::BackendError);
+    }
 
-        match crate::embedding_backend::embed_passage_active(&self.content) {
-            Ok((embedding, model_id)) => {
-                // Tag with the ACTIVE backend's model id so dense search only
-                // compares vectors from the same model/vector space. Untagged
-                // legacy memories are treated as local MiniLM via
-                // effective_embedding_model().
-                self.set_embedding(Some(embedding), Some(model_id));
-                true
-            }
-            Err(err) => {
-                crate::logging::info(&format!("Failed to generate embedding: {err}"));
-                false
-            }
+    /// Finalize just this row, not the rest of the graph. This must not infer
+    /// embeddings, since upsert and legacy import may call it under flock.
+    fn finish_embedding_write(&mut self, missing_reason: EmbeddingDeferred) {
+        if self.embedding.is_some() {
+            // Untagged vectors have always meant legacy local MiniLM. Make
+            // that explicit when banking one (e.g. from an older export).
+            self.embedding_model
+                .get_or_insert_with(|| LEGACY_EMBEDDING_MODEL.to_owned());
+            self.embedding_deferred = None;
+        } else {
+            self.embedding_model = None;
+            self.embedding_deferred.get_or_insert(missing_reason);
         }
     }
 }
@@ -792,6 +800,13 @@ impl MemoryManager {
         changed
     }
 
+    fn migrate_legacy_store(mut store: MemoryStore) -> MemoryGraph {
+        for entry in &mut store.entries {
+            entry.finish_embedding_write(EmbeddingDeferred::LegacyStoreMigration);
+        }
+        MemoryGraph::from_legacy_store(store)
+    }
+
     fn import_legacy_notes_into_graph(&self, graph: &mut MemoryGraph) -> Result<bool> {
         let Some(path) = self.legacy_notes_path()? else {
             return Ok(false);
@@ -822,6 +837,7 @@ impl MemoryManager {
             if let Some(tag) = note.tag {
                 entry.tags.push(tag);
             }
+            entry.finish_embedding_write(EmbeddingDeferred::LegacyNoteImport);
             graph.add_memory(entry);
             changed = true;
         }
@@ -888,10 +904,9 @@ impl MemoryManager {
     /// blocking `LOCK_EX` hold wedges every concurrent writer for the
     /// inference duration (bounded 60s/row on the OpenAI backend, unbounded
     /// on a hung local ONNX call), so inference must never run in the hold.
-    /// The closure body below is lock-safe: `remember_in_graph` embeds
-    /// nothing itself (it reads the pre-computed vector) and the R2 scan
-    /// closure only embeds transient scan candidates when the incoming
-    /// entry arrived without a vector (backend down at pre-compute time).
+    /// `remember_in_graph` persists the pre-computed result. The R2 scans
+    /// can still compute transient comparison vectors for an embedded row,
+    /// but do not retry a failed write-time embedding inside the lock.
     pub fn remember_project(&self, mut entry: MemoryEntry) -> Result<String> {
         // D8 E1 + A6: stamp origin from the manager context before the lock
         // hold, and DEMOTE anything the caller claimed that outranks this
@@ -1053,6 +1068,18 @@ impl MemoryManager {
             .map(|existing| existing.id.clone());
         if let Some(id) = duplicate {
             if let Some(existing) = graph.get_memory_mut(&id) {
+                // Reinforcement is also a chance to heal a historical gap.
+                // Dedup ignores outer whitespace, so only copy the vector
+                // when it was computed for the very text we keep on disk.
+                if existing.embedding.is_none() && existing.content == entry.content {
+                    if entry.embedding.is_some() {
+                        existing
+                            .set_embedding(entry.embedding.take(), entry.embedding_model.take());
+                    } else if let Some(reason) = entry.embedding_deferred {
+                        existing.embedding_deferred = Some(reason);
+                    }
+                }
+                existing.finish_embedding_write(EmbeddingDeferred::NoEmbeddingForStoredContent);
                 existing.reinforce(entry.source.as_deref().unwrap_or("dedup"), 0);
                 // D8 E1+E3.3: the exact-dup reinforce path records the
                 // reinforcing write's origin in the independence set — not
@@ -1069,16 +1096,6 @@ impl MemoryManager {
             }
             return id;
         }
-        // Write-path embedding (restored): the incoming entry's vector was
-        // pre-computed by `remember_project`/`remember_global` BEFORE the
-        // lock hold (B-P1-1: no model inference runs inside the blocking
-        // `LOCK_EX` hold). The `ensure_embedding` below is a no-op whenever
-        // pre-compute succeeded — it only fires when the entry arrived
-        // without a vector (backend down at pre-compute time), preserving
-        // the fail-open keyword-only path.
-        // The R2 scan below is unchanged: candidate vectors stay transient and
-        // are never persisted.
-        entry.ensure_embedding();
         // R2 (UPDATE): candidate scan between the exact-dup check and add.
         // Same store (this graph) + same category; supersede only on high
         // vector similarity AND an explicit update signal / deterministic
@@ -1087,12 +1104,17 @@ impl MemoryManager {
         // added exactly as before. Scan-generated candidate vectors are
         // transient and never persisted (only the incoming entry's own
         // write-path vector, set above, is stored).
-        if let Some(stale_id) =
-            Self::find_update_candidate(graph, &entry, Self::UPDATE_SIMILARITY_THRESHOLD, &|text| {
-                crate::embedding_backend::embed_passage_active(text)
-                    .ok()
-                    .map(|(vec, _)| vec)
-            })
+        if entry.embedding.is_some()
+            && let Some(stale_id) = Self::find_update_candidate(
+                graph,
+                &entry,
+                Self::UPDATE_SIMILARITY_THRESHOLD,
+                &|text| {
+                    crate::embedding_backend::embed_passage_active(text)
+                        .ok()
+                        .map(|(vec, _)| vec)
+                },
+            )
         {
             // C1 supersede leg: same journal record as the insert leg below.
             // A Correction edit that supersedes is the most frequent profile
@@ -1119,16 +1141,19 @@ impl MemoryManager {
         // contradiction DETECTION stays out (Z4's job); this only wires the
         // ALREADY-DETECTED similarity signal to the ALREADY-EXISTING edge.
         // Fail-open: without embeddings the scan is skipped (plain add).
-        if let Some((rival_id, (unit, old_values, new_values))) = Self::find_contradiction_candidate(
-            graph,
-            &entry,
-            Self::UPDATE_SIMILARITY_THRESHOLD,
-            &|text| {
-                crate::embedding_backend::embed_passage_active(text)
-                    .ok()
-                    .map(|(vec, _)| vec)
-            },
-        ) {
+        if entry.embedding.is_some()
+            && let Some((rival_id, (unit, old_values, new_values))) =
+                Self::find_contradiction_candidate(
+                    graph,
+                    &entry,
+                    Self::UPDATE_SIMILARITY_THRESHOLD,
+                    &|text| {
+                        crate::embedding_backend::embed_passage_active(text)
+                            .ok()
+                            .map(|(vec, _)| vec)
+                    },
+                )
+        {
             let entry_id = entry.id.clone();
             let is_profile = matches!(
                 entry.category,
@@ -1641,8 +1666,11 @@ impl MemoryManager {
 
     fn upsert_memory_in_graph(
         graph: &mut crate::memory_graph::MemoryGraph,
-        entry: MemoryEntry,
+        mut entry: MemoryEntry,
     ) -> String {
+        // A plain upsert (goal sync) is intentionally inference-free. A CLI
+        // restore has already tried to embed, and keeps that result/reason.
+        entry.finish_embedding_write(EmbeddingDeferred::UpsertWithoutEmbedding);
         let id = entry.id.clone();
 
         let Some(existing_snapshot) = graph.get_memory(&id).cloned() else {
@@ -1687,8 +1715,14 @@ impl MemoryManager {
             // `AgentDistilled` entry and never sets a provenance. A future
             // caller could bank a `User` row this way; route such a caller
             // through `remember_*_verified_user_origin` instead.
-            if content_changed {
-                existing.set_embedding(None, None);
+            if entry.embedding.is_some() || content_changed || existing.embedding.is_none() {
+                // Never keep a stale vector for changed content, or discard
+                // the fresh vector prepared by restore. If no pair is being
+                // written, carry the corresponding durable deferral reason.
+                existing.set_embedding(entry.embedding, entry.embedding_model);
+                existing.embedding_deferred = entry.embedding_deferred;
+            } else {
+                existing.finish_embedding_write(EmbeddingDeferred::UpsertWithoutEmbedding);
             }
         }
 
@@ -5081,8 +5115,7 @@ Rows without vectors are left for a later run."
             }
 
             // Fall back to legacy MemoryStore and migrate
-            let store: MemoryStore = storage::read_json(path)?;
-            let mut graph = MemoryGraph::from_legacy_store(store);
+            let mut graph = Self::migrate_legacy_store(storage::read_json(path)?);
             let _ = self.import_legacy_notes_into_graph(&mut graph)?;
 
             // Save migrated format (create backup first)
@@ -5153,8 +5186,7 @@ Rows without vectors are left for a later run."
             }
 
             // Fall back to legacy MemoryStore and migrate
-            let store: MemoryStore = storage::read_json(path)?;
-            let graph = MemoryGraph::from_legacy_store(store);
+            let graph = Self::migrate_legacy_store(storage::read_json(path)?);
 
             // Save migrated format (create backup first)
             let backup_path = path.with_extension("json.bak");

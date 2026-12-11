@@ -947,6 +947,17 @@ pub struct Reinforcement {
     pub timestamp: DateTime<Utc>,
 }
 
+/// Why a memory write left the record available only to non-vector recall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbeddingDeferred {
+    BackendError,
+    UpsertWithoutEmbedding,
+    LegacyNoteImport,
+    LegacyStoreMigration,
+    NoEmbeddingForStoredContent,
+}
+
 /// A single memory entry
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryEntry {
@@ -991,6 +1002,11 @@ pub struct MemoryEntry {
     /// remain reachable via lexical (BM25) search and RRF fusion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_model: Option<String>,
+    /// For new or rewritten memory content, either the vector and model are
+    /// both set, or this records why both are absent. Older unmarked rows
+    /// remain readable and are also candidates for backfill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_deferred: Option<EmbeddingDeferred>,
     /// Confidence score (0.0-1.0) - decays over time, boosted by use
     #[serde(default = "default_confidence")]
     pub confidence: f32,
@@ -1106,6 +1122,7 @@ impl MemoryEntry {
             reinforcements: Vec::new(),
             embedding: None,
             embedding_model: None,
+            embedding_deferred: None,
             confidence: 1.0,
             citation: None,
             recall_count: 0,
@@ -1407,6 +1424,7 @@ impl MemoryEntry {
     /// Set embedding vector
     pub fn with_embedding(mut self, embedding: Vec<f32>) -> Self {
         self.embedding = Some(embedding);
+        self.embedding_deferred = None;
         self
     }
 
@@ -1416,16 +1434,17 @@ impl MemoryEntry {
         embedding: Vec<f32>,
         model: impl Into<String>,
     ) -> Self {
-        self.embedding = Some(embedding);
-        self.embedding_model = Some(model.into());
+        self.set_embedding(Some(embedding), Some(model.into()));
         self
     }
 
     /// Set or clear the embedding and its model id together, keeping the two
-    /// fields consistent.
+    /// fields consistent. A newly assigned vector clears any deferral, also
+    /// when it was assigned by backfill rather than by the original writer.
     pub fn set_embedding(&mut self, embedding: Option<Vec<f32>>, model: Option<String>) {
         self.embedding = embedding;
         self.embedding_model = model;
+        self.embedding_deferred = None;
     }
 
     /// Check if this memory has an embedding
