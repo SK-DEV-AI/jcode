@@ -2851,7 +2851,10 @@ pub fn normalize_memory_search_text(content: &str, tags: &[String]) -> String {
 }
 
 pub fn memory_matches_search(memory: &MemoryEntry, normalized_query: &str) -> bool {
-    memory.searchable_text().contains(normalized_query)
+    let searchable_text = memory.searchable_text();
+    normalized_query
+        .split_whitespace()
+        .any(|term| searchable_text.contains(term))
 }
 
 pub mod ranking {

@@ -745,6 +745,16 @@ fn manager_search_scoped_normalizes_whitespace_and_separators() {
 }
 
 #[test]
+fn memory_search_ors_terms_when_an_extra_term_has_no_match() {
+    let entry = MemoryEntry::new(
+        MemoryCategory::Fact,
+        "compaction summary remains findable",
+    );
+
+    assert!(memory_matches_search(&entry, "compaction summary zzzqqq"));
+}
+
+#[test]
 fn prompt_memories_scoped_keeps_only_most_recent_entries() {
     with_temp_home(|_home| {
         let manager = MemoryManager::new().with_project_dir("/tmp/jcode-prompt-topk");
