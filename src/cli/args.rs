@@ -1151,6 +1151,21 @@ pub(crate) enum MemoryCommand {
     /// Show memory statistics
     Stats,
 
+    /// Generate missing embeddings for the global and all project stores.
+    ///
+    /// Before changing a store, backfill saves its original files under
+    /// ~/.jcode/memory/backfill-backup-<UTC stamp>/ (or the equivalent under
+    /// JCODE_HOME). It refuses to write if a store lock is held.
+    Backfill {
+        /// Count missing embeddings and how many are active, without writing
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Attempt at most N records total across all stores
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+    },
+
     /// Clear test memory storage (used by debug sessions)
     ClearTest,
 }

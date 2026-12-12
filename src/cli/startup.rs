@@ -7,7 +7,7 @@ use crate::{
 };
 
 use super::{
-    args::{Args, Command},
+    args::{Args, Command, MemoryCommand},
     dispatch, hot_exec, output, terminal,
 };
 
@@ -19,6 +19,14 @@ pub async fn run() -> Result<()> {
     // Parse once, before startup side effects. Invalid arguments and --help
     // must not harden credential files or create configuration/telemetry state.
     let args = Args::parse();
+    if matches!(
+        args.command,
+        Some(Command::Memory(MemoryCommand::Backfill { .. }))
+    ) {
+        // In particular, --dry-run must not write logs, migrate config, or
+        // launch background cleanup as a side effect of normal startup.
+        return dispatch::run_main(args).await;
+    }
     // Interactive login prompts (masked secrets, QR codes) are a terminal
     // concern. The shared auth flows reach them through this presenter.
     super::login::install_terminal_login_presenter();

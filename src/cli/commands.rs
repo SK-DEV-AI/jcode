@@ -1620,6 +1620,38 @@ pub async fn run_memory_command(cmd: MemorySubcommand) -> Result<()> {
     run_memory_command_for_dir(cmd, std::env::current_dir().ok()).await
 }
 
+pub(super) fn run_memory_backfill_command(dry_run: bool, limit: Option<usize>) -> Result<()> {
+    if dry_run {
+        let mut missing = 0;
+        let mut active = 0;
+        for count in memory::MemoryManager::preview_embedding_backfill()? {
+            println!(
+                "{}: missing={} active_missing={}",
+                count.store.display(),
+                count.missing,
+                count.active
+            );
+            missing += count.missing;
+            active += count.active;
+        }
+        let would_attempt = limit.map_or(missing, |limit| missing.min(limit));
+        println!("total: missing={missing} active_missing={active} would_attempt={would_attempt}");
+    } else {
+        let start = std::time::Instant::now();
+        let result = memory::MemoryManager::backfill_store_embeddings(limit)?;
+        if let Some(path) = result.backup_dir {
+            println!("backup={}", path.display());
+        }
+        println!(
+            "generated={} failed={} elapsed_seconds={:.3}",
+            result.generated,
+            result.failed,
+            start.elapsed().as_secs_f64()
+        );
+    }
+    Ok(())
+}
+
 async fn run_memory_command_for_dir(
     cmd: MemorySubcommand,
     project_dir: Option<std::path::PathBuf>,

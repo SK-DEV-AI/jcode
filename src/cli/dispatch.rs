@@ -73,6 +73,12 @@ fn arm_debug_client_parent_death_signal() {}
 
 pub(crate) async fn run_main(mut args: Args) -> Result<()> {
     arm_debug_client_parent_death_signal();
+    if let Some(Command::Memory(MemoryCommand::Backfill { dry_run, limit })) = &args.command {
+        if args.ssh.is_some() {
+            anyhow::bail!("memory backfill is local; run it directly on the host with the store");
+        }
+        return commands::run_memory_backfill_command(*dry_run, *limit);
+    }
     if args.ssh.is_some() {
         // A remote session ID and working directory belong to the remote host.
         // Do not run local resume lookup, provider bootstrap, or self-dev setup.
@@ -815,6 +821,7 @@ fn map_memory_subcommand(subcmd: MemoryCommand) -> commands::MemorySubcommand {
             commands::MemorySubcommand::Forget { id, privacy }
         }
         MemoryCommand::Stats => commands::MemorySubcommand::Stats,
+        MemoryCommand::Backfill { .. } => unreachable!("backfill runs before normal startup"),
         MemoryCommand::ClearTest => commands::MemorySubcommand::ClearTest,
     }
 }

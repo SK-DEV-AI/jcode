@@ -24,6 +24,7 @@ use std::time::Instant;
 
 #[path = "memory/activity.rs"]
 mod activity;
+mod backfill;
 mod cache;
 #[path = "memory/pending.rs"]
 mod pending;
@@ -49,6 +50,7 @@ pub use activity::{
     activity_snapshot, add_event, apply_remote_activity_snapshot, check_staleness, clear_activity,
     get_activity, pipeline_start, pipeline_update, record_injected_prompt, set_state,
 };
+pub use backfill::{EmbeddingBackfillCount, EmbeddingBackfillResult};
 use cache::{cache_graph, cached_graph};
 pub(crate) use pending::set_pending_memory_for_project_with_selection;
 pub use pending::{
@@ -220,6 +222,13 @@ pub fn project_memory_file(project_dir: &std::path::Path) -> Result<PathBuf> {
     let project_hash = identity.file_key();
     let memory_dir = storage::jcode_dir()?.join("memory").join("projects");
     Ok(memory_dir.join(format!("{}.json", project_hash)))
+}
+
+/// Writer lock for a graph file, e.g. `global.json.lock`.
+fn graph_lock_path(graph_path: &std::path::Path) -> PathBuf {
+    let mut name = graph_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    graph_path.with_file_name(name)
 }
 
 /// Canonical project identity (T4 §3d: nobody hashes raw cwd).
@@ -3656,23 +3665,44 @@ impl MemoryManager {
     /// and inference-free), embed them with no lock held, then persist each
     /// batch under its own single hold.
     fn backfill_scope_embeddings(&self, project: bool) -> Result<(usize, usize)> {
-        let load = |mgr: &Self| -> Result<MemoryGraph> {
-            if project {
-                mgr.load_project_graph()
-            } else {
-                mgr.load_global_graph()
-            }
-        };
-        let update =
-            |mgr: &Self, mutate: &mut dyn FnMut(&mut MemoryGraph) -> Result<bool>| -> Result<()> {
+        Self::backfill_graph(
+            || {
                 if project {
-                    mgr.update_project_graph(mutate)
+                    self.load_project_graph()
                 } else {
-                    mgr.update_global_graph(mutate)
+                    self.load_global_graph()
                 }
-            };
+            },
+            |mutate| {
+                if project {
+                    self.update_project_graph(mutate)
+                } else {
+                    self.update_global_graph(mutate)
+                }
+            },
+            &mut None,
+            false,
+        )
+    }
+
+    fn missing_embeddings(graph: &MemoryGraph) -> impl Iterator<Item = &MemoryEntry> {
+        graph
+            .all_memories()
+            .filter(|entry| entry.embedding.is_none())
+    }
+
+    /// Share inference, eligibility and batching between the scoped API and
+    /// all-store maintenance. Maintenance supplies pure reads, fail-fast
+    /// commits and a single optional budget shared between graph files.
+    fn backfill_graph(
+        mut load: impl FnMut() -> Result<MemoryGraph>,
+        mut update: impl FnMut(&mut dyn FnMut(&mut MemoryGraph) -> Result<bool>) -> Result<()>,
+        budget: &mut Option<usize>,
+        strict: bool,
+    ) -> Result<(usize, usize)> {
         let mut generated = 0usize;
         let mut failed = 0usize;
+        let mut attempted = std::collections::HashSet::new();
         // A batch that produced NO new vectors means the embedding backend is
         // unavailable (model missing, download failing, provider down). Without
         // this check the loop re-picks the SAME still-vector-less rows on the
@@ -3696,14 +3726,10 @@ impl MemoryManager {
         // alone would under-report, because rows the loop never got to are
         // neither generated nor individually counted).
         let mut scope_total: Option<usize> = None;
-        loop {
-            // Read-only probe: which rows still lack vectors. No mutation,
-            // so even though this takes the lock, the hold is a pure read —
-            // never inference, never a write.
-            let missing: Vec<(String, String)> = load(self)?
-                .all_memories()
-                .filter(|entry| entry.embedding.is_none())
-                .map(|entry| (entry.id.clone(), entry.content.clone()))
+        while *budget != Some(0) {
+            let graph = load()?;
+            let missing: Vec<_> = Self::missing_embeddings(&graph)
+                .filter(|entry| !attempted.contains(&entry.id))
                 .collect();
             if missing.is_empty() {
                 break;
@@ -3711,16 +3737,17 @@ impl MemoryManager {
             if scope_total.is_none() {
                 scope_total = Some(missing.len());
             }
-            let batch: Vec<(String, String)> = missing
-                .into_iter()
-                .take(Self::BACKFILL_BATCH_ROWS)
-                .collect();
+            let batch_size = Self::BACKFILL_BATCH_ROWS.min(budget.unwrap_or(usize::MAX));
             // Inference with NO lock held: a hung backend stalls only this
             // backfill loop, never concurrent historian/recall writers.
-            let mut embedded: Vec<(String, Vec<f32>, String)> = Vec::with_capacity(batch.len());
-            for (id, content) in batch {
-                match crate::embedding_backend::embed_passage_active(&content) {
-                    Ok((vec, model)) => embedded.push((id, vec, model)),
+            let mut embedded = Vec::with_capacity(batch_size.min(missing.len()));
+            for entry in missing.into_iter().take(batch_size) {
+                if let Some(remaining) = budget {
+                    *remaining -= 1;
+                    attempted.insert(entry.id.clone());
+                }
+                match crate::embedding_backend::embed_passage_active(&entry.content) {
+                    Ok((vec, model)) => embedded.push((entry, vec, model)),
                     Err(err) => {
                         crate::logging::info(&format!("Failed to generate embedding: {err}"));
                         failed += 1;
@@ -3731,26 +3758,31 @@ impl MemoryManager {
             // under the hold (concurrent writers' rows survive) and apply
             // only rows still missing vectors (a concurrent remember may
             // have embedded one first — first writer wins, no clobber).
-            let batch_ids: Vec<String> = embedded.iter().map(|(id, _, _)| id.clone()).collect();
-            let wrote = update(self, &mut |graph| {
-                let mut changed = false;
-                for (id, vec, model) in &embedded {
-                    if let Some(stored) = graph.memories.get_mut(id)
-                        && stored.embedding.is_none()
-                    {
-                        stored.set_embedding(Some(vec.clone()), Some(model.clone()));
-                        generated += 1;
-                        changed = true;
+            let mut applied = 0;
+            if !embedded.is_empty() || !strict {
+                let wrote = update(&mut |graph| {
+                    for (entry, vec, model) in &embedded {
+                        if let Some(stored) = graph.memories.get_mut(&entry.id)
+                            && stored.embedding.is_none()
+                            && (!strict || stored.content == entry.content)
+                        {
+                            stored.set_embedding(Some(vec.clone()), Some(model.clone()));
+                            applied += 1;
+                        }
                     }
+                    Ok(applied > 0)
+                });
+                match wrote {
+                    Ok(()) => {
+                        generated += applied;
+                        if strict {
+                            failed += embedded.len() - applied;
+                        }
+                    }
+                    Err(error) if strict => return Err(error),
+                    // Keep the original API's best-effort write behavior.
+                    Err(_) => failed += embedded.len(),
                 }
-                Ok(changed)
-            });
-            if wrote.is_err() {
-                // Lock acquire failed: the embedded batch is dropped (rows
-                // stay vector-less) and resolves as failed, keeping the
-                // (generated, failed) counts exact for this run. A retry
-                // resumes — `embedding.is_none()` still matches these rows.
-                failed += batch_ids.len();
             }
             // PROGRESS CHECK. `generated` is the only trustworthy signal that
             // a row actually gained a vector: a row can embed successfully and
@@ -3775,7 +3807,9 @@ impl MemoryManager {
                     // the denominator rather than adding to it (adding would
                     // double-count the per-embed failures).
                     let total = scope_total.unwrap_or(0);
-                    failed = total.saturating_sub(generated);
+                    if budget.is_none() {
+                        failed = total.saturating_sub(generated);
+                    }
                     crate::logging::warn(&format!(
                         "Backfill stopped after {consecutive_batches_without_progress} batches with no embedding progress \
 ({generated} generated, {failed} failed of {total} rows): the embedding backend appears unavailable. \
@@ -4933,8 +4967,8 @@ Rows without vectors are left for a later run."
         });
         let _hold_flag = GraphHoldFlagGuard;
         // RAII exclusive flock on the sibling lock file. A function-local
-        // item (`impl` blocks cannot hold struct definitions), and the
-        // sole flock site. Blocking: a contender waits rather than
+        // item (`impl` blocks cannot hold struct definitions).
+        // Blocking: an ordinary writer waits rather than
         // spinning on a retry bound. Dropped (unlocked) at end of scope —
         // including on early return and `?`. Cross-process AND
         // cross-thread: flock locks are associated with the open file
@@ -4980,17 +5014,6 @@ Rows without vectors are left for a later run."
                 }
                 Ok(Self { file })
             }
-
-            /// Lock path for a graph file: sibling `<stem>.lock`.
-            fn lock_path_for(graph_path: &std::path::Path) -> std::path::PathBuf {
-                let file_name = graph_path
-                    .file_name()
-                    .map(|name| name.to_os_string())
-                    .unwrap_or_default();
-                let mut lock_name = file_name;
-                lock_name.push(".lock");
-                graph_path.with_file_name(lock_name)
-            }
         }
 
         impl Drop for GraphFileLock {
@@ -5005,7 +5028,7 @@ Rows without vectors are left for a later run."
             }
         }
 
-        let lock_path = GraphFileLock::lock_path_for(path);
+        let lock_path = graph_lock_path(path);
         let _guard = GraphFileLock::acquire(&lock_path)?;
         // B-P1-1 stuck-holder warning: inference must never run inside this
         // hold, but a hung backend (or a future mutate closure doing I/O)
