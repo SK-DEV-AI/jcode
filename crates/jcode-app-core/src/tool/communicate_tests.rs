@@ -1680,3 +1680,38 @@ mod credential_failures;
 include!("communicate_tests/input_format.rs");
 include!("communicate_tests/end_to_end.rs");
 include!("communicate_tests/assignment.rs");
+
+#[test]
+fn delivery_status_summary_reports_the_worst_outcome() {
+    use crate::protocol::{CommDeliveryStatus, CommTargetDelivery};
+
+    let target = |status| CommTargetDelivery {
+        target: "session_x".to_string(),
+        status,
+    };
+    assert_eq!(
+        super::delivery_status_summary(&[]),
+        "delivered_live",
+        "no targets degrades to the live path"
+    );
+    assert_eq!(
+        super::delivery_status_summary(&[target(CommDeliveryStatus::DeliveredLive)]),
+        "delivered_live"
+    );
+    assert_eq!(
+        super::delivery_status_summary(&[target(CommDeliveryStatus::QueuedForNextTurn)]),
+        "queued_for_next_turn"
+    );
+    assert_eq!(
+        super::delivery_status_summary(&[target(CommDeliveryStatus::NoLiveSessionQueued)]),
+        "no_live_session_queued"
+    );
+    assert_eq!(
+        super::delivery_status_summary(&[
+            target(CommDeliveryStatus::DeliveredLive),
+            target(CommDeliveryStatus::NoLiveSessionQueued),
+        ]),
+        "no_live_session_queued",
+        "a durable queue is reported over an immediate delivery"
+    );
+}

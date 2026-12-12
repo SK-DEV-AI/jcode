@@ -215,6 +215,15 @@ pub fn format_comm_members(current_session_id: &str, members: &[AgentInfo]) -> S
                 _ => String::new(),
             };
 
+            // Durable inbound messages still waiting for this session to
+            // return. Surfaced so a stuck message is visible without reading
+            // the inbox files.
+            let inbox_suffix = match member.pending_inbound_messages.filter(|n| *n > 0) {
+                Some(1) => "\n    Inbox: 1 undelivered message".to_string(),
+                Some(n) => format!("\n    Inbox: {n} undelivered messages"),
+                None => String::new(),
+            };
+
             // Live work signal: recent token churn + cumulative + turns.
             let mut work_meta = Vec::new();
             if let (Some(recent), Some(window)) =
@@ -283,7 +292,7 @@ pub fn format_comm_members(current_session_id: &str, members: &[AgentInfo]) -> S
             };
 
             output.push_str(&format!(
-                "  {}{} ({})\n    Status: {}{}{}{}{}{}{}{}{}{}{}{}\n",
+                "  {}{} ({})\n    Status: {}{}{}{}{}{}{}{}{}{}{}{}{}\n",
                 name,
                 role_label,
                 if is_me { "you" } else { session },
@@ -294,6 +303,7 @@ pub fn format_comm_members(current_session_id: &str, members: &[AgentInfo]) -> S
                 task_suffix,
                 activity_suffix,
                 progress_suffix,
+                inbox_suffix,
                 work_suffix,
                 model_suffix,
                 if files.is_empty() {

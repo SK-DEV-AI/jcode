@@ -4035,6 +4035,11 @@ pub(super) async fn process_locked_message_streaming_mpsc(
     event_tx: tokio::sync::mpsc::UnboundedSender<ServerEvent>,
 ) -> Result<()> {
     let session_id = agent.session_id().to_string();
+    if let Err(err) = super::swarm_inbox::drain_into_session(&session_id, agent) {
+        crate::logging::warn(&format!(
+            "failed to drain durable swarm inbox for {session_id}: {err:#}"
+        ));
+    }
     let result = agent
         .run_once_streaming_mpsc(content, images, system_reminder, event_tx)
         .await;

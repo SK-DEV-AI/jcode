@@ -4,9 +4,9 @@ use super::{Tool, ToolContext, ToolOutput};
 use crate::background::TaskResult;
 use crate::plan::PlanItem;
 use crate::protocol::{
-    AgentInfo, AgentStatusSnapshot, AwaitedMemberStatus, CommDeliveryMode, ContextEntry,
-    HistoryMessage, PlanGraphStatus, Request, ServerEvent, SwarmChannelInfo, SwarmInfo,
-    ToolCallSummary,
+    AgentInfo, AgentStatusSnapshot, AwaitedMemberStatus, CommDeliveryMode, CommDeliveryStatus,
+    CommTargetDelivery, ContextEntry, HistoryMessage, PlanGraphStatus, Request, ServerEvent,
+    SwarmChannelInfo, SwarmInfo, ToolCallSummary,
     comm_cleanup_candidate_session_ids, default_comm_await_target_statuses,
     default_comm_cleanup_target_statuses, default_comm_run_await_statuses,
     format_comm_awaited_members_with_reports, format_comm_channels, format_comm_context_entries,
@@ -52,6 +52,32 @@ fn ensure_success(response: &ServerEvent) -> Result<()> {
         Err(anyhow::anyhow!(message.to_string()))
     } else {
         Ok(())
+    }
+}
+
+/// Collapse per-target delivery outcomes into the worst state the caller needs
+/// to know about: a durable queue beats a same-process queue, which beats
+/// immediate delivery.
+fn delivery_status_summary(targets: &[CommTargetDelivery]) -> &'static str {
+    if targets
+        .iter()
+        .any(|target| target.status == CommDeliveryStatus::NoLiveSessionQueued)
+    {
+        CommDeliveryStatus::NoLiveSessionQueued.as_str()
+    } else if targets
+        .iter()
+        .any(|target| target.status == CommDeliveryStatus::QueuedForNextTurn)
+    {
+        CommDeliveryStatus::QueuedForNextTurn.as_str()
+    } else {
+        CommDeliveryStatus::DeliveredLive.as_str()
+    }
+}
+
+fn response_delivery_status(response: &ServerEvent) -> &'static str {
+    match response {
+        ServerEvent::CommMessageStatus { targets, .. } => delivery_status_summary(targets),
+        _ => CommDeliveryStatus::DeliveredLive.as_str(),
     }
 }
 
@@ -2517,11 +2543,15 @@ impl Tool for CommunicateTool {
                 match send_request(request).await {
                     Ok(response) => {
                         ensure_success(&response)?;
+                        let status = response_delivery_status(&response);
                         if let Some(swarm) = to_swarm {
-                            return Ok(ToolOutput::new(cross_swarm_confirmation(
-                                &swarm,
-                                to_session.as_deref(),
-                                &message,
+                            return Ok(ToolOutput::new(format!(
+                                "{} [status={status}]",
+                                cross_swarm_confirmation(
+                                    &swarm,
+                                    to_session.as_deref(),
+                                    &message,
+                                )
                             )));
                         }
                         let confirmation = match (to_session, channel) {
@@ -2535,7 +2565,7 @@ impl Tool for CommunicateTool {
                                 format!("Broadcast sent to your spawned subtree: {}", message)
                             }
                         };
-                        Ok(ToolOutput::new(confirmation))
+                        Ok(ToolOutput::new(format!("{confirmation} [status={status}]")))
                     }
                     Err(e) => Err(anyhow::anyhow!("Failed to send message: {}", e)),
                 }
@@ -2570,9 +2600,10 @@ impl Tool for CommunicateTool {
                 match send_request(request).await {
                     Ok(response) => {
                         ensure_success(&response)?;
+                        let status = response_delivery_status(&response);
                         Ok(ToolOutput::new(format!(
-                            "Broadcast sent to your spawned subtree: {}",
-                            message
+                            "Broadcast sent to your spawned subtree: {} [status={status}]",
+                            message,
                         )))
                     }
                     Err(e) => Err(anyhow::anyhow!("Failed to broadcast message: {}", e)),
@@ -2609,17 +2640,21 @@ impl Tool for CommunicateTool {
                 match send_request(request).await {
                     Ok(response) => {
                         ensure_success(&response)?;
+                        let status = response_delivery_status(&response);
                         if let Some(swarm) = to_swarm {
-                            return Ok(ToolOutput::new(cross_swarm_confirmation(
-                                &swarm,
-                                to_session.as_deref(),
-                                &message,
+                            return Ok(ToolOutput::new(format!(
+                                "{} [status={status}]",
+                                cross_swarm_confirmation(
+                                    &swarm,
+                                    to_session.as_deref(),
+                                    &message,
+                                )
                             )));
                         }
                         let to_session = to_session.unwrap_or_default();
                         Ok(ToolOutput::new(format!(
-                            "Direct message sent to {}: {}",
-                            to_session, message
+                            "Direct message sent to {}: {} [status={status}]",
+                            to_session, message,
                         )))
                     }
                     Err(e) => Err(anyhow::anyhow!("Failed to send DM: {}", e)),
@@ -2653,9 +2688,10 @@ impl Tool for CommunicateTool {
                 match send_request(request).await {
                     Ok(response) => {
                         ensure_success(&response)?;
+                        let status = response_delivery_status(&response);
                         Ok(ToolOutput::new(format!(
-                            "Channel message sent to #{}: {}",
-                            channel, message
+                            "Channel message sent to #{}: {} [status={status}]",
+                            channel, message,
                         )))
                     }
                     Err(e) => Err(anyhow::anyhow!("Failed to send channel message: {}", e)),

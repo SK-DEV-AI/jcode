@@ -297,6 +297,7 @@ pub(super) async fn handle_comm_list(
 
             let stalled_secs = super::swarm_watchdog::stalled_for_secs(&m.session_id);
             member_list.push(AgentInfo {
+                pending_inbound_messages: Some(super::swarm_inbox::pending_count(&m.session_id)),
                 session_id: m.session_id,
                 friendly_name: m.friendly_name,
                 files_touched: m.files,

@@ -399,6 +399,9 @@ pub struct ContextEntry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentInfo {
     pub session_id: String,
+    /// Durable inbound swarm messages waiting for this session to return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_inbound_messages: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub friendly_name: Option<String>,
     /// Files this agent has touched
@@ -473,6 +476,35 @@ pub struct AgentInfo {
     /// Total number of todos for this agent's session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub todos_total: Option<usize>,
+}
+
+/// Outcome of delivering one comm message to one target session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommDeliveryStatus {
+    /// The target was live and the message was delivered immediately.
+    DeliveredLive,
+    /// The target is live but busy; the message waits in its turn queue.
+    QueuedForNextTurn,
+    /// The target is not live; the message is durably persisted for its next
+    /// start and will be replayed exactly once.
+    NoLiveSessionQueued,
+}
+
+impl CommDeliveryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DeliveredLive => "delivered_live",
+            Self::QueuedForNextTurn => "queued_for_next_turn",
+            Self::NoLiveSessionQueued => "no_live_session_queued",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommTargetDelivery {
+    pub target: String,
+    pub status: CommDeliveryStatus,
 }
 
 /// Lightweight status snapshot for a swarm member.

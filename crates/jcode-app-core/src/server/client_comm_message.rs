@@ -4,7 +4,9 @@ use super::{
     fanout_session_event, queue_soft_interrupt_for_session, record_swarm_event, truncate_detail,
 };
 use crate::agent::Agent;
-use crate::protocol::{CommDeliveryMode, NotificationType, ServerEvent};
+use crate::protocol::{
+    CommDeliveryMode, CommDeliveryStatus, CommTargetDelivery, NotificationType, ServerEvent,
+};
 use jcode_agent_runtime::SoftInterruptSource;
 use jcode_swarm_core::ChannelIndex;
 use std::collections::{HashMap, HashSet};
@@ -124,6 +126,39 @@ fn resolve_comm_delivery_mode(
     match scope {
         "dm" => CommDeliveryMode::Wake,
         _ => CommDeliveryMode::Notify,
+    }
+}
+
+/// Persist a message that could not be delivered to a live target so it is
+/// replayed exactly once when that session next starts or takes a turn.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "inbox record needs the sender identity, routing scope, body, and live notice"
+)]
+fn persist_inbox_message(
+    session_id: &str,
+    from_session: &str,
+    sender_label: &str,
+    swarm_id: Option<&str>,
+    kind: &str,
+    body: &str,
+    notification_msg: &str,
+    reminder: Option<&str>,
+) {
+    let message = super::swarm_inbox::InboxMessage {
+        id: crate::id::new_id("swarmmsg"),
+        sender_session: from_session.to_string(),
+        sender: sender_label.to_string(),
+        swarm: swarm_id.map(str::to_string),
+        kind: kind.to_string(),
+        body: body.to_string(),
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        notice: reminder.unwrap_or(notification_msg).to_string(),
+    };
+    if let Err(err) = super::swarm_inbox::append(session_id, &message) {
+        crate::logging::warn(&format!(
+            "failed to persist swarm inbox message for {session_id}: {err:#}"
+        ));
     }
 }
 
@@ -408,6 +443,7 @@ pub(super) async fn handle_comm_message(
         let sender_label =
             sender_label_for_session(&from_session, friendly_name.as_deref(), swarm_members).await;
         let mut delivered_targets = 0usize;
+        let mut delivery_statuses: Vec<CommTargetDelivery> = Vec::new();
         for session_id in &target_sessions {
             if !swarm_session_ids.contains(session_id) {
                 continue;
@@ -485,52 +521,27 @@ pub(super) async fn handle_comm_message(
                 }
                 .map(|base| format!("{}\n\n{}", base, UNTRUSTED_PEER_NOTICE));
 
-                match delivery_mode {
-                    CommDeliveryMode::Notify => {}
-                    CommDeliveryMode::Interrupt => {
-                        let _ = queue_soft_interrupt_for_session(
-                            session_id,
-                            notification_msg.clone(),
-                            false,
-                            SoftInterruptSource::System,
-                            soft_interrupt_queues,
-                            sessions,
-                        )
-                        .await;
-                    }
-                    CommDeliveryMode::Wake => {
-                        if crate::config::config().server.wake_mode
-                            == crate::config::WakeMode::External
-                        {
-                            let _ = fanout_session_event(
-                                swarm_members,
+                let session_live = { sessions.read().await.contains_key(session_id) };
+                let status = match delivery_mode {
+                    CommDeliveryMode::Notify => {
+                        if session_live {
+                            CommDeliveryStatus::DeliveredLive
+                        } else {
+                            persist_inbox_message(
                                 session_id,
-                                ServerEvent::WakeRequested {
-                                    session_id: session_id.to_string(),
-                                    reason: "communication_delivery".to_string(),
-                                    notification: notification_msg.clone(),
-                                },
-                            )
-                            .await;
-                            delivered_targets += 1;
-                            continue;
+                                &from_session,
+                                &sender_label,
+                                Some(&delivery_swarm_id),
+                                scope,
+                                &message,
+                                &notification_msg,
+                                reminder.as_deref(),
+                            );
+                            CommDeliveryStatus::NoLiveSessionQueued
                         }
-                        let woke_immediately = run_live_turn_if_idle(
-                            session_id,
-                            &notification_msg,
-                            reminder,
-                            sessions,
-                            LiveTurnSwarmContext::new(
-                                swarm_members,
-                                swarms_by_id,
-                                event_history,
-                                event_counter,
-                                swarm_event_tx,
-                            ),
-                        )
-                        .await;
-
-                        if !woke_immediately {
+                    }
+                    CommDeliveryMode::Interrupt => {
+                        if session_live {
                             let _ = queue_soft_interrupt_for_session(
                                 session_id,
                                 notification_msg.clone(),
@@ -540,9 +551,99 @@ pub(super) async fn handle_comm_message(
                                 sessions,
                             )
                             .await;
+                            CommDeliveryStatus::QueuedForNextTurn
+                        } else {
+                            persist_inbox_message(
+                                session_id,
+                                &from_session,
+                                &sender_label,
+                                Some(&delivery_swarm_id),
+                                scope,
+                                &message,
+                                &notification_msg,
+                                reminder.as_deref(),
+                            );
+                            CommDeliveryStatus::NoLiveSessionQueued
                         }
                     }
-                }
+                    CommDeliveryMode::Wake => {
+                        if crate::config::config().server.wake_mode
+                            == crate::config::WakeMode::External
+                        {
+                            if session_live {
+                                let _ = fanout_session_event(
+                                    swarm_members,
+                                    session_id,
+                                    ServerEvent::WakeRequested {
+                                        session_id: session_id.to_string(),
+                                        reason: "communication_delivery".to_string(),
+                                        notification: notification_msg.clone(),
+                                    },
+                                )
+                                .await;
+                                CommDeliveryStatus::DeliveredLive
+                            } else {
+                                persist_inbox_message(
+                                    session_id,
+                                    &from_session,
+                                    &sender_label,
+                                    Some(&delivery_swarm_id),
+                                    scope,
+                                    &message,
+                                    &notification_msg,
+                                    reminder.as_deref(),
+                                );
+                                CommDeliveryStatus::NoLiveSessionQueued
+                            }
+                        } else {
+                            let woke_immediately = run_live_turn_if_idle(
+                                session_id,
+                                &notification_msg,
+                                reminder.clone(),
+                                sessions,
+                                LiveTurnSwarmContext::new(
+                                    swarm_members,
+                                    swarms_by_id,
+                                    event_history,
+                                    event_counter,
+                                    swarm_event_tx,
+                                ),
+                            )
+                            .await;
+
+                            if woke_immediately {
+                                CommDeliveryStatus::DeliveredLive
+                            } else if session_live {
+                                let _ = queue_soft_interrupt_for_session(
+                                    session_id,
+                                    notification_msg.clone(),
+                                    false,
+                                    SoftInterruptSource::System,
+                                    soft_interrupt_queues,
+                                    sessions,
+                                )
+                                .await;
+                                CommDeliveryStatus::QueuedForNextTurn
+                            } else {
+                                persist_inbox_message(
+                                    session_id,
+                                    &from_session,
+                                    &sender_label,
+                                    Some(&delivery_swarm_id),
+                                    scope,
+                                    &message,
+                                    &notification_msg,
+                                    reminder.as_deref(),
+                                );
+                                CommDeliveryStatus::NoLiveSessionQueued
+                            }
+                        }
+                    }
+                };
+                delivery_statuses.push(CommTargetDelivery {
+                    target: session_id.clone(),
+                    status,
+                });
                 delivered_targets += 1;
             }
         }
@@ -581,6 +682,14 @@ pub(super) async fn handle_comm_message(
             .await;
         }
 
+        let queued = delivery_statuses
+            .iter()
+            .filter(|t| t.status == CommDeliveryStatus::NoLiveSessionQueued)
+            .count();
+        let _ = client_event_tx.send(ServerEvent::CommMessageStatus {
+            id,
+            targets: delivery_statuses,
+        });
         let _ = client_event_tx.send(ServerEvent::Done { id });
         crate::logging::event_info(
             "COMM_LIFECYCLE",
@@ -593,6 +702,7 @@ pub(super) async fn handle_comm_message(
                 ("channel", channel.unwrap_or_else(|| "none".to_string())),
                 ("target_count", target_sessions.len().to_string()),
                 ("delivered_targets", delivered_targets.to_string()),
+                ("no_live_session_queued", queued.to_string()),
                 ("elapsed_ms", started.elapsed().as_millis().to_string()),
             ],
         );

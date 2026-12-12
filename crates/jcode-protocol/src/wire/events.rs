@@ -491,6 +491,15 @@ pub enum ServerEvent {
     #[serde(rename = "done")]
     Done { id: u64 },
 
+    /// Per-target outcome of a comm message send. Emitted before [`Done`] so
+    /// the sending tool can report whether each recipient was reached, queued,
+    /// or durably persisted for its next start.
+    #[serde(rename = "comm_message_status")]
+    CommMessageStatus {
+        id: u64,
+        targets: Vec<CommTargetDelivery>,
+    },
+
     /// A context-only user message was appended and persisted. This is distinct
     /// from `done`: no model turn was started and no turn boundary should be
     /// emitted to API clients.

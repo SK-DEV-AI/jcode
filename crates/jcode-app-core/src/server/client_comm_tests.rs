@@ -12,6 +12,18 @@ use std::sync::{Arc, atomic::AtomicU64};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 
+/// Read the next terminal event, skipping the per-target delivery report that
+/// now precedes `Done` on every comm message send.
+async fn expect_done(rx: &mut mpsc::UnboundedReceiver<ServerEvent>) -> u64 {
+    loop {
+        match rx.recv().await.expect("done event") {
+            ServerEvent::Done { id } => return id,
+            ServerEvent::CommMessageStatus { .. } => continue,
+            other => panic!("unexpected client event: {:?}", other),
+        }
+    }
+}
+
 struct TestProvider;
 
 #[async_trait]
@@ -191,10 +203,7 @@ async fn comm_message_default_does_not_queue_soft_interrupt_for_connected_sessio
         other => panic!("unexpected event: {:?}", other),
     }
 
-    match client_event_rx.recv().await.expect("done event") {
-        ServerEvent::Done { id } => assert_eq!(id, 1),
-        other => panic!("unexpected client event: {:?}", other),
-    }
+    assert_eq!(expect_done(&mut client_event_rx).await, 1);
 
     let pending = target_queue.lock().expect("target queue lock");
     assert!(
@@ -357,10 +366,7 @@ async fn comm_message_with_wake_queues_soft_interrupt_for_busy_connected_session
         other => panic!("unexpected event: {:?}", other),
     }
 
-    match client_event_rx.recv().await.expect("done event") {
-        ServerEvent::Done { id } => assert_eq!(id, 1),
-        other => panic!("unexpected client event: {:?}", other),
-    }
+    assert_eq!(expect_done(&mut client_event_rx).await, 1);
 
     let pending = target_queue.lock().expect("target queue lock");
     assert_eq!(pending.len(), 1);
@@ -600,10 +606,7 @@ async fn comm_message_accepts_friendly_name_dm_target() {
         other => panic!("unexpected event: {:?}", other),
     }
 
-    match client_event_rx.recv().await.expect("done event") {
-        ServerEvent::Done { id } => assert_eq!(id, 1),
-        other => panic!("unexpected client event: {:?}", other),
-    }
+    assert_eq!(expect_done(&mut client_event_rx).await, 1);
 }
 
 #[tokio::test]
@@ -858,10 +861,7 @@ async fn comm_broadcast_reaches_only_senders_spawned_subtree() {
     )
     .await;
 
-    match client_event_rx.recv().await.expect("done event") {
-        ServerEvent::Done { id } => assert_eq!(id, 1),
-        other => panic!("unexpected client event: {:?}", other),
-    }
+    assert_eq!(expect_done(&mut client_event_rx).await, 1);
 
     // Direct child and transitive grandchild both receive the broadcast.
     assert!(matches!(
@@ -900,10 +900,7 @@ async fn comm_broadcast_reaches_only_senders_spawned_subtree() {
         &client_connections,
     )
     .await;
-    match client_event_rx.recv().await.expect("done event") {
-        ServerEvent::Done { id } => assert_eq!(id, 2),
-        other => panic!("unexpected client event: {:?}", other),
-    }
+    assert_eq!(expect_done(&mut client_event_rx).await, 2);
     assert!(matches!(
         outsider_rx.try_recv(),
         Ok(ServerEvent::Notification { .. })
@@ -1027,10 +1024,7 @@ async fn comm_message_cross_swarm_dm_by_label() {
 
     // Label only: delivered to the other swarm's coordinator.
     send!(2, None, Some("backend".to_string()));
-    assert!(matches!(
-        client_event_rx.recv().await,
-        Some(ServerEvent::Done { id: 2 })
-    ));
+    assert_eq!(expect_done(&mut client_event_rx).await, 2);
     match beta_coord_rx.try_recv() {
         Ok(ServerEvent::Notification {
             message,
@@ -1050,10 +1044,7 @@ async fn comm_message_cross_swarm_dm_by_label() {
         Some("beta-worker".to_string()),
         Some("swarm-b".to_string())
     );
-    assert!(matches!(
-        client_event_rx.recv().await,
-        Some(ServerEvent::Done { id: 3 })
-    ));
+    assert_eq!(expect_done(&mut client_event_rx).await, 3);
     assert!(matches!(
         beta_worker_rx.try_recv(),
         Ok(ServerEvent::Notification { .. })
