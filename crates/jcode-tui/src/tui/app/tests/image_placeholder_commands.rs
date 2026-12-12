@@ -103,3 +103,85 @@ fn test_unknown_skill_with_image_placeholder_reports_error_and_keeps_image() {
     );
     assert_eq!(app.pending_images.len(), 1);
 }
+
+#[test]
+fn deleting_image_marker_detaches_and_submits_without_image() {
+    let mut app = create_test_app();
+    attach_test_image(&mut app);
+    let marker = app.input().find("[image 1]").unwrap();
+    app.cursor_pos = marker + "[image 1]".len();
+    for _ in 0.."[image 1]".len() {
+        app.handle_key(KeyCode::Backspace, KeyModifiers::empty())
+            .unwrap();
+    }
+    assert!(app.pending_images.is_empty());
+
+    app.set_input_for_test("describe this".to_string());
+    app.submit_input();
+    let submitted = app.session.messages.last().expect("submitted message");
+    assert!(
+        !submitted
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Image { .. }))
+    );
+}
+
+#[test]
+fn deleting_first_marker_keeps_and_submits_second_image() {
+    let mut app = create_test_app();
+    attach_test_image(&mut app);
+    attach_test_image(&mut app);
+    let marker = app.input().find("[image 1]").unwrap();
+    app.cursor_pos = marker + "[image 1]".len();
+    for _ in 0.."[image 1]".len() {
+        app.handle_key(KeyCode::Backspace, KeyModifiers::empty())
+            .unwrap();
+    }
+    assert_eq!(app.input(), "[image 2]");
+    assert_eq!(app.pending_images.len(), 1);
+
+    app.submit_input();
+    let submitted = app.session.messages.last().expect("submitted message");
+    assert_eq!(
+        submitted
+            .content
+            .iter()
+            .filter(|block| matches!(block, ContentBlock::Image { .. }))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn retyping_deleted_marker_does_not_reattach_image() {
+    let mut app = create_test_app();
+    attach_test_image(&mut app);
+    app.cursor_pos = app.input().len();
+    for _ in 0.."[image 1]".len() {
+        app.handle_key(KeyCode::Backspace, KeyModifiers::empty())
+            .unwrap();
+    }
+    assert!(app.pending_images.is_empty());
+
+    // Retyping marker text is ordinary text and cannot restore a discarded attachment.
+    app.set_input_for_test("[image 1]".to_string());
+    app.submit_input();
+    let submitted = app.session.messages.last().expect("submitted message");
+    assert!(
+        !submitted
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Image { .. }))
+    );
+}
+
+#[test]
+fn backspace_last_marker_character_detaches_image() {
+    let mut app = create_test_app();
+    attach_test_image(&mut app);
+    app.handle_key(KeyCode::Backspace, KeyModifiers::empty())
+        .unwrap();
+    assert_eq!(app.input(), "[image 1");
+    assert!(app.pending_images.is_empty());
+}

@@ -317,6 +317,7 @@ where
 
     app.remember_input_undo_state();
     app.input.clear();
+    reconcile_pending_images(app, false);
     app.cursor_pos = 0;
     app.reset_tab_completion();
     app.sync_model_picker_preview_from_input();
@@ -2178,6 +2179,7 @@ pub(super) fn delete_input_to_start(app: &mut App) {
     }
     app.input.drain(..app.cursor_pos);
     app.cursor_pos = 0;
+    reconcile_pending_images(app, false);
     app.sync_model_picker_preview_from_input();
 }
 
@@ -2186,6 +2188,7 @@ pub(super) fn delete_input_to_end(app: &mut App) {
         app.remember_input_undo_state();
     }
     app.input.truncate(app.cursor_pos);
+    reconcile_pending_images(app, false);
     app.sync_model_picker_preview_from_input();
 }
 
@@ -2253,6 +2256,7 @@ pub(super) fn try_ctrl_d_forward_delete(app: &mut App) -> bool {
     let next = crate::tui::core::next_char_boundary(&app.input, app.cursor_pos);
     app.remember_input_undo_state();
     app.input.drain(app.cursor_pos..next);
+    reconcile_pending_images(app, false);
     app.reset_tab_completion();
     app.sync_model_picker_preview_from_input();
     true
@@ -2265,6 +2269,7 @@ pub(super) fn delete_input_word_back(app: &mut App) {
     }
     app.input.drain(start..app.cursor_pos);
     app.cursor_pos = start;
+    reconcile_pending_images(app, false);
     app.sync_model_picker_preview_from_input();
 }
 
@@ -2285,6 +2290,7 @@ pub(super) fn handle_alt_key(app: &mut App, code: KeyCode) -> bool {
                 app.remember_input_undo_state();
             }
             app.input.drain(app.cursor_pos..end);
+            reconcile_pending_images(app, false);
             app.sync_model_picker_preview_from_input();
             true
         }
@@ -2931,6 +2937,7 @@ pub(super) fn handle_basic_key(app: &mut App, code: KeyCode) -> bool {
                 app.remember_input_undo_state();
                 app.input.drain(prev..app.cursor_pos);
                 app.cursor_pos = prev;
+                reconcile_pending_images(app, false);
                 app.reset_tab_completion();
                 app.sync_model_picker_preview_from_input();
             }
@@ -2941,6 +2948,7 @@ pub(super) fn handle_basic_key(app: &mut App, code: KeyCode) -> bool {
                 let next = crate::tui::core::next_char_boundary(&app.input, app.cursor_pos);
                 app.remember_input_undo_state();
                 app.input.drain(app.cursor_pos..next);
+                reconcile_pending_images(app, false);
                 app.reset_tab_completion();
                 app.sync_model_picker_preview_from_input();
             }
@@ -3054,6 +3062,7 @@ pub(super) fn handle_basic_key(app: &mut App, code: KeyCode) -> bool {
 
 pub(super) fn take_prepared_input(app: &mut App) -> PreparedInput {
     promote_dropped_images(app);
+    reconcile_pending_images(app, true);
     let raw_input = std::mem::take(&mut app.input);
     app.record_prompt_history(&raw_input);
     let expanded = expand_paste_placeholders(app, &raw_input);
@@ -3065,6 +3074,50 @@ pub(super) fn take_prepared_input(app: &mut App) -> PreparedInput {
         raw_input,
         expanded,
         images,
+    }
+}
+
+/// The pending image vector and its numbered input markers never disagree after an edit.
+/// Missing markers drop images; remaining images retain order and marker numbers.
+fn reconcile_pending_images(app: &mut App, preserve_remote_markerless: bool) {
+    if app.pending_images.is_empty() {
+        return;
+    }
+    let mut marker_numbers = Vec::new();
+    let mut cursor = 0;
+    while let Some(offset) = app.input[cursor..].find("[image ") {
+        let start = cursor + offset;
+        let Some(close) = app.input[start..].find(']') else {
+            cursor = start + 7;
+            continue;
+        };
+        let end = start + close;
+        if let Ok(number) = app.input[start + 7..end].parse::<usize>() {
+            marker_numbers.push(number);
+            cursor = end + 1;
+        } else {
+            // A partly deleted marker must not consume the closing bracket of
+            // the next intact marker while searching for its own `]`.
+            cursor = start + 7;
+        }
+    }
+    // A remote startup submission may carry images without composer markers.
+    if marker_numbers.is_empty() && preserve_remote_markerless && app.is_remote {
+        return;
+    }
+    // If the markers still index the full vector, select by their original
+    // numbers. After a previous removal, surviving numbers can exceed the
+    // compacted vector length; then retain the corresponding ordered survivors.
+    let max_marker = marker_numbers.iter().copied().max().unwrap_or(0);
+    if max_marker <= app.pending_images.len() {
+        let mut image_number = 0usize;
+        app.pending_images.retain(|_| {
+            image_number += 1;
+            marker_numbers.contains(&image_number)
+        });
+    } else {
+        app.pending_images
+            .truncate(marker_numbers.len().min(app.pending_images.len()));
     }
 }
 
