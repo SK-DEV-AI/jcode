@@ -49,7 +49,8 @@
 //! # Safety
 //!
 //! - Zero model calls, zero tokens, no clock, no network, no randomness.
-//! - Default OFF (`[compaction] anchored_section_merge` in config); when OFF the
+//! - Default OFF (`JCODE_COMPACTION_SECTION_MERGE`; the `[compaction]` config
+//!   field is the intended home, pending a file outside this crate); when OFF the
 //!   caller never calls this module and the stored text is byte-identical.
 //! - A new summary that has no parseable sections is left untouched
 //!   ([`MergeMode::NoSections`]); a merge that would exceed the caller's
@@ -118,8 +119,18 @@ impl Section {
     }
 
     /// Sections whose prior bullets are carried into the new summary.
+    ///
+    /// `Next steps` is a superseded queue. `Re-enter` is OWNED by the harness:
+    /// `attach_bounded_sections` strips any model text under
+    /// `## Re-enter (read again before acting)` and builds a deterministic path
+    /// index instead, so carrying a prior Re-enter section would spend budget on
+    /// text that is deleted later in the same apply path. `Unparsed` has no
+    /// section semantics.
     fn carry_prior(self) -> bool {
-        !matches!(self, Section::NextSteps | Section::Unparsed)
+        !matches!(
+            self,
+            Section::NextSteps | Section::ReEnter | Section::Unparsed
+        )
     }
 }
 
@@ -137,7 +148,8 @@ pub struct Item {
 }
 
 /// Counters for one merge. Cheap, local, and the whole falsifiability story for
-/// CURATOR-1: it is attached to `CompactionEvent`.
+/// CURATOR-1: recorded on `CompactionManager::last_section_merge` and in the
+/// `[compaction] section_merge:` log line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MergeStats {
     pub items_prior: usize,
@@ -559,7 +571,7 @@ pub fn merge_summary_text(prior: Option<&str>, new: &str, max_chars: usize) -> M
             continue;
         };
         if !section.carry_prior() {
-            if section == Section::NextSteps {
+            if matches!(section, Section::NextSteps | Section::ReEnter) {
                 stats.items_superseded += prior_items.len();
             }
             continue;
@@ -847,6 +859,22 @@ mod tests {
         assert!(
             !outcome.text.contains("run the test suite"),
             "{}",
+            outcome.text
+        );
+        assert_eq!(outcome.stats.items_superseded, 1);
+    }
+
+    #[test]
+    fn reenter_is_not_carried() {
+        // The harness strips this header and builds its own index in the same
+        // apply path, so carrying it would only spend budget on deleted text.
+        let prior = "## Re-enter (read again before acting)\n- /home/sk/x.rs:12\n\n## Decisions\n- keep X\n";
+        let new = "## Task\n- keep going\n";
+        let outcome = merge_summary_text(Some(prior), new, 100_000);
+        assert!(outcome.text.contains("## Decisions"), "{}", outcome.text);
+        assert!(
+            !outcome.text.contains("/home/sk/x.rs:12"),
+            "the harness owns Re-enter: {}",
             outcome.text
         );
         assert_eq!(outcome.stats.items_superseded, 1);

@@ -3230,6 +3230,49 @@ fn section_merge_on_reinstates_a_dropped_section() {
     assert!(stored.contains("second pass"));
 }
 
+#[test]
+fn section_merge_strips_prior_appendices_before_merging() {
+    // The previous STORED summary carries the machine-made appendices. They must
+    // not be carried as model text: each module re-attaches its own section
+    // after the merge, and `attach_bounded_sections` deletes any model text under
+    // the Re-enter header again in the same apply path.
+    let previous = "\
+## Task
+- first pass
+
+## Decisions
+- keep the proxy stable
+
+## Verbatim Excerpts
+- tool output that must not be re-carried
+
+## User decisions (verbatim)
+- [message 3] a decision already carried
+
+## Re-enter (read again before acting)
+- /home/sk/should/not/be/carried.rs:9
+
+## Exact tokens from this span
+- /home/sk/also/not/here.rs:12
+";
+    let new = "## Task\n- second pass\n";
+    let (text, stats, mode) = section_merge_choice(true, Some(previous), new, 1_000_000);
+    assert_eq!(mode, "merged");
+    assert!(stats.expect("merge stats").items_appended >= 1);
+    assert!(text.contains("keep the proxy stable"), "{text}");
+    for forbidden in [
+        "tool output that must not be re-carried",
+        "a decision already carried",
+        "/home/sk/should/not/be/carried.rs:9",
+        "/home/sk/also/not/here.rs:12",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "prior appendix leaked: {forbidden}\n{text}"
+        );
+    }
+}
+
 /// Deterministically drop one canonical section, emulating a regenerated
 /// summary that silently lost it.
 fn drop_summary_section(text: &str, target: jcode_compaction_core::curator::Section) -> String {
@@ -3336,6 +3379,35 @@ fn curator_offline_measurement_over_real_summaries() {
         rows.push((stripped.len(), name, stripped));
     }
     rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    // Whole-corpus sanity: the parser must find sections in every summary and a
+    // re-merge must be a fixed point. This is the reviewer checklist item run
+    // over every qualifying summary, not only the eight in the A/B table.
+    let mut parse_failures = 0usize;
+    let mut round_trip_drift = 0usize;
+    for (_, name, text) in &rows {
+        let parsed = curator::parse_summary_sections(text);
+        if !parsed.iter().any(|(s, _)| *s != Section::Unparsed) {
+            parse_failures += 1;
+            println!("no canonical sections: {name}");
+        }
+        let round_trip = curator::merge_summary_text(Some(text), text, 1_000_000);
+        if round_trip.stats.items_appended != 0
+            || round_trip.text.trim_end() != text.trim_end()
+        {
+            round_trip_drift += 1;
+            println!(
+                "round-trip drift: {name} appended={} bytes={}",
+                round_trip.stats.items_appended,
+                round_trip.text.len() as i64 - text.len() as i64
+            );
+        }
+    }
+    println!(
+        "WHOLE CORPUS: {} summaries (>=2000 chars), parse_failures={}, round_trip_drift={}",
+        rows.len(),
+        parse_failures,
+        round_trip_drift
+    );
     rows.truncate(8);
     println!(
         "CURATOR-1 offline measurement over {} real summaries",
