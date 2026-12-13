@@ -3231,6 +3231,67 @@ fn section_merge_on_reinstates_a_dropped_section() {
 }
 
 #[test]
+fn section_merge_and_constraint_backstop_do_not_duplicate_a_rule() {
+    // The constraints carry-forward (2e1fc1e14) is the older backstop. When the
+    // section merge already carried the rule, the backstop must see it present
+    // and do nothing: one copy, not two.
+    let _lock = crate::storage::lock_test_env();
+    let (messages, round_one, round_two) = section_merge_rounds();
+    let round_one = round_one.replace(
+        "## Summary\n\n",
+        "## Summary\n\n## User constraints (verbatim)\n- never restart the daemon\n\n",
+    );
+    let mut manager = CompactionManager::new()
+        .with_budget(1_000_000)
+        .with_section_merge(true);
+    apply_section_merge_rounds(&mut manager, &messages, &round_one, &round_two);
+
+    let stored = manager
+        .persisted_state()
+        .expect("round two stored")
+        .summary_text
+        .clone();
+    assert_eq!(
+        stored.matches("never restart the daemon").count(),
+        1,
+        "the rule must survive exactly once: {stored}"
+    );
+    assert_eq!(
+        manager.constraint_reinstatement_count(),
+        0,
+        "the merge carried the rule, so the older backstop must be a no-op: {stored}"
+    );
+}
+
+#[test]
+fn section_merge_leaves_each_appendix_once() {
+    // Round two runs the full apply path: merge, constraints, bounded sections,
+    // decisions, anchors. None of the deterministic appendices may stack.
+    let _lock = crate::storage::lock_test_env();
+    let (messages, round_one, round_two) = section_merge_rounds();
+    let mut manager = CompactionManager::new()
+        .with_budget(1_000_000)
+        .with_section_merge(true);
+    apply_section_merge_rounds(&mut manager, &messages, &round_one, &round_two);
+    let stored = manager
+        .persisted_state()
+        .expect("round two stored")
+        .summary_text
+        .clone();
+    for header in [
+        crate::compaction_excerpts::VERBATIM_EXCERPTS_HEADER,
+        crate::compaction_excerpts::REENTRY_HEADER,
+        crate::compaction_decisions::DECISIONS_HEADER,
+        crate::compaction_anchors::ANCHORS_HEADER,
+    ] {
+        assert!(
+            stored.matches(header).count() <= 1,
+            "appendix stacked: {header}\n{stored}"
+        );
+    }
+}
+
+#[test]
 fn section_merge_strips_prior_appendices_before_merging() {
     // The previous STORED summary carries the machine-made appendices. They must
     // not be carried as model text: each module re-attaches its own section

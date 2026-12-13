@@ -896,4 +896,38 @@ mod tests {
         assert_eq!(outcome.mode, MergeMode::NoPrior);
         assert_eq!(outcome.text, new);
     }
+
+    #[test]
+    fn merge_never_panics_on_malformed_input() {
+        // Every parser path must be total: the brief forbids panics on a
+        // summary that does not parse, and the fallbacks must stay usable.
+        let prior = "## Task\n- keep going\n## Decisions\n- keep X\n";
+        let cases = [
+            "",
+            "\n\n\n",
+            "- **",
+            "- **Task:**",
+            "##",
+            "## \n- x",
+            "```\nunclosed fence\n- not a bullet\n",
+            "## Task\n```\ncode\n## Decisions\n- inside fence\n",
+            "## Task\r\n- crlf\r\n",
+            "- **User constraints (standing, carried forward):** do not X",
+            "\u{0}\u{1}\u{2}",
+            "## Task\n- dup\n## Task\n- dup\n",
+        ];
+        for case in cases {
+            // Malformed as the NEW summary: either untouched or merged.
+            let outcome = merge_summary_text(Some(prior), case, 100_000);
+            assert!(
+                outcome.mode == MergeMode::NoSections || outcome.text.contains("## Task"),
+                "case {case:?} produced {:?}",
+                outcome.mode
+            );
+            // Malformed as the PRIOR summary: must not panic either.
+            let _ = merge_summary_text(Some(case), "## Task\n- x\n", 100_000);
+            // And under a budget small enough to force the fallback.
+            let _ = merge_summary_text(Some(case), case, 8);
+        }
+    }
 }
