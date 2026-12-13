@@ -243,10 +243,11 @@ tempfile = "3"
 # (memory.rs hybrid_prefilter_rank). Without the `embeddings` feature the
 # embedding backend compiles to a stub that rejects every embed with
 # "Embeddings feature not compiled in this build", so recall degrades to
-# BM25-only and writes bank vectorless rows. `embeddings` remains opt-in in
-# this default set, but any deployable build with working recall must pass
-# `--features embeddings`.
-default = ["pdf", "bedrock"]
+# BM25-only and writes bank vectorless rows. That silent degradation cost 941
+# vectorless records and days of diagnosis, so `embeddings` is now ON by
+# default (2026-12-13). A build that must omit it has to say so explicitly with
+# `--no-default-features`, which is a deliberate act rather than a forgotten flag.
+default = ["pdf", "bedrock", "embeddings"]
 dev-bins = ["jcode-tui/dev-bins"]
 jemalloc = [
     "dep:tikv-jemallocator",
