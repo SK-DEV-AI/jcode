@@ -236,7 +236,7 @@ async fn memory_cli_semantic_requires_jev_but_keyword_search_remains_local() {
     let command = |semantic| MemorySubcommand::Search {
         query: "cli-jev-probe".into(),
         semantic,
-        scope: "project".into(),
+        scope: Some("project".into()),
     };
     run_memory_command_for_dir(command(false), Some(project.clone()))
         .await

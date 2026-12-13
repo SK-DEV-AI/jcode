@@ -27,6 +27,23 @@ pub async fn run() -> Result<()> {
         // launch background cleanup as a side effect of normal startup.
         return dispatch::run_main(args).await;
     }
+    if let Some(Command::Memory(MemoryCommand::Search {
+        query,
+        semantic,
+        scope: Some(scope),
+    })) = &args.command
+        && scope.trim().eq_ignore_ascii_case("all")
+    {
+        // Normal startup may prune old .bak files in the memory store tree.
+        // Explicit all-store search is read-only, including its startup path.
+        if args.ssh.is_some() {
+            anyhow::bail!("memory search --scope all is local; run it on the host with the store");
+        }
+        if let Some(cwd) = &args.cwd {
+            std::env::set_current_dir(cwd)?;
+        }
+        return super::commands::run_all_store_memory_search(query, *semantic);
+    }
     // Interactive login prompts (masked secrets, QR codes) are a terminal
     // concern. The shared auth flows reach them through this presenter.
     super::login::install_terminal_login_presenter();

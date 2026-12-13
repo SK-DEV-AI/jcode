@@ -30,6 +30,7 @@ mod cache;
 mod pending;
 #[path = "memory_prompt.rs"]
 mod prompt_support;
+mod search;
 
 pub use crate::memory_types::{
     Authority, CitationStatus, Corroboration, MemoryCategory, MemoryEntry, MemoryScope,

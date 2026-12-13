@@ -1597,7 +1597,7 @@ pub enum MemorySubcommand {
     Search {
         query: String,
         semantic: bool,
-        scope: String,
+        scope: Option<String>,
     },
     Export {
         output: String,
@@ -1618,6 +1618,42 @@ pub enum MemorySubcommand {
 
 pub async fn run_memory_command(cmd: MemorySubcommand) -> Result<()> {
     run_memory_command_for_dir(cmd, std::env::current_dir().ok()).await
+}
+
+pub(super) fn run_all_store_memory_search(query: &str, semantic: bool) -> Result<()> {
+    // Do not silently expand the memory corpus sent to Jev by existing callers.
+    if semantic {
+        anyhow::bail!(
+            "--scope all is local keyword search only; use --scope current-and-global with --semantic for the previous scope"
+        );
+    }
+    let results = memory::MemoryManager::search_all_stores(query).context("Memory search failed")?;
+    print_keyword_memory_search(query, results);
+    Ok(())
+}
+
+fn print_keyword_memory_search(query: &str, results: Vec<memory::MemoryEntry>) {
+    if results.is_empty() {
+        println!("No memories found matching '{}'", query);
+        return;
+    }
+    println!(
+        "Found {} memories matching '{}' (keyword):\n",
+        results.len(),
+        query
+    );
+    for entry in results {
+        let tags_str = if entry.tags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", entry.tags.join(", "))
+        };
+        println!(
+            "- [{}] {}{}\n  id: {}",
+            entry.category, entry.content, tags_str, entry.id
+        );
+        println!();
+    }
 }
 
 pub(super) fn run_memory_backfill_command(dry_run: bool, limit: Option<usize>) -> Result<()> {
@@ -1717,27 +1753,19 @@ async fn run_memory_command_for_dir(
             semantic,
             scope,
         } => {
-            // Two-scope recall: the CLI search scope flag resolves against
-            // the process env. An explicit --scope all/global opts into
-            // cross-project recall; the default "project" resolves via the
-            // env knob so JCODE_MEMORY_RECALL_SCOPE=all restores the legacy
-            // global read without touching the flag.
-            let recall_scope = match scope.trim().to_ascii_lowercase().as_str() {
-                "all" => memory::MemoryScope::All,
-                "global" => memory::MemoryScope::Global,
-                "project" => match std::env::var("JCODE_MEMORY_RECALL_SCOPE")
-                    .unwrap_or_default()
-                    .trim()
-                    .to_ascii_lowercase()
-                    .as_str()
-                {
-                    "all" => memory::MemoryScope::All,
-                    "global" => memory::MemoryScope::Global,
-                    _ => memory::MemoryScope::Project,
-                },
-                other => {
-                    eprintln!("Unknown scope '{other}'; expected project, global, or all.");
-                    return Ok(());
+            // The env default and agent recall keep the two-scope behavior.
+            // Only an explicit CLI --scope all opts into every on-disk store.
+            let scope = scope.map(|s| s.trim().to_ascii_lowercase());
+            let recall_scope = match scope.as_deref() {
+                Some("all") => return run_all_store_memory_search(&query, semantic),
+                Some("current-and-global") => memory::MemoryScope::All,
+                Some("global") => memory::MemoryScope::Global,
+                Some("project") => memory::MemoryScope::Project,
+                None => memory::default_recall_scope(),
+                Some(other) => {
+                    anyhow::bail!(
+                        "Unknown scope '{other}'; expected project, global, current-and-global, or all."
+                    );
                 }
             };
             if semantic {
@@ -1776,34 +1804,10 @@ async fn run_memory_command_for_dir(
                     }
                 }
             } else {
-                match manager.search_scoped(&query, recall_scope) {
-                    Ok(results) => {
-                        if results.is_empty() {
-                            println!("No memories found matching '{}'", query);
-                        } else {
-                            println!(
-                                "Found {} memories matching '{}' (keyword):\n",
-                                results.len(),
-                                query
-                            );
-                            for entry in results {
-                                let tags_str = if entry.tags.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(" [{}]", entry.tags.join(", "))
-                                };
-                                println!(
-                                    "- [{}] {}{}\n  id: {}",
-                                    entry.category, entry.content, tags_str, entry.id
-                                );
-                                println!();
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("Search failed: {}", e);
-                    }
-                }
+                let results = manager
+                    .search_scoped(&query, recall_scope)
+                    .context("Memory search failed")?;
+                print_keyword_memory_search(&query, results);
             }
         }
 
