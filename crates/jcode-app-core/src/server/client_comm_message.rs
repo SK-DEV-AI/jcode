@@ -177,6 +177,9 @@ pub(super) async fn handle_comm_message(
     tldr: Option<String>,
     to_swarm: Option<String>,
     require_target: bool,
+    thread_id: Option<String>,
+    in_reply_to: Option<String>,
+    question: bool,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
     sessions: &SessionAgents,
     soft_interrupt_queues: &SessionInterruptQueues,
@@ -221,6 +224,19 @@ pub(super) async fn handle_comm_message(
         ],
     );
     let swarm_id = swarm_id_for_session(&from_session, swarm_members).await;
+    // Durable cross-session machinery. Built once; clones move into woken turns.
+    let xsession_ctx = super::xsession::XsessionContext {
+        sessions: Arc::clone(sessions),
+        soft_interrupt_queues: Arc::clone(soft_interrupt_queues),
+        swarm: LiveTurnSwarmContext::new(
+            swarm_members,
+            swarms_by_id,
+            event_history,
+            event_counter,
+            swarm_event_tx,
+        ),
+    };
+    let mut reply_thread_id: Option<String> = thread_id.clone();
 
     if let Some(swarm_id) = swarm_id {
         let friendly_name = friendly_name_for_session(&from_session, swarm_members).await;
@@ -299,36 +315,59 @@ pub(super) async fn handle_comm_message(
             None
         };
 
+        let mut durable_target: Option<String> = None;
         let resolved_to_session = if let Some(target) = cross_swarm_default_target {
             Some(target)
         } else if let Some(ref target) = to_session {
             match resolve_dm_target_session(target, &swarm_session_ids, swarm_members).await {
                 Ok(session_id) => Some(session_id),
                 Err(message) => {
-                    crate::logging::event_warn(
-                        "COMM_LIFECYCLE",
-                        vec![
-                            ("phase", "message_resolve_error".to_string()),
-                            ("request_id", id.to_string()),
-                            ("from_session", from_session.clone()),
-                            ("target", target.clone()),
-                            ("error", message.to_string()),
-                            ("elapsed_ms", started.elapsed().as_millis().to_string()),
-                        ],
-                    );
-                    let _ = client_event_tx.send(ServerEvent::Error {
-                        id,
-                        message: message.to_string(),
-                        retry_after_secs: None,
-                    });
-                    return;
+                    // Not a live member of this swarm. Before failing, try the
+                    // durable path: the target may be a persisted session that is
+                    // stopped and can be woken from the store.
+                    match super::xsession::resolve_session(target) {
+                        Ok(resolved) if resolved.session_id != from_session => {
+                            durable_target = Some(resolved.session_id.clone());
+                            Some(resolved.session_id)
+                        }
+                        _ => {
+                            crate::logging::event_warn(
+                                "COMM_LIFECYCLE",
+                                vec![
+                                    ("phase", "message_resolve_error".to_string()),
+                                    ("request_id", id.to_string()),
+                                    ("from_session", from_session.clone()),
+                                    ("target", target.clone()),
+                                    ("error", message.to_string()),
+                                    ("elapsed_ms", started.elapsed().as_millis().to_string()),
+                                ],
+                            );
+                            let _ = client_event_tx.send(ServerEvent::Error {
+                                id,
+                                message: message.to_string(),
+                                retry_after_secs: None,
+                            });
+                            return;
+                        }
+                    }
                 }
             }
         } else {
             None
         };
 
+        if durable_target.is_some() && (channel.is_some() || cross_swarm_id.is_some()) {
+            let _ = client_event_tx.send(ServerEvent::Error {
+                id,
+                message: "A durable session message is a DM: pass to_session without channel/to_swarm."
+                    .to_string(),
+                retry_after_secs: None,
+            });
+            return;
+        }
+
         if let Some(ref target) = resolved_to_session
+            && durable_target.is_none()
             && !swarm_session_ids.contains(target)
         {
             crate::logging::event_warn(
@@ -446,6 +485,71 @@ pub(super) async fn handle_comm_message(
         let mut delivery_statuses: Vec<CommTargetDelivery> = Vec::new();
         for session_id in &target_sessions {
             if !swarm_session_ids.contains(session_id) {
+                if durable_target.as_deref() != Some(session_id.as_str()) {
+                    continue;
+                }
+                // Durable cross-session DM to a persisted (possibly stopped)
+                // session: thread log + mailbox + wake-from-store.
+                let thread = reply_thread_id
+                    .clone()
+                    .unwrap_or_else(|| crate::id::new_id("xthread"));
+                let kind = if question {
+                    "question"
+                } else if in_reply_to.is_some() {
+                    "answer"
+                } else {
+                    "message"
+                };
+                let Ok(to) = super::xsession::resolve_session(session_id) else {
+                    let _ = client_event_tx.send(ServerEvent::Error {
+                        id,
+                        message: format!("DM failed: session '{session_id}' is not persisted"),
+                        retry_after_secs: None,
+                    });
+                    return;
+                };
+                let envelope = super::xsession::build_envelope(
+                    &from_session,
+                    friendly_name.as_deref(),
+                    &to,
+                    kind,
+                    &message,
+                    &thread,
+                    in_reply_to.clone(),
+                    0,
+                );
+                match super::xsession::send_envelope(envelope, &xsession_ctx, true).await {
+                    Ok((outcome, _status)) => {
+                        let status = match outcome {
+                            super::xsession::WakeOutcome::Woken => {
+                                CommDeliveryStatus::DeliveredLive
+                            }
+                            super::xsession::WakeOutcome::QueuedBusy => {
+                                CommDeliveryStatus::QueuedForNextTurn
+                            }
+                            super::xsession::WakeOutcome::StoredOnly(_) => {
+                                CommDeliveryStatus::NoLiveSessionQueued
+                            }
+                        };
+                        delivery_statuses.push(CommTargetDelivery {
+                            target: session_id.clone(),
+                            status,
+                        });
+                        delivered_targets += 1;
+                        reply_thread_id.get_or_insert(thread);
+                    }
+                    Err(err) => {
+                        crate::logging::warn(&format!(
+                            "failed to deliver durable xsession message to {session_id}: {err:#}"
+                        ));
+                        let _ = client_event_tx.send(ServerEvent::Error {
+                            id,
+                            message: format!("Failed to send durable DM: {err:#}"),
+                            retry_after_secs: None,
+                        });
+                        return;
+                    }
+                }
                 continue;
             }
             if known_member_ids.contains(session_id) {
@@ -645,6 +749,41 @@ pub(super) async fn handle_comm_message(
                     status,
                 });
                 delivered_targets += 1;
+                // Record every DM in a durable thread, even when it was delivered
+                // live: the thread is the reconstructable record a later session
+                // greps, not a delivery queue.
+                if scope == "dm" {
+                    let thread = reply_thread_id
+                        .get_or_insert_with(|| crate::id::new_id("xthread"))
+                        .clone();
+                    let kind = if question {
+                        "question"
+                    } else if in_reply_to.is_some() {
+                        "answer"
+                    } else {
+                        "message"
+                    };
+                    let to = super::xsession::ResolvedTarget {
+                        session_id: session_id.clone(),
+                        display_name: None,
+                    };
+                    let envelope = super::xsession::build_envelope(
+                        &from_session,
+                        friendly_name.as_deref(),
+                        &to,
+                        kind,
+                        &message,
+                        &thread,
+                        in_reply_to.clone(),
+                        0,
+                    );
+                    if let Err(err) = super::xsession::append_thread_message(&envelope) {
+                        crate::logging::warn(&format!(
+                            "failed to record live xsession DM in thread {thread}: {err:#}"
+                        ));
+                    }
+                    super::xsession::append_thread_delivery(&thread, &envelope.id, status.as_str());
+                }
             }
         }
 
@@ -689,6 +828,7 @@ pub(super) async fn handle_comm_message(
         let _ = client_event_tx.send(ServerEvent::CommMessageStatus {
             id,
             targets: delivery_statuses,
+            thread_id: reply_thread_id,
         });
         let _ = client_event_tx.send(ServerEvent::Done { id });
         crate::logging::event_info(

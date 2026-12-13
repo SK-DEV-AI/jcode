@@ -93,7 +93,8 @@ fn comm_request_session_id(request: &Request) -> Option<&str> {
         | Request::CommTaskControl { session_id, .. }
         | Request::CommSubscribeChannel { session_id, .. }
         | Request::CommUnsubscribeChannel { session_id, .. }
-        | Request::CommAwaitMembers { session_id, .. } => Some(session_id),
+        | Request::CommAwaitMembers { session_id, .. }
+        | Request::CommThread { session_id, .. } => Some(session_id),
         _ => None,
     }
 }
@@ -442,6 +443,9 @@ pub(super) async fn handle_lightweight_control_request(
             tldr,
             to_swarm,
             require_target,
+            thread_id,
+            in_reply_to,
+            question,
         } => {
             handle_comm_message(
                 id,
@@ -454,6 +458,9 @@ pub(super) async fn handle_lightweight_control_request(
                 tldr,
                 to_swarm,
                 require_target,
+                thread_id,
+                in_reply_to,
+                question,
                 &client_event_tx,
                 sessions,
                 soft_interrupt_queues,
@@ -466,6 +473,26 @@ pub(super) async fn handle_lightweight_control_request(
                 client_connections,
             )
             .await;
+        }
+        Request::CommThread {
+            id,
+            session_id: _,
+            thread_id,
+        } => {
+            let event = match super::xsession::render_thread(&thread_id) {
+                Ok(text) => ServerEvent::CommThreadResponse {
+                    id,
+                    thread_id,
+                    text,
+                },
+                Err(err) => ServerEvent::Error {
+                    id,
+                    message: format!("{err:#}"),
+                    retry_after_secs: None,
+                },
+            };
+            let _ = client_event_tx.send(event);
+            let _ = client_event_tx.send(ServerEvent::Done { id });
         }
         Request::CommList {
             id,

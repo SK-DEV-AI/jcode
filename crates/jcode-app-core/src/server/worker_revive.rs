@@ -63,6 +63,25 @@ pub(super) async fn live_or_revived_agent(
     if !is_headless_member {
         return None;
     }
+    revive_persisted_session_agent(session_id, sessions, swarm_members).await
+}
+
+/// Return the live agent for `session_id`, restoring it from disk when it is any
+/// persisted session whose agent is not loaded.
+///
+/// This is [`live_or_revived_agent`] without the headless-only gate: cross-session
+/// delivery may wake a user-created session that was closed. The caller is
+/// responsible for ensuring the member record and its event channel exist first
+/// (see `server::xsession`), because the restored turn is driven through the same
+/// member bookkeeping as any other server-initiated turn.
+pub(super) async fn revive_persisted_session_agent(
+    session_id: &str,
+    sessions: &SessionAgents,
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+) -> Option<Arc<Mutex<Agent>>> {
+    if let Some(agent) = sessions.read().await.get(session_id).cloned() {
+        return Some(agent);
+    }
     let context = CONTEXT.get()?;
     let _guard = revive_lock().lock().await;
     if let Some(agent) = sessions.read().await.get(session_id).cloned() {
@@ -144,7 +163,7 @@ pub(super) async fn live_or_revived_agent(
         }
     }
     crate::logging::info(&format!(
-        "Revived headless swarm worker {session_id} from disk"
+        "Revived persisted session {session_id} from disk"
     ));
     Some(agent)
 }

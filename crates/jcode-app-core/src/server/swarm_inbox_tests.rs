@@ -222,6 +222,9 @@ async fn live_notify_delivery_reports_delivered_live_and_leaves_no_inbox_file() 
         None,
         None,
         false,
+        None,
+        None,
+        false,
         &client_event_tx,
         &sessions,
         &soft_interrupt_queues,
@@ -236,7 +239,11 @@ async fn live_notify_delivery_reports_delivered_live_and_leaves_no_inbox_file() 
     .await;
 
     match client_event_rx.recv().await.expect("delivery status event") {
-        ServerEvent::CommMessageStatus { id, targets } => {
+        ServerEvent::CommMessageStatus {
+            id,
+            targets,
+            thread_id: _,
+        } => {
             assert_eq!(id, 1);
             assert_eq!(targets.len(), 1);
             assert_eq!(targets[0].target, target_id);

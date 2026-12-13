@@ -99,7 +99,38 @@ pub(super) async fn idle_live_agent(
 /// `failed` when it finishes. A synthetic terminal `Done { id: 0 }` (or
 /// `Error { id: 0, .. }`) is fanned out to attached clients so their UI can
 /// finish rendering the externally started turn.
-pub(super) async fn spawn_tracked_live_turn(
+pub(super) fn spawn_tracked_live_turn(
+    session_id: &str,
+    agent: OwnedMutexGuard<Agent>,
+    message: String,
+    system_reminder: Option<String>,
+    display_role: Option<crate::session::StoredDisplayRole>,
+    status_detail: Option<String>,
+    swarm: LiveTurnSwarmContext,
+) -> bool {
+    spawn_tracked_live_turn_with_reply(
+        session_id,
+        agent,
+        message,
+        system_reminder,
+        display_role,
+        status_detail,
+        swarm,
+        None,
+    )
+}
+
+/// Spawn `message` as a full tracked turn, optionally routing the final assistant
+/// text back as a cross-session answer.
+///
+/// Synchronous by design: the turn itself is spawned onto the runtime, so callers
+/// (including the cross-session answer path) do not form an await cycle with the
+/// reply routing they may trigger.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "tracked turn needs identity, prompt, display role, swarm bookkeeping, and an optional reply route"
+)]
+pub(super) fn spawn_tracked_live_turn_with_reply(
     session_id: &str,
     mut agent: OwnedMutexGuard<Agent>,
     message: String,
@@ -107,25 +138,26 @@ pub(super) async fn spawn_tracked_live_turn(
     display_role: Option<crate::session::StoredDisplayRole>,
     status_detail: Option<String>,
     swarm: LiveTurnSwarmContext,
+    reply: Option<super::xsession::ReplyRoute>,
 ) -> bool {
     let Ok(_admission) = crate::runtime_activity::global().try_enter() else {
         return false;
     };
-    update_member_status(
-        session_id,
-        "running",
-        status_detail,
-        &swarm.members,
-        &swarm.swarms_by_id,
-        Some(&swarm.event_history),
-        Some(&swarm.event_counter),
-        Some(&swarm.event_tx),
-    )
-    .await;
 
     let event_tx = session_event_fanout_sender(session_id.to_string(), Arc::clone(&swarm.members));
     let session_id = session_id.to_string();
     crate::runtime_activity::spawn(async move {
+        update_member_status(
+            &session_id,
+            "running",
+            status_detail,
+            &swarm.members,
+            &swarm.swarms_by_id,
+            Some(&swarm.event_history),
+            Some(&swarm.event_counter),
+            Some(&swarm.event_tx),
+        )
+        .await;
         let start_message_index = agent.message_count();
         let pending_queue = agent.soft_interrupt_queue();
         let (result, stop_reason) = catch_live_turn_panic(async {
@@ -167,6 +199,9 @@ pub(super) async fn spawn_tracked_live_turn(
         }
         match result {
             Ok(()) => {
+                if let Some(route) = reply {
+                    super::xsession::finish_auto_reply(&route, completion_report.clone()).await;
+                }
                 update_member_status_with_report(
                     &session_id,
                     "ready",
@@ -236,7 +271,6 @@ pub(super) async fn run_live_turn_if_idle(
         detail,
         swarm,
     )
-    .await
 }
 
 pub(super) async fn run_live_system_turn_if_idle(
@@ -258,7 +292,6 @@ pub(super) async fn run_live_system_turn_if_idle(
         detail,
         swarm,
     )
-    .await
 }
 
 /// Catch only unwind panics. A killed process cannot emit a trustworthy event.

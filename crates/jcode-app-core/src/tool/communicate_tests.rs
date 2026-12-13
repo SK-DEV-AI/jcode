@@ -1203,6 +1203,7 @@ fn ask_resolves_a_live_member_and_binds_a_background_wait() {
         AskTarget {
             session_id: "peer-a".to_string(),
             swarm: None,
+            durable: false,
         }
     );
 
@@ -1218,18 +1219,20 @@ fn ask_resolves_a_live_member_and_binds_a_background_wait() {
 
     // The DM is the `dm` path, so the server records the pending question nonce
     // when it is delivered; the wait is background and bound to that one target.
-    match ask_dm_request("asker-a", &target, envelope, None) {
+    match ask_dm_request("asker-a", &target, envelope, None, None) {
         Request::CommMessage {
             from_session,
             to_session,
             channel,
             to_swarm,
+            question,
             ..
         } => {
             assert_eq!(from_session, "asker-a");
             assert_eq!(to_session.as_deref(), Some("peer-a"));
             assert!(channel.is_none(), "ask must be a DM, not a channel post");
             assert!(to_swarm.is_none(), "same-swarm ask needs no cross-swarm id");
+            assert!(question, "ask must mark the message as a question");
         }
         other => panic!("expected a DM request, got {other:?}"),
     }
@@ -1279,19 +1282,23 @@ fn ask_against_an_unknown_target_returns_the_directory() {
 }
 
 #[test]
-fn ask_against_a_non_attachable_target_refuses_honestly() {
-    // A persisted row whose session has no live swarm: closed non-headless, so a
-    // wake cannot run and the question would never be answered.
+fn ask_against_a_persisted_closed_target_uses_the_durable_path() {
+    // A persisted row whose session has no live swarm used to be refused. It is
+    // now askable: the durable path wakes it from the session store and the
+    // answer comes back through the asker's mailbox. This test asserted the old
+    // refusal ("cannot answer"), which this change deliberately removes.
     let rows = vec![ask_row("session_closed", "Closed work", Some("finished"))];
 
     let decision = decide_ask(Some("session_closed"), None, "asker", &[], &[], &rows);
-    let AskDecision::Refuse(reason) = decision else {
-        panic!("a non-attachable target must be refused, got {decision:?}");
+    let AskDecision::Send(target) = decision else {
+        panic!("a persisted closed target must be askable durably, got {decision:?}");
     };
-    assert!(reason.contains("session_closed"));
-    assert!(reason.contains("headless-only/not attachable"));
-    assert!(reason.contains("cannot answer"));
-    assert!(reason.contains("session_search"));
+    assert_eq!(target.session_id, "session_closed");
+    assert!(target.durable, "no live swarm means the durable wake path");
+    assert!(
+        target.swarm.is_none(),
+        "a dead swarm id must not be passed as a cross-swarm route"
+    );
 }
 
 #[test]
@@ -1305,6 +1312,7 @@ fn ask_resolves_a_live_directory_row_to_its_own_swarm() {
         AskDecision::Send(AskTarget {
             session_id: "session_b".to_string(),
             swarm: Some("session:session_b".to_string()),
+            durable: false,
         })
     );
 }
@@ -1318,6 +1326,7 @@ fn ask_to_an_explicit_swarm_defaults_to_its_coordinator() {
         AskDecision::Send(AskTarget {
             session_id: "coord-b".to_string(),
             swarm: Some("session:session_b".to_string()),
+            durable: false,
         })
     );
 }

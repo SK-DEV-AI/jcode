@@ -498,6 +498,17 @@ pub enum ServerEvent {
     CommMessageStatus {
         id: u64,
         targets: Vec<CommTargetDelivery>,
+        /// Durable thread the DM was recorded in, when one applies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+    },
+
+    /// Rendered durable cross-session thread.
+    #[serde(rename = "comm_thread_response")]
+    CommThreadResponse {
+        id: u64,
+        thread_id: String,
+        text: String,
     },
 
     /// A context-only user message was appended and persisted. This is distinct

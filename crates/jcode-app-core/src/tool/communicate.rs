@@ -1149,6 +1149,9 @@ async fn broadcast_plan_alert(ctx: &ToolContext, message: &str) -> Result<()> {
         tldr: Some("run_plan paused: credential failure wave; fix auth then retry".to_string()),
         to_swarm: None,
         require_target: false,
+        thread_id: None,
+        in_reply_to: None,
+        question: false,
     };
     match send_request(request).await {
         Ok(response) => ensure_success(&response),
@@ -1625,6 +1628,9 @@ struct AskTarget {
     session_id: String,
     /// Cross-swarm id when the target is not a member of the asker's own swarm.
     swarm: Option<String>,
+    /// The target has no live swarm and is delivered through the durable
+    /// cross-session path, which may wake it from the session store.
+    durable: bool,
 }
 
 /// What `ask` should do with its inputs.
@@ -1757,6 +1763,7 @@ fn decide_ask(
         return AskDecision::Send(AskTarget {
             session_id,
             swarm: Some(swarm.swarm_id.clone()),
+            durable: false,
         });
     }
 
@@ -1777,6 +1784,7 @@ fn decide_ask(
         return AskDecision::Send(AskTarget {
             session_id: member.session_id.clone(),
             swarm: None,
+            durable: false,
         });
     }
 
@@ -1790,14 +1798,19 @@ fn decide_ask(
         let swarm_id = format!("session:{}", row.session_id);
         let live = live_swarms.iter().any(|swarm| swarm.swarm_id == swarm_id);
         if !live {
-            return AskDecision::Refuse(format!(
-                "Refusing to ask {}: it is a persisted session with no live swarm, so it is headless-only/not attachable and cannot answer. Open that session (or use session_search for facts already on disk) and ask again.",
-                row.session_id
-            ));
+            // A persisted session is still askable: the durable path wakes it
+            // from the store and the answer comes back through the asker's
+            // mailbox, so no background await is needed.
+            return AskDecision::Send(AskTarget {
+                session_id: row.session_id.clone(),
+                swarm: None,
+                durable: true,
+            });
         }
         return AskDecision::Send(AskTarget {
             session_id: row.session_id.clone(),
             swarm: Some(swarm_id),
+            durable: false,
         });
     }
 
@@ -1852,10 +1865,25 @@ fn format_ask_wait_failed(target: &AskTarget) -> String {
     )
 }
 
+/// Durable ask: the target may be stopped. The question is persisted and the
+/// answer is delivered back through this session's mailbox, which may wake it.
+fn format_ask_durable(target: &AskTarget, thread_id: &str) -> String {
+    format!(
+        "Question sent durably to {} (thread {}). The target may be stopped: it is woken from its session store if needed, and the answer is delivered back to this session's mailbox and wakes you. Continue working; do not block. Read the conversation later with swarm action=thread thread_id={}.",
+        target.session_id, thread_id, thread_id
+    )
+}
+
 /// The DM that carries the question. A `to_session` DM is what makes the server
 /// record a pending question nonce for this target, so the tool composes the
 /// existing `dm` path rather than inventing a transport.
-fn ask_dm_request(asker: &str, target: &AskTarget, envelope: String, tldr: Option<String>) -> Request {
+fn ask_dm_request(
+    asker: &str,
+    target: &AskTarget,
+    envelope: String,
+    tldr: Option<String>,
+    thread_id: Option<String>,
+) -> Request {
     Request::CommMessage {
         id: REQUEST_ID,
         from_session: asker.to_string(),
@@ -1867,6 +1895,9 @@ fn ask_dm_request(asker: &str, target: &AskTarget, envelope: String, tldr: Optio
         tldr,
         to_swarm: target.swarm.clone(),
         require_target: false,
+        thread_id,
+        in_reply_to: None,
+        question: true,
     }
 }
 
@@ -1940,16 +1971,27 @@ async fn execute_ask(
             );
             let tldr = validate_swarm_tldr(None, &envelope, "this question")
                 .map_err(|e| anyhow::anyhow!(e))?;
+            let thread = crate::id::new_id("xthread");
 
             let request = ask_dm_request(
                 &ctx.session_id,
                 &target,
                 envelope,
                 tldr,
+                Some(thread.clone()),
             );
+            let mut reported_thread = thread;
             match send_request(request).await {
+                Ok(ServerEvent::CommMessageStatus {
+                    thread_id: Some(thread_id),
+                    ..
+                }) => reported_thread = thread_id,
                 Ok(response) => ensure_success(&response)?,
                 Err(e) => return Err(anyhow::anyhow!("Failed to send question: {}", e)),
+            }
+
+            if target.durable {
+                return Ok(ToolOutput::new(format_ask_durable(&target, &reported_thread)));
             }
 
             let await_request = ask_await_request(&ctx.session_id, &target);
@@ -2098,6 +2140,8 @@ const ADVERTISED_SWARM_ACTIONS: &[&str] = &[
     "summary",
     "await_members",
     "ask",
+    "thread",
+    "reply",
     "stop",
     "resume",
     "retry",
@@ -2191,6 +2235,13 @@ struct CommunicateInput {
     /// Required and nonblank for the explicit `spawn` action.
     #[serde(default)]
     label: Option<String>,
+    /// Durable cross-session thread id. Reuse it to continue a conversation;
+    /// omit it and the server creates one for a DM.
+    #[serde(default)]
+    thread_id: Option<String>,
+    /// Message id inside `thread_id` that this message answers.
+    #[serde(default)]
+    in_reply_to: Option<String>,
     /// Phase (todo `stage`) a spawned worker's lane joins. Defaults to the
     /// active phase.
     #[serde(default, alias = "stage")]
@@ -2270,7 +2321,7 @@ impl Tool for CommunicateTool {
                 "action": {
                     "type": "string",
                     "enum": ADVERTISED_SWARM_ACTIONS,
-                    "description": "Action: launch runs the plan, spawn requires label and starts one lane, message contacts workers, ask asks another session a question and wakes you with the answer. Ask for reasoning; use session_search for facts already on disk."
+                    "description": "Action: launch runs the plan, spawn requires label and starts one lane, message contacts workers (a stopped session is woken durably), ask asks another session a question and wakes you with the answer, thread reads a durable conversation, reply answers in one. Ask for reasoning; use session_search for facts already on disk."
                 },
                 "message": {
                     "type": "string",
@@ -2298,7 +2349,15 @@ impl Tool for CommunicateTool {
                 },
                 "to_session": {
                     "type": "string",
-                    "description": "Session ID or unique friendly name of one agent. Alias of target_session."
+                    "description": "Session ID or unique friendly name of one agent. Alias of target_session. For a cross-session durable message this may be a STOPPED session's id, a unique id prefix, or its unique title; it is woken from its session store."
+                },
+                "thread_id": {
+                    "type": "string",
+                    "description": "Durable cross-session thread. Pass the thread id from a received message to continue that conversation; omit it for a new DM."
+                },
+                "in_reply_to": {
+                    "type": "string",
+                    "description": "Message id inside thread_id that this answers."
                 },
                 "to_swarm": {
                     "type": "string",
@@ -2538,6 +2597,9 @@ impl Tool for CommunicateTool {
                     // A worker that forgets `to_session` gets an error rather
                     // than broadcasting; the coordinator may still message all.
                     require_target: true,
+                    thread_id: params.thread_id.clone(),
+                    in_reply_to: params.in_reply_to.clone(),
+                    question: false,
                 };
 
                 match send_request(request).await {
@@ -2595,6 +2657,9 @@ impl Tool for CommunicateTool {
                     tldr,
                     to_swarm: None,
                     require_target: false,
+                    thread_id: None,
+                    in_reply_to: None,
+                    question: false,
                 };
 
                 match send_request(request).await {
@@ -2635,6 +2700,9 @@ impl Tool for CommunicateTool {
                     tldr,
                     to_swarm: to_swarm.clone(),
                     require_target: false,
+                    thread_id: params.thread_id.clone(),
+                    in_reply_to: params.in_reply_to.clone(),
+                    question: false,
                 };
 
                 match send_request(request).await {
@@ -2683,6 +2751,9 @@ impl Tool for CommunicateTool {
                     tldr,
                     to_swarm: None,
                     require_target: false,
+                    thread_id: params.thread_id.clone(),
+                    in_reply_to: params.in_reply_to.clone(),
+                    question: false,
                 };
 
                 match send_request(request).await {
@@ -3498,6 +3569,80 @@ impl Tool for CommunicateTool {
                 }
             }
 
+            "thread" => {
+                let thread_id = params
+                    .thread_id
+                    .clone()
+                    .map(|thread| thread.trim().to_string())
+                    .filter(|thread| !thread.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("'thread_id' is required for thread action"))?;
+                let request = Request::CommThread {
+                    id: REQUEST_ID,
+                    session_id: ctx.session_id.clone(),
+                    thread_id,
+                };
+                match send_request(request).await {
+                    Ok(ServerEvent::CommThreadResponse { text, .. }) => Ok(ToolOutput::new(text)),
+                    Ok(response) => {
+                        ensure_success(&response)?;
+                        Err(anyhow::anyhow!("No thread content returned."))
+                    }
+                    Err(e) => Err(anyhow::anyhow!("Failed to read thread: {}", e)),
+                }
+            }
+
+            "reply" => {
+                let message = params
+                    .message
+                    .clone()
+                    .map(|message| message.trim().to_string())
+                    .filter(|message| !message.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("'message' is required for reply action"))?;
+                let to_session = params
+                    .to_session
+                    .clone()
+                    .or_else(|| params.target_session.clone())
+                    .map(|target| target.trim().to_string())
+                    .filter(|target| !target.is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "'to_session' is required for reply action; it is the peer id shown in the received message"
+                        )
+                    })?;
+                let thread_id = params
+                    .thread_id
+                    .clone()
+                    .map(|thread| thread.trim().to_string())
+                    .filter(|thread| !thread.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("'thread_id' is required for reply action"))?;
+                let tldr = validate_swarm_tldr(params.tldr.as_deref(), &message, "this reply")
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                let request = Request::CommMessage {
+                    id: REQUEST_ID,
+                    from_session: ctx.session_id.clone(),
+                    message,
+                    to_session: Some(to_session),
+                    channel: None,
+                    delivery: params.delivery,
+                    wake: params.wake,
+                    tldr,
+                    to_swarm: None,
+                    require_target: false,
+                    thread_id: Some(thread_id.clone()),
+                    in_reply_to: params.in_reply_to.clone(),
+                    question: false,
+                };
+                match send_request(request).await {
+                    Ok(response) => {
+                        ensure_success(&response)?;
+                        Ok(ToolOutput::new(format!(
+                            "Reply sent in thread {thread_id}."
+                        )))
+                    }
+                    Err(e) => Err(anyhow::anyhow!("Failed to reply: {}", e)),
+                }
+            }
+
             "ask" => {
                 let question = params
                     .question
@@ -3593,7 +3738,7 @@ impl Tool for CommunicateTool {
             _ => Err(anyhow::anyhow!(
                 "Unknown action '{}'. Valid actions: share, share_append, read, message, broadcast, dm, channel, list, list_channels, channel_members, \
                  propose_plan, approve_plan, reject_plan, spawn, stop, assign_role, status, report, plan_status, summary, read_context, \
-                 resync_plan, assign_task, assign_next, fill_slots, run_plan, cleanup, start, start_task, wake, resume, retry, reassign, replace, salvage, subscribe_channel, unsubscribe_channel, await_members, ask. \
+                 resync_plan, assign_task, assign_next, fill_slots, run_plan, cleanup, start, start_task, wake, resume, retry, reassign, replace, salvage, subscribe_channel, unsubscribe_channel, await_members, ask, thread, reply. \
                  To read messages addressed to you, use action='read'.",
                 params.action
             )),

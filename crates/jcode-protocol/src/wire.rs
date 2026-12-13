@@ -600,6 +600,26 @@ pub enum Request {
         /// that forgets `to_session` gets an error instead of broadcasting.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         require_target: bool,
+        /// Durable cross-session thread. When set, the message joins an existing
+        /// thread; when omitted for a DM to a persisted (possibly stopped)
+        /// session, the server creates one. Ignored for broadcasts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        /// The message this one answers inside `thread_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        in_reply_to: Option<String>,
+        /// Mark this message as a question, so a woken recipient's final assistant
+        /// text is routed back to the sender automatically.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        question: bool,
+    },
+
+    /// Read a durable cross-session thread in order.
+    #[serde(rename = "comm_thread")]
+    CommThread {
+        id: u64,
+        session_id: String,
+        thread_id: String,
     },
 
     /// List every live swarm (id, label, coordinator, member count) so agents

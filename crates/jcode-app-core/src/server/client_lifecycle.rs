@@ -2556,6 +2556,9 @@ pub(super) async fn handle_client(
                 tldr,
                 to_swarm,
                 require_target,
+                thread_id,
+                in_reply_to,
+                question,
             } => {
                 handle_comm_message(
                     id,
@@ -2568,6 +2571,9 @@ pub(super) async fn handle_client(
                     tldr,
                     to_swarm,
                     require_target,
+                    thread_id,
+                    in_reply_to,
+                    question,
                     &client_event_tx,
                     &sessions,
                     &soft_interrupt_queues,
@@ -2580,6 +2586,27 @@ pub(super) async fn handle_client(
                     &client_connections,
                 )
                 .await;
+            }
+
+            Request::CommThread {
+                id,
+                session_id: _,
+                thread_id,
+            } => {
+                let event = match super::xsession::render_thread(&thread_id) {
+                    Ok(text) => ServerEvent::CommThreadResponse {
+                        id,
+                        thread_id,
+                        text,
+                    },
+                    Err(err) => ServerEvent::Error {
+                        id,
+                        message: format!("{err:#}"),
+                        retry_after_secs: None,
+                    },
+                };
+                let _ = client_event_tx.send(event);
+                let _ = client_event_tx.send(ServerEvent::Done { id });
             }
 
             Request::CommList {
@@ -4040,9 +4067,23 @@ pub(super) async fn process_locked_message_streaming_mpsc(
             "failed to drain durable swarm inbox for {session_id}: {err:#}"
         ));
     }
+    match super::xsession::drain_into_session(&session_id, agent) {
+        Ok(_) => {}
+        Err(err) => crate::logging::warn(&format!(
+            "failed to drain durable xsession mailbox for {session_id}: {err:#}"
+        )),
+    }
     let result = agent
         .run_once_streaming_mpsc(content, images, system_reminder, event_tx)
         .await;
+    // Claimed envelopes are only retired after the turn persists. A failure (or
+    // a process death before this point) returns them to the pending mailbox, so
+    // the idempotent drain can deliver them at the next one.
+    if result.is_ok() {
+        super::xsession::commit(&session_id);
+    } else {
+        super::xsession::rollback(&session_id);
+    }
     if result.is_ok() {
         crate::runtime_memory_log::emit_event(
             crate::runtime_memory_log::RuntimeMemoryLogEvent::new(
