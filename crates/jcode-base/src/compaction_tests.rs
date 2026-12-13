@@ -3088,3 +3088,396 @@ fn rescue_deadline_gives_every_chained_pass_two_minutes() {
         "one pass must not outlive the whole rescue"
     );
 }
+
+// ── T14 P1 / CURATOR-1: deterministic per-section summary merge ─────────────
+//
+// The merge runs between the accepted model text and the deterministic
+// appendices. Default OFF; these tests pin the OFF contract (byte-identical
+// replacement, no stats), the ON behaviour (a dropped section is put back), and
+// the manager telemetry (`last_section_merge`).
+
+#[test]
+fn anchored_section_merge_defaults_off() {
+    let _lock = crate::storage::lock_test_env();
+    // SAFETY: guarded by the process-wide test env lock; this test only clears
+    // the flag before asserting the default.
+    unsafe { std::env::remove_var("JCODE_COMPACTION_SECTION_MERGE") };
+    assert!(
+        !section_merge_enabled(),
+        "the per-section merge must ship OFF"
+    );
+    assert!(
+        CompactionManager::new().section_merge_override.is_none(),
+        "a fresh manager must not override the flag"
+    );
+}
+
+#[test]
+fn section_merge_choice_disabled_is_byte_identical() {
+    let previous = "## Decisions\n- keep the proxy stable\n";
+    let new = "## Task\n- second pass\n- **Current state:** ok\n";
+    let (text, stats, mode) = section_merge_choice(false, Some(previous), new, 1_000_000);
+    assert_eq!(text, new, "the OFF path must not touch the model text");
+    assert!(stats.is_none(), "OFF must not run the parser at all");
+    assert_eq!(mode, "disabled");
+}
+
+/// Build the two rounds used by the manager-level merge tests.
+///
+/// Round one records a `Decisions` bullet. Round two is a complete, structured,
+/// evidential summary that dropped the whole `Decisions` section — exactly the
+/// silent loss the merge exists to prevent. The body is one span message so the
+/// gate's loop detector is not tripped by near-duplicate `gate_span` lines.
+fn section_merge_rounds() -> (Vec<Message>, String, String) {
+    let messages = gate_span(10);
+    let body: String = messages[..6][0]
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text, .. } => Some(text.to_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let round_one = format!(
+        "## Summary\n\n## Decisions\n- keep the proxy stable\n\n## Task\n- first pass\n\n- **Current state:** ok\n\n{body}\n"
+    );
+    let round_two =
+        format!("## Summary\n\n## Task\n- second pass\n\n- **Current state:** ok\n\n{body}\n");
+    (messages, round_one, round_two)
+}
+
+fn apply_section_merge_rounds(
+    manager: &mut CompactionManager,
+    messages: &[Message],
+    round_one: &str,
+    round_two: &str,
+) {
+    manager.inject_completed_result_for_test(6, "reactive", round_one, "custom", &messages[..6]);
+    manager.check_and_apply_compaction_with(messages);
+    assert!(
+        manager.persisted_state().is_some(),
+        "round one must store (refusals={})",
+        manager.summary_refusal_count()
+    );
+    let active_span = &messages[messages.len() - 3..messages.len() - 1];
+    manager.inject_completed_result_for_test(2, "reactive", round_two, "custom", active_span);
+    manager.check_and_apply_compaction_with(messages);
+    assert!(
+        manager.persisted_state().is_some(),
+        "round two must store (refusals={})",
+        manager.summary_refusal_count()
+    );
+}
+
+#[test]
+fn section_merge_off_replaces_the_previous_summary_as_today() {
+    let _lock = crate::storage::lock_test_env();
+    let (messages, round_one, round_two) = section_merge_rounds();
+    let mut manager = CompactionManager::new().with_budget(1_000_000);
+    apply_section_merge_rounds(&mut manager, &messages, &round_one, &round_two);
+
+    let (mode, stats) = manager
+        .last_section_merge()
+        .expect("round two records a merge decision");
+    assert_eq!(mode, "disabled");
+    assert!(stats.is_none());
+
+    let stored = manager
+        .persisted_state()
+        .expect("round two stored")
+        .summary_text
+        .clone();
+    assert!(
+        !stored.contains("keep the proxy stable"),
+        "OFF must behave exactly like today: the dropped section stays dropped: {stored}"
+    );
+    assert!(stored.contains("second pass"));
+}
+
+#[test]
+fn section_merge_on_reinstates_a_dropped_section() {
+    let _lock = crate::storage::lock_test_env();
+    let (messages, round_one, round_two) = section_merge_rounds();
+    let mut manager = CompactionManager::new()
+        .with_budget(1_000_000)
+        .with_section_merge(true);
+    apply_section_merge_rounds(&mut manager, &messages, &round_one, &round_two);
+
+    let (mode, stats) = manager
+        .last_section_merge()
+        .expect("round two records a merge decision");
+    assert_eq!(mode, "merged");
+    let stats = stats.expect("a merge ran, so stats are present");
+    assert!(
+        stats.items_appended >= 1,
+        "the dropped Decisions bullet must be carried: {stats:?}"
+    );
+    assert!(
+        stats.chars_added > 0,
+        "carrying text must add chars: {stats:?}"
+    );
+
+    let stored = manager
+        .persisted_state()
+        .expect("round two stored")
+        .summary_text
+        .clone();
+    assert!(
+        stored.contains("keep the proxy stable"),
+        "the merge must put the dropped section back: {stored}"
+    );
+    assert!(stored.contains("second pass"));
+}
+
+/// Deterministically drop one canonical section, emulating a regenerated
+/// summary that silently lost it.
+fn drop_summary_section(text: &str, target: jcode_compaction_core::curator::Section) -> String {
+    use jcode_compaction_core::curator::classify_heading;
+    let mut out = String::with_capacity(text.len());
+    let mut skipping = false;
+    for line in text.lines() {
+        if let Some(section) = classify_heading(line) {
+            skipping = section == target;
+            if skipping {
+                continue;
+            }
+        } else if skipping {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Deterministically drop every third bullet of one canonical section, the
+/// partial-loss case a real regeneration produces more often than a whole
+/// section vanishing.
+fn drop_every_third_bullet(
+    text: &str,
+    target: jcode_compaction_core::curator::Section,
+) -> (String, Vec<String>) {
+    use jcode_compaction_core::curator::classify_heading;
+    let mut out = String::with_capacity(text.len());
+    let mut in_target = false;
+    let mut bullet_index = 0usize;
+    let mut dropped = Vec::new();
+    for line in text.lines() {
+        if let Some(section) = classify_heading(line) {
+            in_target = section == target;
+        } else if in_target {
+            if let Some(body) = line.trim().strip_prefix("- ") {
+                if bullet_index % 3 == 0 {
+                    dropped.push(body.to_string());
+                    bullet_index += 1;
+                    continue;
+                }
+                bullet_index += 1;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    (out, dropped)
+}
+
+/// The offline A/B measurement the T14 P1 bar asks for: run the merge over eight
+/// real stored summaries, with zero model calls.
+///
+/// The corpus is real (`compaction.summary_text` from `~/.jcode/sessions`). The
+/// "new summary" of the next round is produced by dropping one whole section
+/// deterministically, which is the failure mode the merge exists for: a real
+/// model drop cannot be produced without a model call, so the drop is simulated
+/// and the *recovery capability* is what is measured. Arm A is what today would
+/// store after the drop; arm B is arm A plus the merge.
+#[test]
+#[ignore = "reads the live ~/.jcode/sessions store; run explicitly for the CURATOR-1 A/B measurement"]
+fn curator_offline_measurement_over_real_summaries() {
+    use jcode_compaction_core::curator::{self, Section};
+
+    let store = std::env::var("CURATOR_OFFLINE_SESSIONS").unwrap_or_else(|_| {
+        format!(
+            "{}/.jcode/sessions",
+            std::env::var("HOME").unwrap_or_default()
+        )
+    });
+    let mut rows: Vec<(usize, String, String)> = Vec::new();
+    let Ok(dir) = std::fs::read_dir(&store) else {
+        println!("no session store at {store}");
+        return;
+    };
+    for entry in dir.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(summary) = json
+            .get("compaction")
+            .and_then(|c| c.get("summary_text"))
+            .and_then(|s| s.as_str())
+        else {
+            continue;
+        };
+        let stripped = crate::compaction_anchors::strip_anchors(
+            crate::compaction_excerpts::strip_generated_sections(summary),
+        )
+        .trim_end()
+        .to_string();
+        if stripped.len() < 2_000 {
+            continue;
+        }
+        rows.push((stripped.len(), name, stripped));
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    rows.truncate(8);
+    println!(
+        "CURATOR-1 offline measurement over {} real summaries",
+        rows.len()
+    );
+    println!(
+        "summary | chars | sections | unparsed | dropped | A_chars | B_chars | growth | anchors | recA | recB | rt_delta | rt_appended"
+    );
+
+    let mut total_dropped_anchors = 0usize;
+    let mut total_rec_a = 0usize;
+    let mut total_rec_b = 0usize;
+    for (_, name, text) in &rows {
+        let parsed = curator::parse_summary_sections(text);
+        let sections = parsed
+            .iter()
+            .filter(|(s, _)| **s != Section::Unparsed)
+            .count();
+        let unparsed = parsed.get(&Section::Unparsed).map_or(0, Vec::len);
+        // Drop the largest carryable section: the most information a model can
+        // lose by omitting one heading.
+        let candidate = [
+            Section::CurrentState,
+            Section::Decisions,
+            Section::Discoveries,
+            Section::FailedAttempts,
+            Section::Blocked,
+            Section::SystemState,
+            Section::RelevantFiles,
+        ]
+        .into_iter()
+        .filter_map(|s| {
+            parsed
+                .get(&s)
+                .map(|items| (s, items.iter().map(|i| i.text.len()).sum::<usize>()))
+        })
+        .max_by_key(|(_, chars)| *chars);
+        let Some((target, _)) = candidate else {
+            println!("{name} | {len}", len = text.len());
+            continue;
+        };
+        let dropped_section = parsed.get(&target).cloned().unwrap_or_default();
+        let anchors: Vec<String> = dropped_section
+            .iter()
+            .flat_map(|item| item.anchors.iter().cloned())
+            .collect();
+
+        let arm_a = drop_summary_section(text, target);
+        let present = |haystack: &str| {
+            let lower = haystack.to_lowercase();
+            anchors
+                .iter()
+                .filter(|a| lower.contains(a.to_lowercase().as_str()))
+                .count()
+        };
+        let rec_a = present(&arm_a);
+        let outcome = curator::merge_summary_text(Some(text), &arm_a, 1_000_000);
+        let rec_b = present(&outcome.text);
+        let round_trip = curator::merge_summary_text(Some(text), text, 1_000_000);
+        let rt_delta = round_trip.text.len() as i64 - text.len() as i64;
+
+        println!(
+            "{} | {} | {} | {} | {:?} | {} | {} | {:.3} | {} | {} | {} | {:+} | {}",
+            name,
+            text.len(),
+            sections,
+            unparsed,
+            target,
+            arm_a.len(),
+            outcome.text.len(),
+            outcome.text.len() as f64 / arm_a.len().max(1) as f64,
+            anchors.len(),
+            rec_a,
+            rec_b,
+            rt_delta,
+            round_trip.stats.items_appended,
+        );
+        total_dropped_anchors += anchors.len();
+        total_rec_a += rec_a;
+        total_rec_b += rec_b;
+    }
+    println!(
+        "TOTAL anchors dropped={} recovered_A={} recovered_B={}",
+        total_dropped_anchors, total_rec_a, total_rec_b
+    );
+
+    // Partial-loss arm: every third bullet of the largest section is dropped.
+    println!("\nPARTIAL BULLET DROP (every third bullet of the largest section)");
+    println!("summary | bullets_dropped | A_chars | B_chars | bullet_anchors | recA | recB");
+    let (mut partial_anchors, mut partial_rec_a, mut partial_rec_b) = (0usize, 0usize, 0usize);
+    for (_, name, text) in &rows {
+        let parsed = curator::parse_summary_sections(text);
+        let target = [
+            Section::CurrentState,
+            Section::Decisions,
+            Section::Discoveries,
+            Section::FailedAttempts,
+            Section::Blocked,
+            Section::RelevantFiles,
+        ]
+        .into_iter()
+        .filter(|s| parsed.contains_key(s))
+        .max_by_key(|s| {
+            parsed
+                .get(s)
+                .map_or(0, |i| i.iter().map(|x| x.text.len()).sum::<usize>())
+        })
+        .unwrap_or(Section::Decisions);
+        let (arm_a, dropped_bullets) = drop_every_third_bullet(text, target);
+        let anchors: Vec<String> = dropped_bullets
+            .iter()
+            .flat_map(|b| {
+                curator::parse_summary_sections(&format!("## {}\n- {}\n", target.header(), b))
+            })
+            .flat_map(|(_, items)| items.into_iter().flat_map(|i| i.anchors))
+            .collect();
+        let present = |haystack: &str| {
+            let lower = haystack.to_lowercase();
+            anchors
+                .iter()
+                .filter(|a| lower.contains(a.to_lowercase().as_str()))
+                .count()
+        };
+        let rec_a = present(&arm_a);
+        let outcome = curator::merge_summary_text(Some(text), &arm_a, 1_000_000);
+        let rec_b = present(&outcome.text);
+        println!(
+            "{} | {} | {} | {} | {} | {} | {}",
+            name,
+            dropped_bullets.len(),
+            arm_a.len(),
+            outcome.text.len(),
+            anchors.len(),
+            rec_a,
+            rec_b
+        );
+        partial_anchors += anchors.len();
+        partial_rec_a += rec_a;
+        partial_rec_b += rec_b;
+    }
+    println!(
+        "PARTIAL TOTAL anchors dropped={} recovered_A={} recovered_B={}",
+        partial_anchors, partial_rec_a, partial_rec_b
+    );
+}

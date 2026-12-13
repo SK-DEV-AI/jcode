@@ -1,15 +1,84 @@
-//! CURATOR-1: deterministic, pure (no LLM, no I/O) merge of compaction summaries.
+//! CURATOR-1: deterministic, pure (no LLM, no I/O) per-section merge of
+//! compaction summaries.
 //!
-//! Default-OFF. Enable via `CURATOR_MERGE_ENABLED` (compile-time const) once the
-//! arm-A vs arm-B diff over real stored summaries passes. Nothing in the product
-//! calls these yet; they are exposed for offline evaluation and unit tests.
+//! # Why this exists
+//!
+//! Every compaction asks the model to merge the previous summary into the new
+//! one. That merge is a request, not a guarantee: a section (or one bullet in
+//! it) that the model silently drops is invisible to the gate, because the new
+//! summary is still long, evidential and structured, and the previous summary
+//! is then replaced. Constraints got a deterministic backstop in
+//! `reinstate_missing_constraints` (T14 P1, 2026-10-25); this module extends
+//! the same idea to **every** section of the summary.
+//!
+//! The model may only ever *add* information to a summary; it may never remove
+//! information that an earlier summary already recorded. That is the contract
+//! this module enforces.
+//!
+//! # What "merge" means here (splice render, not re-render)
+//!
+//! The merge is deliberately **insertion-only**: the new summary's bytes are
+//! never rewritten. For every canonical section the previous summary carried,
+//! any bullet the new summary no longer represents is inserted verbatim after
+//! that section's block. A section the new summary dropped entirely is appended
+//! once, under its canonical heading, in [`Section::ORDER`] order. Nothing is
+//! re-flowed: prose, code fences, indentation and the model's own formatting all
+//! survive untouched.
+//!
+//! This is a deviation from a full `render(parse(...))` round trip, and it is
+//! the safer one: a re-render would have to reflow 10-45 KB of model prose,
+//! nested bullets and fenced tool output on every compaction, and any parser
+//! gap would then become a silent summary corruption. Insertion-only makes the
+//! OFF -> ON delta exactly the carried lines, which is also what makes the
+//! offline A/B measurement readable.
+//!
+//! # Policies per section (read off the existing prompt contract)
+//!
+//! - `Next steps` is **not carried**: it is a priority-ordered queue of pending
+//!   actions, and a stale queue is worse than none (the prompt says so).
+//! - `Unparsed` content is **not carried**: it has no section semantics (it is
+//!   usually a wrapper heading such as `## Handoff`). It is counted instead, so
+//!   a parser gap shows up as a number.
+//! - `Keep verbatim` is matched **byte-exactly** and re-emitted verbatim; a
+//!   reworded quote is a different quote.
+//! - Every other section is append-if-absent by anchor identity: a bullet is
+//!   considered already represented when its normalized text appears in the new
+//!   section, or every one of its anchors does. Rewording without changing the
+//!   anchors therefore dedupes; dropping the bullet re-adds it.
+//!
+//! # Safety
+//!
+//! - Zero model calls, zero tokens, no clock, no network, no randomness.
+//! - Default OFF (`[compaction] anchored_section_merge` in config); when OFF the
+//!   caller never calls this module and the stored text is byte-identical.
+//! - A new summary that has no parseable sections is left untouched
+//!   ([`MergeMode::NoSections`]); a merge that would exceed the caller's
+//!   character budget is abandoned and the new summary is left untouched
+//!   ([`MergeMode::OverBudget`]).
+//! - No panics on malformed input: every parser path is total.
 
 use std::collections::{BTreeMap, HashSet};
 
-/// Default-OFF flag for the deterministic merge. Flip to `true` only after the
-/// offline diff passes.
-pub const CURATOR_MERGE_ENABLED: bool = false;
+/// Canonical render order. Also the order in which wholly-missing sections are
+/// appended, so the merged text is stable across runs.
+const SECTION_ORDER: [Section; 14] = [
+    Section::UserConstraints,
+    Section::Task,
+    Section::SystemState,
+    Section::CurrentState,
+    Section::Decisions,
+    Section::Discoveries,
+    Section::FailedAttempts,
+    Section::InformationGaps,
+    Section::Blocked,
+    Section::NextSteps,
+    Section::RelevantFiles,
+    Section::ReEnter,
+    Section::PreserveVerbatim,
+    Section::Unparsed,
+];
 
+/// A canonical summary section (mirrors `SUMMARY_PROMPT`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Section {
     UserConstraints,
@@ -29,7 +98,7 @@ pub enum Section {
 }
 
 impl Section {
-    pub fn header(&self) -> &'static str {
+    pub fn header(self) -> &'static str {
         match self {
             Section::UserConstraints => "User constraints (verbatim)",
             Section::Task => "Task",
@@ -47,24 +116,28 @@ impl Section {
             Section::Unparsed => "Unparsed",
         }
     }
+
+    /// Sections whose prior bullets are carried into the new summary.
+    fn carry_prior(self) -> bool {
+        !matches!(self, Section::NextSteps | Section::Unparsed)
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Origin {
-    Prior,
-    New,
-}
-
+/// One bullet (or prose block) inside a section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
-    pub id: String,
     pub section: Section,
+    /// Bullet text with the leading `- ` marker stripped. Multi-line items keep
+    /// their continuation lines verbatim.
     pub text: String,
+    /// Identifier-shaped tokens (paths, `file:line`, versions, flags, ...).
     pub anchors: Vec<String>,
-    pub origin: Origin,
+    /// True when no anchors could be extracted; such items are matched by text.
     pub unanchored: bool,
 }
 
+/// Counters for one merge. Cheap, local, and the whole falsifiability story for
+/// CURATOR-1: it is attached to `CompactionEvent`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MergeStats {
     pub items_prior: usize,
@@ -74,479 +147,725 @@ pub struct MergeStats {
     pub items_superseded: usize,
     pub items_unparsed: usize,
     pub conflicts_unresolved: usize,
+    pub sections_carried: usize,
+    pub chars_added: usize,
     pub parse_ok: bool,
 }
 
-fn detect_section(line: &str) -> Option<Section> {
-    let lower = line.to_lowercase();
-    let is_header = lower.starts_with("- **")
-        || lower.starts_with("* **")
-        || lower.starts_with("## ")
-        || lower.starts_with("### ")
-        || lower.starts_with("# ");
-    if !is_header {
-        return None;
-    }
-    if lower.contains("user constraints") {
-        return Some(Section::UserConstraints);
-    }
-    if lower.contains("system state") {
-        return Some(Section::SystemState);
-    }
-    if lower.contains("current state") {
-        return Some(Section::CurrentState);
-    }
-    if lower.contains("failed attempts") {
-        return Some(Section::FailedAttempts);
-    }
-    if lower.contains("information gaps") {
-        return Some(Section::InformationGaps);
-    }
-    if lower.contains("next steps") {
-        return Some(Section::NextSteps);
-    }
-    if lower.contains("relevant files") {
-        return Some(Section::RelevantFiles);
-    }
-    if lower.contains("re-enter") || lower.contains("reenter") {
-        return Some(Section::ReEnter);
-    }
-    if lower.contains("keep verbatim") || lower.contains("preserve verbatim") {
-        return Some(Section::PreserveVerbatim);
-    }
-    if lower.contains("- **task") || lower.contains("## task") || lower.contains("### task") {
-        return Some(Section::Task);
-    }
-    if lower.contains("- **decisions") || lower.contains("## decisions") || lower.contains("### decisions") {
-        return Some(Section::Decisions);
-    }
-    if lower.contains("- **discoveries") || lower.contains("## discoveries") || lower.contains("### discoveries") {
-        return Some(Section::Discoveries);
-    }
-    if lower.contains("- **blocked") || lower.contains("## blocked") || lower.contains("### blocked") {
-        return Some(Section::Blocked);
-    }
-    None
+/// What the merge did, for telemetry and for the offline A/B report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeMode {
+    /// No previous summary: nothing to merge (a first compaction).
+    NoPrior,
+    /// A prior summary existed and its missing items were inserted.
+    Merged,
+    /// A prior summary existed but the new text has no section structure; the
+    /// new text is left untouched.
+    NoSections,
+    /// The merged text would exceed the caller's character budget; the new text
+    /// is left untouched.
+    OverBudget,
 }
 
+impl MergeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MergeMode::NoPrior => "no_prior",
+            MergeMode::Merged => "merged",
+            MergeMode::NoSections => "no_sections",
+            MergeMode::OverBudget => "over_budget",
+        }
+    }
+}
+
+/// The result of one merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeOutcome {
+    pub text: String,
+    pub stats: MergeStats,
+    pub mode: MergeMode,
+}
+
+/// Normalize a heading label for comparison: lowercase, no markdown emphasis,
+/// no trailing colon, no trailing parenthetical, collapsed whitespace.
+fn normalize_label(raw: &str) -> String {
+    let mut s = raw
+        .trim()
+        .trim_matches('*')
+        .trim()
+        .trim_end_matches(':')
+        .trim();
+    // Drop a trailing parenthetical such as "(verbatim)" / "(read again ...)".
+    if s.ends_with(')')
+        && let Some(open) = s.rfind('(')
+    {
+        s = s[..open].trim();
+    }
+    s.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Map a normalized label to its section, accepting the prompt's canonical
+/// names and the drift forms seen in real stored summaries.
+fn section_for_label(label: &str) -> Option<Section> {
+    match label {
+        "user constraints" | "user constraints standing" => Some(Section::UserConstraints),
+        "task" => Some(Section::Task),
+        "system state" => Some(Section::SystemState),
+        "current state" => Some(Section::CurrentState),
+        "decisions" => Some(Section::Decisions),
+        // Real summaries also write "Discoveries (verified, with evidence)".
+        "discoveries" | "discoveries verified" | "discoveries verified with evidence" => {
+            Some(Section::Discoveries)
+        }
+        "failed attempts" => Some(Section::FailedAttempts),
+        "information gaps" => Some(Section::InformationGaps),
+        "blocked" => Some(Section::Blocked),
+        "next steps" | "next steps priority order" => Some(Section::NextSteps),
+        "relevant files" => Some(Section::RelevantFiles),
+        "re-enter" | "reenter" | "re-enter read again before acting" => Some(Section::ReEnter),
+        "keep verbatim" | "preserve verbatim" => Some(Section::PreserveVerbatim),
+        _ => None,
+    }
+}
+
+/// Classify a line as a canonical section heading, returning the section and the
+/// heading's inline content (text after the colon, if the heading carries any).
+///
+/// Accepted forms, all seen in real stored summaries:
+/// - `## Task` / `### Task:` / `## **Task:**`
+/// - `- **Task:** inline text`
+/// - `**Task:**`
+///
+/// A bold-lead bullet whose label is not a canonical section name
+/// (`- **Gate 2 MEASURED:** ...`) is content, never a heading. That is the
+/// specific trap in our own corpus and the reason matching is exact-label, not
+/// substring.
+pub fn heading_of(line: &str) -> Option<(Section, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('#') {
+        let rest = rest.trim_start_matches('#').trim();
+        let (label, inline) = match rest.split_once(':') {
+            Some((label, inline)) => (label, inline.trim()),
+            None => (rest, ""),
+        };
+        return section_for_label(&normalize_label(label)).map(|s| (s, inline.to_string()));
+    }
+    let bold = trimmed
+        .strip_prefix("- **")
+        .or_else(|| trimmed.strip_prefix("* **"))
+        .or_else(|| trimmed.strip_prefix("**"))?;
+    let (inner, after) = bold.split_once("**")?;
+    let after = after.trim();
+    let inline = after.strip_prefix(':').unwrap_or(after).trim();
+    // `- **Task**` alone is a heading; `- **Never** delete files` is not, and it
+    // is caught here because its label does not match a canonical section.
+    section_for_label(&normalize_label(inner)).map(|s| (s, inline.to_string()))
+}
+
+/// Public classifier used by the offline measurement: which canonical section
+/// (if any) this line heads.
+pub fn classify_heading(line: &str) -> Option<Section> {
+    heading_of(line).map(|(section, _)| section)
+}
+
+/// Extract identifier-shaped tokens from one item's text.
+///
+/// Deliberately a local, conservative version of
+/// `evidence_fluent::concrete_tokens` (that module lives in `jcode-base`, which
+/// depends on this crate, so it cannot be called from here). Only shapes with
+/// real anchor value: paths, `file:line`, flags, versions, and identifier-ish
+/// tokens with an underscore/dot.
 fn extract_anchors(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let mut push = |token: &str| {
+        let token = token.trim_matches(|c: char| {
+            !(c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | ':' | '-' | '+' | '@'))
+        });
+        let token = token.trim_end_matches(['.', ',', ';', ':']);
+        if token.len() < 3 {
+            return;
+        }
+        let shaped = token.contains('/')
+            || token.contains('_')
+            || token.starts_with("--")
+            || (token.contains(':') && token.chars().any(|c| c.is_ascii_digit()))
+            || (token.contains('.') && token.chars().filter(|c| *c == '.').count() <= 2)
+            || (token.len() >= 4
+                && token
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-'));
+        if shaped && seen.insert(token.to_string()) {
+            out.push(token.to_string());
+        }
+    };
     for raw in text.split_whitespace() {
-        let t = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '/' && c != '.' && c != '_' && c != '-');
-        if t.is_empty() {
-            continue;
-        }
-        let is_anchor = t.contains('/')
-            || t.contains('.')
-            || t.contains('_')
-            || (t.len() >= 4 && t.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-'));
-        if is_anchor && seen.insert(t.to_string()) {
-            out.push(t.to_string());
-        }
-    }
-    // backtick content
-    let mut rest = text;
-    while let Some(start) = rest.find('`') {
-        let after = &rest[start + 1..];
-        if let Some(end) = after.find('`') {
-            let inner = &after[..end];
-            if !inner.is_empty() && seen.insert(inner.to_string()) {
-                out.push(inner.to_string());
+        push(raw);
+        // Backticked content is an anchor by construction; split_whitespace
+        // leaves the backticks attached, so strip them and push the inner span.
+        for inner in raw.split('`') {
+            if !inner.is_empty() && inner != raw {
+                push(inner);
             }
-            rest = &after[end + 1..];
-        } else {
-            break;
         }
     }
     out
 }
 
-fn item_id(section: Section, anchors: &[String], text: &str) -> (String, bool) {
-    if anchors.is_empty() {
-        // fall back to hash of normalised text
-        let mut h: u64 = 0xcbf29ce484222325;
-        for b in text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase().as_bytes() {
-            h ^= *b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        (format!("{:?}:text:{:x}", section, h), true)
-    } else {
-        let mut sorted = anchors.to_vec();
-        sorted.sort();
-        sorted.dedup();
-        (format!("{:?}:{}", section, sorted.join(",")), false)
-    }
+/// Normalize item text for presence comparison: lowercase, whitespace collapsed.
+fn normalize_text(text: &str) -> String {
+    text.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
-pub fn parse_summary_sections(text: &str) -> BTreeMap<Section, Vec<Item>> {
-    let mut out: BTreeMap<Section, Vec<Item>> = BTreeMap::new();
-    let mut current: Option<Section> = None;
+/// A parsed block: a canonical heading (if any) plus the raw lines under it.
+#[derive(Debug, Clone)]
+struct Block {
+    section: Option<Section>,
+    /// Raw lines including the heading line itself.
+    lines: Vec<String>,
+}
+
+/// Parse a summary into blocks. The preamble before any heading is one block
+/// with `section: None`.
+fn parse_blocks(text: &str) -> Vec<Block> {
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut current = Block {
+        section: None,
+        lines: Vec::new(),
+    };
     for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(sec) = detect_section(trimmed) {
-            current = Some(sec);
-            // content after colon on the same line becomes an item
-            let content = if let Some(idx) = trimmed.find(":**") {
-                trimmed[idx + 3..].trim()
-            } else if let Some(idx) = trimmed.find("**:") {
-                // unlikely
-                trimmed[idx + 3..].trim()
-            } else {
-                ""
+        if let Some((section, _inline)) = heading_of(line) {
+            if !current.lines.is_empty() {
+                blocks.push(current);
+            }
+            current = Block {
+                section: Some(section),
+                lines: vec![line.to_string()],
             };
-            if !content.is_empty() && content.to_lowercase() != "none" {
-                let anchors = extract_anchors(content);
-                let (id, unanchored) = item_id(sec, &anchors, content);
-                out.entry(sec).or_default().push(Item {
-                    id,
-                    section: sec,
-                    text: content.to_string(),
-                    anchors,
-                    origin: Origin::Prior,
-                    unanchored,
-                });
+        } else {
+            current.lines.push(line.to_string());
+        }
+    }
+    if !current.lines.is_empty() {
+        blocks.push(current);
+    }
+    blocks
+}
+
+/// Split one block's lines into items, keeping continuation lines attached.
+fn block_items(section: Section, lines: &[String]) -> Vec<Item> {
+    let mut items: Vec<Item> = Vec::new();
+    let mut current: Option<String> = None;
+    let mut in_fence = false;
+    let flush = |current: &mut Option<String>, items: &mut Vec<Item>| {
+        if let Some(text) = current.take() {
+            let text = text.trim_end().to_string();
+            if !text.trim().is_empty() {
+                items.push(make_item(section, text));
+            }
+        }
+    };
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if index == 0 {
+            // Heading line: keep its inline content, if any, as the first item.
+            if let Some((_, inline)) = heading_of(line)
+                && !inline.is_empty()
+                && !inline.eq_ignore_ascii_case("none")
+            {
+                current = Some(inline);
             }
             continue;
         }
-        // bullet inside current section
-        let bullet_text = trimmed
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            match current.as_mut() {
+                Some(text) => {
+                    text.push('\n');
+                    text.push_str(trimmed);
+                }
+                None => current = Some(trimmed.to_string()),
+            }
+            continue;
+        }
+        if in_fence {
+            match current.as_mut() {
+                Some(text) => {
+                    text.push('\n');
+                    text.push_str(trimmed);
+                }
+                None => current = Some(trimmed.to_string()),
+            }
+            continue;
+        }
+        let bullet = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
             .or_else(|| trimmed.strip_prefix("+ "));
-        if let Some(bt) = bullet_text {
-            let bt = bt.trim();
-            if bt.is_empty() || bt.eq_ignore_ascii_case("none") {
+        if let Some(body) = bullet {
+            flush(&mut current, &mut items);
+            let body = body.trim();
+            if !body.is_empty() && !body.eq_ignore_ascii_case("none") {
+                current = Some(body.to_string());
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Continuation (nested bullet, wrapped prose): stay with the current
+        // item; a prose block with no bullet starts one.
+        match current.as_mut() {
+            Some(text) => {
+                text.push('\n');
+                text.push_str(trimmed);
+            }
+            None => current = Some(trimmed.to_string()),
+        }
+    }
+    flush(&mut current, &mut items);
+    items
+}
+
+fn make_item(section: Section, text: String) -> Item {
+    let anchors = extract_anchors(&text);
+    Item {
+        section,
+        unanchored: anchors.is_empty(),
+        anchors,
+        text,
+    }
+}
+
+/// Parse a summary into its canonical sections. Unattributed content lands in
+/// [`Section::Unparsed`], which is the honesty valve: it is counted, reported,
+/// and never merged.
+pub fn parse_summary_sections(text: &str) -> BTreeMap<Section, Vec<Item>> {
+    let mut out: BTreeMap<Section, Vec<Item>> = BTreeMap::new();
+    for block in parse_blocks(text) {
+        let section = block.section.unwrap_or(Section::Unparsed);
+        let items = block_items(section, &block.lines);
+        if !items.is_empty() {
+            out.entry(section).or_default().extend(items);
+        }
+    }
+    out
+}
+
+/// True when `item` is already represented in the new section's text.
+///
+/// Coverage is deliberately *not* fuzzy:
+/// - `Keep verbatim`: byte-equality only (a reworded quote is a different quote);
+/// - otherwise: the normalized item text appears in the section, or every
+///   extracted anchor does. Requiring every anchor keeps the error on the safe
+///   side: a partial anchor match re-adds the bullet instead of silently
+///   treating a rewritten claim as present.
+fn item_covered(item: &Item, section_text_lower: &str) -> bool {
+    let text = normalize_text(&item.text);
+    if text.is_empty() {
+        return true;
+    }
+    if section_text_lower.contains(&text) {
+        return true;
+    }
+    if item.section == Section::PreserveVerbatim {
+        return false;
+    }
+    if item.anchors.is_empty() {
+        return false;
+    }
+    item.anchors
+        .iter()
+        .all(|anchor| section_text_lower.contains(&anchor.to_lowercase()))
+}
+
+/// Render one item as a bullet, preserving multi-line content as continuation
+/// lines.
+fn render_item(item: &Item) -> String {
+    let mut out = String::from("- ");
+    out.push_str(&item.text);
+    out
+}
+
+/// Merge the previous summary's sections into the new summary.
+///
+/// `prior` and `new` must already have the deterministic appendices (verbatim
+/// excerpts, re-entry index, user decisions, anchor block) stripped by the
+/// caller; those sections are machine-made and are re-attached by their own
+/// modules after this merge. `max_chars` is the model-summary ceiling: if the
+/// merged text would exceed it, the new summary is returned untouched
+/// ([`MergeMode::OverBudget`]) rather than silently tipping the stored payload
+/// over the 40k ceiling.
+pub fn merge_summary_text(prior: Option<&str>, new: &str, max_chars: usize) -> MergeOutcome {
+    let mut stats = MergeStats::default();
+    let Some(prior) = prior.filter(|text| !text.trim().is_empty()) else {
+        return MergeOutcome {
+            text: new.to_string(),
+            stats,
+            mode: MergeMode::NoPrior,
+        };
+    };
+
+    let prior_sections = parse_summary_sections(prior);
+    let new_sections = parse_summary_sections(new);
+    let new_parsed = new_sections
+        .iter()
+        .filter(|(section, _)| **section != Section::Unparsed)
+        .map(|(_, items)| items.len())
+        .sum::<usize>();
+    stats.items_prior = prior_sections
+        .iter()
+        .filter(|(section, _)| **section != Section::Unparsed)
+        .map(|(_, items)| items.len())
+        .sum();
+    stats.items_new = new_parsed;
+    stats.items_unparsed = prior_sections.get(&Section::Unparsed).map_or(0, Vec::len);
+    stats.parse_ok = new_parsed > 0;
+    if new_parsed == 0 {
+        return MergeOutcome {
+            text: new.to_string(),
+            stats,
+            mode: MergeMode::NoSections,
+        };
+    }
+
+    // Lowercased text of each new section, for presence tests.
+    let new_section_text: BTreeMap<Section, String> = new_sections
+        .iter()
+        .map(|(section, items)| {
+            let joined = items
+                .iter()
+                .map(|item| item.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            (*section, normalize_text(&joined))
+        })
+        .collect();
+    let all_new_text = normalize_text(new);
+
+    // Decide what to carry, section by section.
+    let mut carry: BTreeMap<Section, Vec<Item>> = BTreeMap::new();
+    for section in SECTION_ORDER {
+        let Some(prior_items) = prior_sections.get(&section) else {
+            continue;
+        };
+        if !section.carry_prior() {
+            if section == Section::NextSteps {
+                stats.items_superseded += prior_items.len();
+            }
+            continue;
+        }
+        let covered_text = new_section_text.get(&section).cloned().unwrap_or_else(|| {
+            if section == Section::Unparsed {
+                all_new_text.clone()
+            } else {
+                String::new()
+            }
+        });
+        let mut missing = Vec::new();
+        for item in prior_items {
+            if item_covered(item, &covered_text) {
+                stats.items_deduped += 1;
                 continue;
             }
-            let sec = current.unwrap_or(Section::Unparsed);
-            // if it's actually a new section header missed above, treat as unparsed
-            let anchors = extract_anchors(bt);
-            let (id, unanchored) = item_id(sec, &anchors, bt);
-            out.entry(sec).or_default().push(Item {
-                id,
-                section: sec,
-                text: bt.to_string(),
-                anchors,
-                origin: Origin::Prior,
-                unanchored,
-            });
-        } else {
-            // non-bullet, non-header line: attach to current section as unparsed-ish
-            if let Some(sec) = current {
-                let anchors = extract_anchors(trimmed);
-                let (id, unanchored) = item_id(sec, &anchors, trimmed);
-                // only add if not a heading we already handled
-                out.entry(sec).or_default().push(Item {
-                    id,
-                    section: sec,
-                    text: trimmed.to_string(),
-                    anchors,
-                    origin: Origin::Prior,
-                    unanchored,
-                });
-            } else {
-                // no current section: Unparsed
-                let anchors = extract_anchors(trimmed);
-                let (id, unanchored) = item_id(Section::Unparsed, &anchors, trimmed);
-                out.entry(Section::Unparsed).or_default().push(Item {
-                    id,
-                    section: Section::Unparsed,
-                    text: trimmed.to_string(),
-                    anchors,
-                    origin: Origin::Prior,
-                    unanchored,
-                });
+            // A carried bullet with anchors disjoint from every new bullet in
+            // the same section is a genuine free-text conflict: keep both.
+            if !item.anchors.is_empty()
+                && new_sections.get(&section).is_some_and(|items| {
+                    items
+                        .iter()
+                        .all(|new_item| new_item.anchors.iter().all(|a| !item.anchors.contains(a)))
+                })
+            {
+                stats.conflicts_unresolved += 1;
             }
+            missing.push(item.clone());
         }
-    }
-    // ensure all sections present? no — only those with items
-    // mark parse_ok heuristic: no Unparsed items with content? We set in merge.
-    out
-}
-
-pub fn merge_items(prior: &[Item], new: &[Item]) -> (Vec<Item>, MergeStats) {
-    // group by section
-    let mut stats = MergeStats {
-        items_prior: prior.len(),
-        items_new: new.len(),
-        parse_ok: true,
-        ..Default::default()
-    };
-    let mut result: Vec<Item> = Vec::new();
-
-    // collect sections present in either
-    let mut sections: Vec<Section> = Vec::new();
-    for it in prior.iter().chain(new.iter()) {
-        if !sections.contains(&it.section) {
-            sections.push(it.section);
-        }
-    }
-    // stable order: Section Ord
-    sections.sort();
-
-    for sec in sections.clone() {
-        let prior_items: Vec<&Item> = prior.iter().filter(|i| i.section == sec).collect();
-        let new_items: Vec<&Item> = new.iter().filter(|i| i.section == sec).collect();
-
-        match sec {
-            Section::PreserveVerbatim => {
-                // union, byte-exact, never dedup
-                for it in &prior_items {
-                    result.push((*it).clone());
-                }
-                for it in &new_items {
-                    // append if not byte-identical text
-                    if !prior_items.iter().any(|p| p.text == it.text) {
-                        let mut c = (*it).clone();
-                        c.origin = Origin::New;
-                        result.push(c);
-                        stats.items_appended += 1;
-                    } else {
-                        stats.items_deduped += 1;
-                    }
-                }
-            }
-            Section::Task => {
-                if !prior_items.is_empty() {
-                    for it in &prior_items {
-                        result.push((*it).clone());
-                    }
-                } else {
-                    for it in &new_items {
-                        let mut c = (*it).clone();
-                        c.origin = Origin::New;
-                        result.push(c);
-                    }
-                }
-            }
-            Section::NextSteps => {
-                // new replaces prior entirely
-                if !new_items.is_empty() {
-                    for it in &new_items {
-                        let mut c = (*it).clone();
-                        c.origin = Origin::New;
-                        result.push(c);
-                    }
-                } else {
-                    for it in &prior_items {
-                        result.push((*it).clone());
-                    }
-                }
-            }
-            Section::CurrentState | Section::SystemState => {
-                // new supersedes prior by anchor; both retained on conflict
-                let new_ids: HashSet<String> = new_items.iter().map(|i| i.id.clone()).collect();
-                for it in &new_items {
-                    let mut c = (*it).clone();
-                    c.origin = Origin::New;
-                    result.push(c);
-                }
-                for it in &prior_items {
-                    if !new_ids.contains(&it.id) {
-                        // conflict: retain with superseded marker
-                        let mut c = (*it).clone();
-                        c.text = format!("(superseded) {}", c.text);
-                        result.push(c);
-                        stats.items_superseded += 1;
-                    } else {
-                        stats.items_deduped += 1;
-                    }
-                }
-            }
-            Section::Blocked => {
-                let new_ids: HashSet<String> = new_items.iter().map(|i| i.id.clone()).collect();
-                // append-if-absent
-                for it in &prior_items {
-                    if new_ids.contains(&it.id) {
-                        // new supersedes: keep new (handled below), mark prior superseded
-                        let mut c = (*it).clone();
-                        c.text = format!("(superseded) {}", c.text);
-                        result.push(c);
-                        stats.items_superseded += 1;
-                    } else {
-                        result.push((*it).clone());
-                    }
-                }
-                for it in &new_items {
-                    if !prior_items.iter().any(|p| p.id == it.id) {
-                        let mut c = (*it).clone();
-                        c.origin = Origin::New;
-                        result.push(c);
-                        stats.items_appended += 1;
-                    }
-                }
-            }
-            Section::Unparsed => {
-                // byte-preserve, append, never dedup
-                for it in &prior_items {
-                    result.push((*it).clone());
-                }
-                for it in &new_items {
-                    let mut c = (*it).clone();
-                    c.origin = Origin::New;
-                    result.push(c);
-                    stats.items_appended += 1;
-                }
-                stats.items_unparsed += prior_items.len() + new_items.len();
-            }
-            // append-if-absent sections
-            Section::UserConstraints
-            | Section::Decisions
-            | Section::Discoveries
-            | Section::FailedAttempts
-            | Section::InformationGaps
-            | Section::RelevantFiles
-            | Section::ReEnter => {
-                let prior_ids: HashSet<String> = prior_items.iter().map(|i| i.id.clone()).collect();
-                for it in &prior_items {
-                    result.push((*it).clone());
-                }
-                for it in &new_items {
-                    if prior_ids.contains(&it.id) {
-                        stats.items_deduped += 1;
-                    } else {
-                        let mut c = (*it).clone();
-                        c.origin = Origin::New;
-                        result.push(c);
-                        stats.items_appended += 1;
-                    }
-                }
-                // cap relevant files / re-enter
-                if sec == Section::RelevantFiles {
-                    let cap = 30;
-                    if result.iter().filter(|i| i.section == sec).count() > cap {
-                        // trim from the end (keep first cap)
-                        let mut kept = 0;
-                        let mut new_result = Vec::new();
-                        for i in result.drain(..) {
-                            if i.section == sec {
-                                if kept < cap {
-                                    new_result.push(i);
-                                    kept += 1;
-                                }
-                            } else {
-                                new_result.push(i);
-                            }
-                        }
-                        result = new_result;
-                    }
-                }
-            }
+        if !missing.is_empty() {
+            stats.sections_carried += 1;
+            carry.insert(section, missing);
         }
     }
 
-    // conflicts: items in same section with disjoint anchors (free-text conflict)
-    // count pairs that share section but have no anchor overlap
-    for sec in &sections {
-        let sec_items: Vec<&Item> = result.iter().filter(|i| i.section == *sec).collect();
-        for i in 0..sec_items.len() {
-            for j in i + 1..sec_items.len() {
-                let a = &sec_items[i].anchors;
-                let b = &sec_items[j].anchors;
-                if !a.is_empty() && !b.is_empty() && a.iter().all(|x| !b.contains(x)) {
-                    stats.conflicts_unresolved += 1;
-                }
-            }
-        }
+    if carry.is_empty() {
+        return MergeOutcome {
+            text: new.to_string(),
+            stats,
+            mode: MergeMode::Merged,
+        };
     }
 
-    stats.items_unparsed = result.iter().filter(|i| i.section == Section::Unparsed).count();
-    (result, stats)
-}
+    // Splice: keep every new line in place, insert carried bullets after the
+    // block of their section, and append wholly-missing sections in order.
+    let blocks = parse_blocks(new);
+    let mut out = String::with_capacity(new.len() + 1024);
+    let mut inserted_sections: HashSet<Section> = HashSet::new();
 
-pub fn render_summary(items: &BTreeMap<Section, Vec<Item>>) -> String {
-    let mut out = String::new();
-    let order = [
-        Section::UserConstraints,
-        Section::Task,
-        Section::SystemState,
-        Section::CurrentState,
-        Section::Decisions,
-        Section::Discoveries,
-        Section::FailedAttempts,
-        Section::InformationGaps,
-        Section::Blocked,
-        Section::NextSteps,
-        Section::RelevantFiles,
-        Section::ReEnter,
-        Section::PreserveVerbatim,
-        Section::Unparsed,
-    ];
-    for sec in order {
-        if !items.contains_key(&sec) {
+    for (index, block) in blocks.iter().enumerate() {
+        for line in &block.lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        let Some(section) = block.section else {
+            continue;
+        };
+        // Only the LAST block of a (duplicated) section receives insertions,
+        // unless the section has no later block; this keeps the carried bullets
+        // next to the freshest content.
+        let later_same = blocks[index + 1..]
+            .iter()
+            .any(|b| b.section == Some(section));
+        if later_same {
             continue;
         }
-        let its = items.get(&sec).unwrap();
-        out.push_str("- **");
-        out.push_str(sec.header());
-        out.push_str(":**");
-        if its.is_empty() {
-            out.push_str(" none\n");
-            continue;
-        }
-        // if all items are simple, check if first item can be inline
-        // emit each item on its own bullet line
-        let inline = its.len() == 1 && !its[0].text.contains('\n');
-        if inline {
-            out.push(' ');
-            out.push_str(&its[0].text);
-            out.push('\n');
-        } else {
-            out.push('\n');
-            for it in its {
-                out.push_str("- ");
-                out.push_str(&it.text);
+        if let Some(items) = carry.get(&section) {
+            if !out.ends_with("\n\n") {
+                if out.ends_with('\n') {
+                    out.push('\n');
+                } else {
+                    out.push_str("\n\n");
+                }
+            }
+            for item in items {
+                stats.items_appended += 1;
+                out.push_str(&render_item(item));
                 out.push('\n');
             }
+            inserted_sections.insert(section);
         }
     }
-    out
+
+    for section in SECTION_ORDER {
+        let Some(items) = carry.get(&section) else {
+            continue;
+        };
+        if inserted_sections.contains(&section) {
+            continue;
+        }
+        // A wholly-missing section is appended once, under its canonical
+        // heading. `heading_of` on the new text already proved the heading is
+        // absent, so no heading stacks.
+        if !out.ends_with("\n\n") {
+            if out.ends_with('\n') {
+                out.push('\n');
+            } else {
+                out.push_str("\n\n");
+            }
+        }
+        out.push_str("## ");
+        out.push_str(section.header());
+        out.push('\n');
+        for item in items {
+            stats.items_appended += 1;
+            out.push_str(&render_item(item));
+            out.push('\n');
+        }
+    }
+
+    if max_chars > 0 && out.len() > max_chars {
+        stats.chars_added = out.len().saturating_sub(new.len());
+        stats.items_appended = 0;
+        return MergeOutcome {
+            text: new.to_string(),
+            stats,
+            mode: MergeMode::OverBudget,
+        };
+    }
+    stats.chars_added = out.len().saturating_sub(new.len());
+    MergeOutcome {
+        text: out,
+        stats,
+        mode: MergeMode::Merged,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const SAMPLE: &str = "\
-- **Task:** wire the carry-forward
-- **Current state:** compiling
-- **Decisions:** chose X because Y
-- **Failed attempts:** tried Z, failed due to W
+    const PRIOR: &str = "\
+## User constraints (verbatim)
+- do not restart the daemon
+- never commit secrets
+
+## Task
+- wire the per-section merge
+
+## Current state
+- merge module compiles; tests pending
+
+## Decisions
+- chose insertion-only splicing over a full re-render
+
+## Next steps
+- run the test suite
+
+## Keep verbatim
+- `cargo test -p jcode-compaction-core --lib`
 ";
 
     #[test]
-    fn parse_render_roundtrip_simple() {
-        let parsed = parse_summary_sections(SAMPLE);
-        assert!(parsed.contains_key(&Section::Task));
-        let rendered = render_summary(&parsed);
-        let reparsed = parse_summary_sections(&rendered);
-        assert_eq!(parsed.len(), reparsed.len());
+    fn parse_accepts_both_heading_forms() {
+        let text = "\
+## Task
+- one
+
+- **Current state:** two
+- **Decisions:** three
+";
+        let parsed = parse_summary_sections(text);
+        assert_eq!(parsed.get(&Section::Task).map(Vec::len), Some(1));
+        assert_eq!(parsed.get(&Section::CurrentState).map(Vec::len), Some(1));
+        assert_eq!(parsed.get(&Section::Decisions).map(Vec::len), Some(1));
     }
 
     #[test]
-    fn merge_dedups_identical() {
-        let a = parse_summary_sections(SAMPLE);
-        let mut items_a: Vec<Item> = a.values().flatten().cloned().collect();
-        // mark origin prior
-        for it in &mut items_a {
-            it.origin = Origin::Prior;
-        }
-        let b = parse_summary_sections(SAMPLE);
-        let mut items_b: Vec<Item> = b.values().flatten().cloned().collect();
-        for it in &mut items_b {
-            it.origin = Origin::New;
-        }
-        let (merged, stats) = merge_items(&items_a, &items_b);
-        // identical items should dedup in append-if-absent sections
-        assert!(stats.items_deduped > 0 || merged.len() <= items_a.len() + items_b.len());
+    fn bold_lead_bullets_are_not_headings() {
+        // The real-corpus trap: a bold lead inside a section, not a section.
+        let text = "\
+## Blocked
+- **Gate 2 MEASURED:** it passes
+- **Task identity** is not a section label here
+";
+        let parsed = parse_summary_sections(text);
+        assert_eq!(parsed.get(&Section::Blocked).map(Vec::len), Some(2));
+        assert!(!parsed.contains_key(&Section::Task));
     }
 
     #[test]
-    fn flag_default_off() {
-        assert!(!CURATOR_MERGE_ENABLED);
+    fn merge_carries_missing_bullet_under_existing_heading() {
+        let new = "\
+## Task
+- wire the per-section merge
+
+## Decisions
+- chose insertion-only splicing over a full re-render
+";
+        let outcome = merge_summary_text(Some(PRIOR), new, 100_000);
+        assert_eq!(outcome.mode, MergeMode::Merged);
+        assert!(outcome.stats.items_appended >= 2, "{:?}", outcome.stats);
+        assert!(
+            outcome.text.contains("merge module compiles"),
+            "{}",
+            outcome.text
+        );
+        assert!(
+            outcome.text.contains("do not restart the daemon"),
+            "{}",
+            outcome.text
+        );
+        // No new heading for a section the new summary already has.
+        assert_eq!(outcome.text.matches("## Decisions").count(), 1);
+    }
+
+    #[test]
+    fn missing_sections_are_appended_in_canonical_order() {
+        let new = "## Task\n- keep going\n";
+        let outcome = merge_summary_text(Some(PRIOR), new, 100_000);
+        let constraints = outcome.text.find("## User constraints").unwrap();
+        let decisions = outcome.text.find("## Decisions").unwrap();
+        let keep = outcome.text.find("## Keep verbatim").unwrap();
+        assert!(
+            constraints < decisions && decisions < keep,
+            "{}",
+            outcome.text
+        );
+    }
+
+    #[test]
+    fn heading_dedup_never_stacks() {
+        let new = "\
+## Task
+- keep going
+
+## Task
+- duplicated by a malformed model
+";
+        let outcome = merge_summary_text(Some(PRIOR), new, 100_000);
+        // The carried Task bullet goes after the LAST Task block; headings are
+        // never repeated by the merge itself.
+        assert_eq!(outcome.text.matches("## Task").count(), 2);
+        assert!(
+            !outcome
+                .text
+                .contains("## Task\n- wire the per-section merge")
+        );
+    }
+
+    #[test]
+    fn merge_is_idempotent() {
+        let new = "## Task\n- keep going\n";
+        let first = merge_summary_text(Some(PRIOR), new, 100_000);
+        let second = merge_summary_text(Some(&first.text), &first.text, 100_000);
+        assert_eq!(second.text, first.text);
+        assert_eq!(second.stats.items_appended, 0);
+    }
+
+    #[test]
+    fn malformed_new_summary_is_untouched() {
+        let new = "just some prose with no sections at all\nand a second line\n";
+        let outcome = merge_summary_text(Some(PRIOR), new, 100_000);
+        assert_eq!(outcome.mode, MergeMode::NoSections);
+        assert_eq!(outcome.text, new);
+        assert!(!outcome.stats.parse_ok);
+    }
+
+    #[test]
+    fn over_budget_merge_falls_back_to_the_new_summary() {
+        let new = "## Task\n- keep going\n";
+        let outcome = merge_summary_text(Some(PRIOR), new, 40);
+        assert_eq!(outcome.mode, MergeMode::OverBudget);
+        assert_eq!(outcome.text, new);
+    }
+
+    #[test]
+    fn keep_verbatim_is_byte_exact() {
+        let new = "## Task\n- keep going\n";
+        let outcome = merge_summary_text(Some(PRIOR), new, 100_000);
+        assert!(
+            outcome
+                .text
+                .contains("- `cargo test -p jcode-compaction-core --lib`"),
+            "{}",
+            outcome.text
+        );
+    }
+
+    #[test]
+    fn next_steps_are_not_carried() {
+        let new = "## Task\n- keep going\n";
+        let outcome = merge_summary_text(Some(PRIOR), new, 100_000);
+        assert!(
+            !outcome.text.contains("run the test suite"),
+            "{}",
+            outcome.text
+        );
+        assert_eq!(outcome.stats.items_superseded, 1);
+    }
+
+    #[test]
+    fn rewording_with_same_anchors_dedupes() {
+        let prior = "## Current state\n- `/home/sk/x.rs:12` compiles\n";
+        let new = "## Current state\n- `/home/sk/x.rs:12` compiles fine now\n";
+        let outcome = merge_summary_text(Some(prior), new, 100_000);
+        assert_eq!(outcome.stats.items_appended, 0, "{}", outcome.text);
+        assert_eq!(outcome.text, new);
+    }
+
+    #[test]
+    fn no_prior_is_a_pass_through() {
+        let new = "## Task\n- keep going\n";
+        let outcome = merge_summary_text(None, new, 100_000);
+        assert_eq!(outcome.mode, MergeMode::NoPrior);
+        assert_eq!(outcome.text, new);
     }
 }

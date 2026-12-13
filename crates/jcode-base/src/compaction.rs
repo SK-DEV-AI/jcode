@@ -315,6 +315,14 @@ pub struct CompactionManager {
     /// carry-forward had to re-instate (T14 P1, 2026-10-25). Countable, so
     /// "constraints decayed" is a measurement rather than a fear.
     constraints_reinstated: usize,
+    /// What the last deterministic per-section merge did (T14 P1 / CURATOR-1):
+    /// the `curator::MergeMode` label, or `disabled` when the flag is off.
+    last_merge_mode: Option<String>,
+    /// Counters from that merge. `None` when the flag is off or no merge ran.
+    last_merge_stats: Option<jcode_compaction_core::curator::MergeStats>,
+    /// Per-manager override for the merge flag. `None` uses the environment
+    /// flag; tests and a future config wiring set it explicitly.
+    section_merge_override: Option<bool>,
 
     // ── Mode & strategy ────────────────────────────────────────────────────
     /// Active compaction mode (set from config at construction)
@@ -357,6 +365,65 @@ pub struct CompactionManager {
     swarm_worker: bool,
 }
 
+/// Whether the deterministic per-section merge is armed (T14 P1 / CURATOR-1).
+///
+/// `JCODE_COMPACTION_SECTION_MERGE` (default OFF). The intended permanent home
+/// is a `[compaction] anchored_section_merge` config field; that type lives
+/// outside this lane's file claim, so the environment flag is the in-scope
+/// switch and the config field is a coordinator follow-up.
+pub(crate) fn section_merge_enabled() -> bool {
+    match std::env::var("JCODE_COMPACTION_SECTION_MERGE") {
+        Ok(value) => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        ),
+        Err(_) => false,
+    }
+}
+
+/// The deterministic per-section merge decision for one accepted summary
+/// (T14 P1 / CURATOR-1).
+///
+/// Split out of the apply site so the OFF contract is testable in one place:
+/// `enabled == false` returns `new_summary` byte-identically, with no stats and
+/// no parser involvement. When ON, the previous summary is stripped of its
+/// machine-made appendices first (verbatim excerpts, re-entry index, user
+/// decisions, anchor block): those are re-attached by their own modules after
+/// this merge and must not be carried as model text.
+///
+/// Returns `(text, stats, mode)` where `mode` is `"disabled"` or the
+/// `curator::MergeMode` label, so a `CompactionEvent` can trend A/B.
+pub(crate) fn section_merge_choice(
+    enabled: bool,
+    previous_summary: Option<&str>,
+    new_summary: &str,
+    max_chars: usize,
+) -> (
+    String,
+    Option<jcode_compaction_core::curator::MergeStats>,
+    String,
+) {
+    if !enabled {
+        return (new_summary.to_string(), None, "disabled".to_string());
+    }
+    let stripped_previous = previous_summary.map(|previous| {
+        let without_generated = crate::compaction_excerpts::strip_generated_sections(previous);
+        crate::compaction_anchors::strip_anchors(without_generated)
+            .trim_end()
+            .to_string()
+    });
+    let outcome = jcode_compaction_core::curator::merge_summary_text(
+        stripped_previous.as_deref(),
+        new_summary,
+        max_chars,
+    );
+    (
+        outcome.text,
+        Some(outcome.stats),
+        outcome.mode.as_str().to_string(),
+    )
+}
+
 impl CompactionManager {
     pub fn new() -> Self {
         let cfg = crate::config::config().compaction.clone();
@@ -385,6 +452,9 @@ impl CompactionManager {
             summary_over_ceiling: 0,
             summary_refusal_marker: None,
             constraints_reinstated: 0,
+            last_merge_mode: None,
+            last_merge_stats: None,
+            section_merge_override: None,
             mode,
             compaction_config: cfg,
             token_history: VecDeque::with_capacity(TOKEN_HISTORY_WINDOW + 1),
@@ -427,6 +497,15 @@ impl CompactionManager {
 
     pub fn with_budget(mut self, budget: usize) -> Self {
         self.set_budget(budget);
+        self
+    }
+
+    /// Enable or disable the deterministic per-section summary merge (T14 P1 /
+    /// CURATOR-1) for this manager. Default OFF; `None` follows the
+    /// `JCODE_COMPACTION_SECTION_MERGE` environment flag. This builder exists so
+    /// tests can arm the merge without a process-wide environment write.
+    pub fn with_section_merge(mut self, enabled: bool) -> Self {
+        self.section_merge_override = Some(enabled);
         self
     }
 
@@ -1179,6 +1258,20 @@ impl CompactionManager {
     /// carry-forward had to re-instate (T14 P1).
     pub fn constraint_reinstatement_count(&self) -> usize {
         self.constraints_reinstated
+    }
+
+    /// The outcome of the last deterministic per-section merge (T14 P1 /
+    /// CURATOR-1): the mode label plus its counters, or `None` before any merge
+    /// decision on this manager. Kept on the manager instead of
+    /// `CompactionEvent` because the event's literal constructors include
+    /// files outside this lane's claim; the follow-up is a five-line TUI
+    /// constructor update plus the two fields.
+    pub fn last_section_merge(
+        &self,
+    ) -> Option<(&str, Option<&jcode_compaction_core::curator::MergeStats>)> {
+        self.last_merge_mode
+            .as_deref()
+            .map(|mode| (mode, self.last_merge_stats.as_ref()))
     }
 
     /// Check if we should start compaction
@@ -2028,10 +2121,38 @@ impl CompactionManager {
                 // excerpts/re-entry under one shared budget, then check the STORED
                 // payload ceiling and warn (ceiling is a target, not a cliff).
                 let previous_text = self.active_summary.as_ref().map(|s| s.text.clone());
+                let merge_ceiling = crate::evidence_fluent::compaction_summary_ceiling_with(
+                    self.compaction_config.summary_max_chars,
+                );
+                let (merged_model_text, merge_stats, merge_mode) = section_merge_choice(
+                    self.section_merge_override
+                        .unwrap_or_else(section_merge_enabled),
+                    previous_text.as_deref(),
+                    &result.summary_text,
+                    merge_ceiling,
+                );
+                self.last_merge_mode = Some(merge_mode.clone());
+                self.last_merge_stats = merge_stats.clone();
+                if let Some(stats) = merge_stats.as_ref() {
+                    crate::logging::info(&format!(
+                        "[compaction] section_merge: mode={}, items_prior={}, items_new={}, appended={}, deduped={}, superseded={}, unparsed={}, conflicts={}, sections_carried={}, chars_added={}, parse_ok={}",
+                        merge_mode,
+                        stats.items_prior,
+                        stats.items_new,
+                        stats.items_appended,
+                        stats.items_deduped,
+                        stats.items_superseded,
+                        stats.items_unparsed,
+                        stats.conflicts_unresolved,
+                        stats.sections_carried,
+                        stats.chars_added,
+                        stats.parse_ok,
+                    ));
+                }
                 let (merged_text, reinstated, constraints_dropped) =
                     jcode_compaction_core::reinstate_missing_constraints(
                         previous_text.as_deref(),
-                        &result.summary_text,
+                        &merged_model_text,
                     );
                 self.constraints_reinstated = self
                     .constraints_reinstated
