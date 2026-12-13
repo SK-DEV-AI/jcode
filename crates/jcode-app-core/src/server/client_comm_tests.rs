@@ -1,3 +1,7 @@
+// The env lock is held across awaits on purpose: these tests mutate `JCODE_HOME`
+// so durable delivery files never land in the real `~/.jcode`.
+#![allow(clippy::await_holding_lock)]
+
 use super::{handle_comm_list, handle_comm_message};
 use crate::agent::Agent;
 use crate::message::{Message, ToolDefinition};
@@ -55,8 +59,35 @@ async fn test_agent() -> Arc<Mutex<Agent>> {
     Arc::new(Mutex::new(Agent::new(provider, registry)))
 }
 
+/// Point `JCODE_HOME` at a temporary directory for the duration of a test, so
+/// durable delivery files (thread logs, mailboxes) never touch the real home.
+struct HomeGuard {
+    prev: Option<std::ffi::OsString>,
+    _dir: tempfile::TempDir,
+}
+
+impl HomeGuard {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("temp home");
+        let prev = std::env::var_os("JCODE_HOME");
+        crate::env::set_var("JCODE_HOME", dir.path());
+        Self { prev, _dir: dir }
+    }
+}
+
+impl Drop for HomeGuard {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(prev) => crate::env::set_var("JCODE_HOME", prev),
+            None => crate::env::remove_var("JCODE_HOME"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn comm_message_default_does_not_queue_soft_interrupt_for_connected_session() {
+    let _lock = crate::storage::lock_test_env();
+    let _home = HomeGuard::new();
     let sender = test_agent().await;
     let target = test_agent().await;
 
@@ -217,6 +248,8 @@ async fn comm_message_default_does_not_queue_soft_interrupt_for_connected_sessio
 
 #[tokio::test]
 async fn comm_message_with_wake_queues_soft_interrupt_for_busy_connected_session() {
+    let _lock = crate::storage::lock_test_env();
+    let _home = HomeGuard::new();
     let sender = test_agent().await;
     let target = test_agent().await;
 
@@ -487,6 +520,8 @@ async fn comm_list_includes_member_status_and_detail() {
 
 #[tokio::test]
 async fn comm_message_accepts_friendly_name_dm_target() {
+    let _lock = crate::storage::lock_test_env();
+    let _home = HomeGuard::new();
     let sender = test_agent().await;
     let target = test_agent().await;
 
@@ -620,6 +655,8 @@ async fn comm_message_accepts_friendly_name_dm_target() {
 
 #[tokio::test]
 async fn comm_message_rejects_ambiguous_friendly_name_dm_target() {
+    let _lock = crate::storage::lock_test_env();
+    let _home = HomeGuard::new();
     let sender = test_agent().await;
     let target_one = test_agent().await;
     let target_two = test_agent().await;
@@ -778,6 +815,8 @@ async fn comm_message_rejects_ambiguous_friendly_name_dm_target() {
 /// coordinator retains whole-swarm reach.
 #[tokio::test]
 async fn comm_broadcast_reaches_only_senders_spawned_subtree() {
+    let _lock = crate::storage::lock_test_env();
+    let _home = HomeGuard::new();
     fn member(
         session_id: &str,
         role: &str,
@@ -935,6 +974,8 @@ async fn comm_broadcast_reaches_only_senders_spawned_subtree() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)] // serializes tests sharing the global swarm label registry
 async fn comm_message_cross_swarm_dm_by_label() {
+    let _lock = crate::storage::lock_test_env();
+    let _home = HomeGuard::new();
     let _labels_guard = crate::server::swarm_labels::SWARM_LABELS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
