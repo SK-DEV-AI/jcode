@@ -2121,15 +2121,17 @@ impl CompactionManager {
                 // excerpts/re-entry under one shared budget, then check the STORED
                 // payload ceiling and warn (ceiling is a target, not a cliff).
                 let previous_text = self.active_summary.as_ref().map(|s| s.text.clone());
-                let merge_ceiling = crate::evidence_fluent::compaction_summary_ceiling_with(
-                    self.compaction_config.summary_max_chars,
+                // Same ceiling source as the gate below, so the merge can never
+                // approve text the gate's own ceiling would reject.
+                let ceiling = crate::evidence_fluent::compaction_summary_ceiling_with(
+                    crate::config::config().compaction.summary_max_chars,
                 );
                 let (merged_model_text, merge_stats, merge_mode) = section_merge_choice(
                     self.section_merge_override
                         .unwrap_or_else(section_merge_enabled),
                     previous_text.as_deref(),
                     &result.summary_text,
-                    merge_ceiling,
+                    ceiling,
                 );
                 self.last_merge_mode = Some(merge_mode.clone());
                 self.last_merge_stats = merge_stats.clone();
@@ -2231,9 +2233,6 @@ impl CompactionManager {
                     anchor_stats.chars,
                     anchor_stats.ratio(),
                 ));
-                let ceiling = crate::evidence_fluent::compaction_summary_ceiling_with(
-                    crate::config::config().compaction.summary_max_chars,
-                );
                 // The stored payload is model text PLUS the appended sections, so the
                 // model ceiling is the wrong yardstick for it: comparing a healthy
                 // 26k payload against 24k fired on every long summary. Measure the
